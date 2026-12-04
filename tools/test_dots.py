@@ -4071,6 +4071,60 @@ class UnattendedLoopTests(Base):
         self.assertIn("WATCH_LOOP_CIRCUIT_OPEN DOT-A t", watch())
         self.assertEqual(len(notices()), 2)
 
+    def test_a_held_loop_state_reaches_the_notify_command_once_per_occurrence(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        notified = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  notified, "{dot}", "{track}", "{why}", "{project}", "{task}"]
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(notified).splitlines() if os.path.exists(notified) else []
+
+        def hold():
+            pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", "x"], self.base).returncode, 2)
+            [kept] = glob.glob(spath + ".unreadable-*")
+            return kept
+
+        kept = hold()
+        first = watch()
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t notify=0", first)
+        self.assertIn(f"repair {kept} and move it back to {spath}", first)
+        [line] = notices()
+        self.assertTrue(line.startswith("DOT-A t LOOP_STATE_UNREADABLE proj repair "), line)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        self.assertEqual(len(notices()), 1)
+
+        # repaired: the record goes, so a later occurrence rings again
+        os.unlink(kept)
+        pathlib.Path(spath).write_bytes(good)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        os.rename(spath, spath + ".unreadable-20991231T000000Z")
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
+    def test_a_handoff_into_a_kept_aside_target_names_the_target_and_the_action(self):
+        tpath = self.seed_track("b")
+        init = run(["loop", "init", "DOT-A", "a", "--project", "proj", "--objective", "feed b",
+                    "--feeds-to", "b"], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        self.assertEqual(run(["loop", "enqueue", "DOT-A", "a", "--title", "make it"], self.base).returncode, 0)
+        item = re.search(r"item_id=(l-\S+)", run(["loop", "claim", "DOT-A", "a", "--agent", "w1"], self.base).stdout).group(1)
+        kept = tpath + ".unreadable-20991231T000000Z"
+        os.rename(tpath, kept)
+        done = run(["loop", "complete", "DOT-A", "a", "--agent", "w1", "--item", item, "--summary", "Done",
+                    "--evidence", "sha1"], self.base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        [line] = [x for x in done.stdout.splitlines() if x.startswith("LOOP_HANDOFF_SKIP")]
+        self.assertIn("a -> b reason=target_state_unreadable", line)
+        self.assertIn(f"repair {kept} and move it back to {tpath}", line)
+        self.assertIn("loop enqueue DOT-A b --title '[a] make it'", line)
+
 
 # An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
 # read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).

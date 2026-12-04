@@ -2897,6 +2897,16 @@ def loop_circuit_line(dot, track, lst):
             f"python3 {os.path.abspath(__file__)} loop resume {dot} {track}")
 
 
+def loop_held_tracks(dot):
+    """Tracks of a dot whose state cannot be read or was kept aside as unreadable."""
+    loops_dir = os.path.join(BASE, "loops", dot)
+    try:
+        names = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return []
+    return [t for t in names if TOKEN.fullmatch(t) and _loop_peek_state(dot, t)[1] is not None]
+
+
 def watch_loop_circuits(dots, notify, st, st_path, warned):
     """Report each circuit-open loop track once, through the notify command when one is configured:
     the track stopped itself and nothing else says so. A track that closes again (resumed, or work
@@ -2922,6 +2932,27 @@ def watch_loop_circuits(dots, notify, st, st_path, warned):
             save_state(st_path, st, warned)
             print(f"WATCH_LOOP_CIRCUIT_OPEN {dot} {track} notify={_clean_oneline(detail or code)} "
                   f"{_clean_oneline(loop_circuit_line(dot, track, lst))}", flush=True)
+        for track in loop_held_tracks(dot):
+            # An unreadable or kept-aside state holds the track until a person repairs it: ring once per
+            # occurrence (a new kept copy is a new one), and again only after it reads cleanly once more.
+            key = f"{dot}/{track}#state"
+            open_keys.add(key)
+            path = _loop_state_path(dot, track)
+            kept = _loop_kept_states(path)
+            mark = f"unreadable@{os.path.basename(kept[-1]) if kept else '-'}"
+            if (st["circuits"].get(key) or {}).get("mark") == mark:
+                continue
+            fix = _loop_state_fix(dot, track)
+            proj = (load_json(_loop_contract_path(dot, track)) or {}).get("project")
+            code, detail = ring(notify, {
+                "project": proj if isinstance(proj, str) and TOKEN.fullmatch(proj) else "none",
+                "agent": "none", "id": "none", "dot": dot, "age": 0,
+                "task": fix, "state": "state_unreadable", "why": "LOOP_STATE_UNREADABLE",
+                "lanes": track, "track": track})
+            st["circuits"][key] = {"mark": mark, "t": now()}
+            save_state(st_path, st, warned)
+            print(f"WATCH_LOOP_STATE_UNREADABLE {dot} {track} notify={_clean_oneline(detail or code)} "
+                  f"{_clean_oneline(fix)}", flush=True)
     for key in [k for k in st["circuits"] if k.split("/", 1)[0] in dots and k not in open_keys]:
         del st["circuits"][key]
         save_state(st_path, st, warned)
@@ -4827,12 +4858,22 @@ def loop_complete(a):
         _loop_emit_event(dot, track, "complete", {"item_id": item_id, "agent": agent, "evidence": evidence, "gates": gates})
 
         # Automatic pipeline handoff inside the same dot under the shared dot_lock
+        def handoff_held_line(tgt):
+            # The source item is already done, so this unit of work exists nowhere else: name the one action.
+            title = handoff_title or f"[{track}] {completed.get('title', item_id)}"
+            return (f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_state_unreadable; "
+                    f"{_loop_state_fix(dot, tgt)}, then re-queue it: python3 {os.path.abspath(__file__)} "
+                    f"loop enqueue {dot} {tgt} --title {shlex.quote(_clean_oneline(title))}")
+
         targets = handoff_targets or list(contract.get("feeds_to") or [])
         for tgt in targets:
             if not isinstance(tgt, str) or not TOKEN.fullmatch(tgt) or tgt == track:
                 continue
             tgt_state_path = _loop_state_path(dot, tgt)
             tgt_contract_path = _loop_contract_path(dot, tgt)
+            if not os.path.lexists(tgt_state_path) and _loop_kept_states(tgt_state_path):
+                print(handoff_held_line(tgt), flush=True)
+                continue
             if not os.path.lexists(tgt_state_path):
                 if handoff_targets or handoff_title or handoff_brief:
                     print(f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_not_initialized", flush=True)
@@ -4845,7 +4886,7 @@ def loop_complete(a):
             tgt_doc, tgt_why = _loop_read_state(tgt_state_path)
             if tgt_why is not None:
                 # the source item is already done; its handoff must not overwrite a state no one can read
-                print(f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_state_unreadable", flush=True)
+                print(handoff_held_line(tgt), flush=True)
                 continue
             tgt_st = _loop_normalize_state(tgt_doc)
             h_key = f"from:{track}:{item_id}"
