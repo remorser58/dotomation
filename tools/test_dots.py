@@ -4028,6 +4028,49 @@ class UnattendedLoopTests(Base):
         mem = d.load_json(os.path.join(self.base, "memory", "DOT-A", "agent-1.json"))
         self.assertEqual(set(mem), MEMORY_KEYS)
 
+    def test_a_circuit_open_track_is_reported_once_per_opening_through_notify_and_on_the_board(self):
+        init = run(["loop", "init", "DOT-A", "t", "--project", "proj", "--objective", "keep going",
+                    "--continuous", "--max-consecutive-blocks", "1"], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        notified = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  notified, "{dot}", "{track}", "{why}", "{project}"]
+
+        def open_circuit(title):
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", title], self.base).returncode, 0)
+            claim = run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base)
+            item = re.search(r"LOOP_CLAIMED (\S+)", claim.stdout).group(1)
+            blk = run(["loop", "block", "DOT-A", "t", "--agent", "w1", "--item", item, "--hard-stop",
+                       "--reason", "needs the owner's production credentials"], self.base)
+            self.assertEqual(blk.returncode, 0, blk.stderr)
+            self.assertEqual(run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base).returncode, 3)
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(notified).splitlines() if os.path.exists(notified) else []
+
+        open_circuit("first")
+        first = watch()
+        self.assertIn("WATCH_LOOP_CIRCUIT_OPEN DOT-A t notify=0", first)
+        self.assertIn("loop resume DOT-A t", first)
+        self.assertEqual(notices(), ["DOT-A t LOOP_CIRCUIT_OPEN proj"])
+        self.assertNotIn("WATCH_LOOP_CIRCUIT_OPEN", watch())
+        self.assertEqual(len(notices()), 1)
+
+        board = run(["board", "DOT-A"], self.base)
+        self.assertIn("loop t circuit open after 1 consecutive blocks", board.stdout)
+        self.assertIn("loop resume DOT-A t", board.stdout)
+
+        self.assertEqual(run(["loop", "resume", "DOT-A", "t"], self.base).returncode, 0)
+        self.assertNotIn("WATCH_LOOP_CIRCUIT_OPEN", watch())
+        self.assertNotIn("circuit open", run(["board", "DOT-A"], self.base).stdout)
+        open_circuit("second")
+        self.assertIn("WATCH_LOOP_CIRCUIT_OPEN DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
 
 # An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
 # read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).

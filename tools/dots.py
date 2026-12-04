@@ -1830,6 +1830,9 @@ def board(a):
             )
         ]
     beat = heartbeat_error(os.path.abspath(os.path.expanduser(a.heartbeat)) if a.heartbeat else None)
+    for dot in dots:
+        for track, _contract, lst in loop_circuits_open(dot):
+            errors.append({"dot": dot, "error": loop_circuit_line(dot, track, lst)})
     if beat:
         errors.append({"dot": "watch", "error": beat})
     if a.json:
@@ -2438,7 +2441,7 @@ def load_state(path):
     later run ring again."""
     st = load_json(path) or {}
     out = {"v": 1}
-    for key in ("messages", "agents", "roster", "vm", "capacity", "churn", "loops"):
+    for key in ("messages", "agents", "roster", "vm", "capacity", "churn", "loops", "circuits"):
         recs = st.get(key)
         out[key] = {k: v for k, v in (recs.items() if isinstance(recs, dict) else ())
                     if isinstance(k, str) and isinstance(v, dict)}
@@ -2860,6 +2863,69 @@ def watch_loops_for_dot(dot, fill_argv, coordinator, delays, st, st_path, warned
     for key in [k for k in st["loops"] if k.startswith(f"{dot}/") and k not in seen_tracks]:
         del st["loops"][key]
         save_state(st_path, st, warned)
+
+def loop_circuits_open(dot):
+    """(track, contract, state) for each track of `dot` its circuit breaker stopped: continuous, not
+    paused or complete, nothing active or queued, and max_consecutive_blocks blocks in a row. Its next
+    claim prints LOOP_CIRCUIT_OPEN and seeds nothing, so the track stays quiet until a person resumes it."""
+    loops_dir = _loop_dir(dot)
+    try:
+        tracks = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return []
+    out = []
+    for track in tracks:
+        if not TOKEN.fullmatch(track):
+            continue
+        contract = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
+        if not isinstance(contract, dict) or not contract.get("continuous"):
+            continue
+        lst, why = _loop_peek_state(dot, track)
+        if why is not None or lst["paused"] or lst["goal_complete"] or lst["active"] or lst["queue"]:
+            continue
+        max_items = _safe_int(contract.get("max_items"), 0, 0)
+        if max_items > 0 and len(lst["done"]) >= max_items:
+            continue   # the next claim completes the goal instead
+        if lst["consecutive_blocks"] >= _safe_int(contract.get("max_consecutive_blocks"), 3, 1):
+            out.append((track, contract, lst))
+    return out
+
+
+def loop_circuit_line(dot, track, lst):
+    return (f"loop {track} circuit open after {lst['consecutive_blocks']} consecutive blocks "
+            f"({len(lst['blocked'])} blocked); review the blocked items, then run "
+            f"python3 {os.path.abspath(__file__)} loop resume {dot} {track}")
+
+
+def watch_loop_circuits(dots, notify, st, st_path, warned):
+    """Report each circuit-open loop track once, through the notify command when one is configured:
+    the track stopped itself and nothing else says so. A track that closes again (resumed, or work
+    queued) loses its record, so a later opening is reported again."""
+    dots = [x for x in dots if isinstance(x, str) and TOKEN.fullmatch(x)]
+    open_keys = set()
+    for dot in dots:
+        for track, contract, lst in loop_circuits_open(dot):
+            key = f"{dot}/{track}"
+            open_keys.add(key)
+            mark = f"{lst['consecutive_blocks']}@{lst.get('last_activity_at') or '-'}"
+            if (st["circuits"].get(key) or {}).get("mark") == mark:
+                continue
+            proj, last = contract.get("project"), lst.get("last_agent")
+            idle = age_min(lst.get("last_activity_at"))
+            code, detail = ring(notify, {
+                "project": proj if isinstance(proj, str) and TOKEN.fullmatch(proj) else "none",
+                "agent": last if isinstance(last, str) and TOKEN.fullmatch(last) else "none",
+                "id": "none", "dot": dot, "age": int(idle) if idle is not None and idle >= 0 else 0,
+                "task": f"loop:{track}", "state": "circuit_open", "why": "LOOP_CIRCUIT_OPEN",
+                "lanes": track, "track": track})
+            st["circuits"][key] = {"mark": mark, "t": now()}
+            save_state(st_path, st, warned)
+            print(f"WATCH_LOOP_CIRCUIT_OPEN {dot} {track} notify={_clean_oneline(detail or code)} "
+                  f"{_clean_oneline(loop_circuit_line(dot, track, lst))}", flush=True)
+    for key in [k for k in st["circuits"] if k.split("/", 1)[0] in dots and k not in open_keys]:
+        del st["circuits"][key]
+        save_state(st_path, st, warned)
+
 
 def _cap_project_for(dot, roster):
     if isinstance(roster, dict):
@@ -3458,6 +3524,8 @@ def watch_once(expected, wake, notify, delays, st_path, src, scan, loop=0, fallb
             watch_board(scan, delays, st, st_path, cfg, ledger_warned)
         if scan.keep_full:
             watch_capacity(scan, delays, st, st_path, ledger_warned)
+        watch_loop_circuits(sorted(set(scan.keep_full) | set(scan_dots(scan, cfg))), notify, st, st_path,
+                            ledger_warned)
         try:
             _ensure_dir_under(BASE, os.path.dirname(st_path))
             write_atomic(heartbeat_path(st_path), json.dumps({"t": now(), "pid": os.getpid(), "loop": loop}) + "\n")
