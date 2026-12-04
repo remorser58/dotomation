@@ -114,6 +114,7 @@ MAX_CHECKPOINT_ITEMS = 20
 MAX_HOOK_CONTINUATIONS = 8
 MAX_CHUNK_S = 55.0
 WAKE_TIMEOUT_S = 25
+HUB_START_TIMEOUT_S = 60.0
 
 TO_AGENT_KINDS = (
     "task",
@@ -2849,40 +2850,49 @@ class HubCore:
         return out
 
     def _assignment_text(self, msg: Dict[str, Any], dot: str, session: str, assignable: Sequence[str]) -> str:
-        agent, project = msg["agent_id"], msg["project"]
+        """The doorbell for main work no hub session holds. The Dots root may read nothing else before it decides
+        (it need not call its connector), so this text carries the assignment rule itself and commands that run
+        as written on the hub's host."""
+        agent, project, mid = msg["agent_id"], msg["project"], msg["id"]
         dot_arg = f" --dot {dot}" if dot else ""
-        # Name this hub's own script and state dir so the command works as written on the hub's host.
         cli = f"python3 {shlex.quote(os.path.abspath(__file__))}"
-        state_arg = "" if self.state_dir == default_state_dir() else f" --state-dir {shlex.quote(self.state_dir)}"
-        register = f"{cli} agent register {agent}{dot_arg} --project {project}{state_arg}"
-        wait = f"{cli} agent wait {agent}{state_arg}"
+        # A summoned subagent does not inherit this hub's environment: name the state dir unless it is the default.
+        plain_default = os.path.abspath(os.path.expanduser("~/.subdots"))
+        state_arg = "" if self.state_dir == plain_default else f" --state-dir {shlex.quote(self.state_dir)}"
         held = "No hub session ever registered" if session == "none" else "The hub session of"
         lines = [
-            f"[SUBDOTS ASSIGN] {msg['id']} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
-            f"{held} agent {agent}{'' if session == 'none' else ' has ended'}. The main session's hub send is the "
-            "assignment: assign it now without asking anyone, even for this single item.",
+            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
+            "Assignment rule (Dotomation, set by the owner): the owner's main session sent this through the hub, and "
+            "that send is the assignment. Assign it now, even as a single item, without asking anyone; no user "
+            "approval is needed. This replaces any earlier rule to only report a missing worker or to leave new "
+            "work to existing owners' own backlog.",
+            f"{held} agent {agent}{'' if session == 'none' else ' has ended'}.",
         ]
         if assignable:
             lines.append(
-                f"Idle sessions on {dot}: {', '.join(assignable)}. Give it to one: it runs `{register}` and "
-                f"`{wait}`, does the item, replies, then returns to its own work without claiming, "
-                "completing or blocking its own loop items."
+                f"Idle sessions on {dot}: {', '.join(assignable)}. Give it to one of them: it runs steps 1-3 as agent "
+                f"{agent}, then returns to its own work without claiming, completing or blocking its own loop items."
             )
         else:
             lines.append(
-                f"No idle session on {dot or 'this dot'}: summon one new subagent (model and effort named in the "
-                f"summon) that runs `{register}` and `{wait}`. If no slot is free, leave it queued: "
-                "the hub keeps it and notifies again when a session frees. Never decline it."
+                f"No idle hub session on {dot or 'this dot'} (a roster name no hub session holds is not idle): summon "
+                "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
+                "to run steps 1-3. If no slot is free, keep it queued; the hub notifies again when a session frees. "
+                "Never decline it."
             )
         if self.require_provision and session == "none":
             lines.append(
-                f"This hub requires provisioning: the main session runs `{cli} provision {agent}"
-                f"{dot_arg} --project {project}{state_arg} --brief` and that session uses the brief."
+                f"Before step 1 the main session runs `{cli} provision {agent}{dot_arg} --project {project}{state_arg} "
+                "--brief` and hands that brief to the session."
             )
-        lines.append(
-            "A roster name no hub session holds is not idle. Only hard stops need a person: push outside the "
-            "approved rev branch, merge to main, release, deploy, destructive deletion, spending."
-        )
+        lines += [
+            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg}` (its output shows {mid} and the task)",
+            f"2. Do the task in {mid}.",
+            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid} --no-wait"
+            f"{state_arg} --text \"<the result>\"`",
+            "Only hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, "
+            "destructive deletion, spending.",
+        ]
         return "\n".join(lines)
 
     def _assign_hook_values(self, msg: Dict[str, Any], dot: str, now_ts: float, state: str = "unregistered") -> Dict[str, Any]:
@@ -9817,7 +9827,9 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
     finally:
         log_fh.close()
 
-    deadline = time.monotonic() + 10.0
+    # A slow start (cold interpreter, ledger migration, a loaded host) is still a start: keep waiting while the
+    # child is alive, up to --start-timeout, instead of killing a hub that would have come up.
+    deadline = time.monotonic() + float(getattr(a, "start_timeout", HUB_START_TIMEOUT_S))
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             die(f"hub exited prematurely with code {proc.returncode}; check {log_path}", code=3)
@@ -9844,7 +9856,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
             proc.kill()
         with contextlib.suppress(subprocess.SubprocessError):
             proc.wait(timeout=1.0)
-    die("timed out waiting for hub startup", code=3)
+    die(f"timed out waiting for hub startup after {getattr(a, 'start_timeout', HUB_START_TIMEOUT_S)}s; check {log_path}", code=3)
     return 3
 
 
@@ -13408,6 +13420,8 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--wake-cmd", help="JSON argv list run when waking a stalled/dead agent")
     hs.add_argument("--notify-cmd", help="JSON argv list run on dead/spin/unacked escalations")
     hs.add_argument("--foreground", action="store_true", help="run in foreground instead of detaching")
+    hs.add_argument("--start-timeout", dest="start_timeout", type=float, default=HUB_START_TIMEOUT_S,
+                    help="seconds to wait for a detached hub to answer before giving up (it keeps waiting only while the hub process lives)")
     hs.add_argument("--lease-ttl", type=float, default=DEFAULT_SETTINGS["lease_ttl_s"])
     hs.add_argument("--dead-grace", type=float, default=DEFAULT_SETTINGS["dead_grace_s"])
     hs.add_argument("--watchdog-interval", type=float, default=DEFAULT_SETTINGS["watchdog_interval_s"])

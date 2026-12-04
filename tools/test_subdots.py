@@ -5,9 +5,12 @@ anti-spin interventions, Reverse/Stdio MCP, and .dots-ops/ compatibility."""
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -29,6 +32,9 @@ if TOOLS_DIR not in sys.path:
 import dots as d
 import dots_monitor as dm
 import subdots as sd
+
+# `hub start` waits up to sd.HUB_START_TIMEOUT_S for a live hub; the subprocess limit must outlast that.
+HUB_START_CLI_TIMEOUT = sd.HUB_START_TIMEOUT_S + 30.0
 
 
 def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None):
@@ -92,7 +98,7 @@ class HubTestBase(unittest.TestCase):
         res = cli_run(
             ["hub", "start", "--state-dir", self.state_dir, "--json"] + list(extra_args),
             self.state_dir,
-            timeout=15.0,
+            timeout=HUB_START_CLI_TIMEOUT,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
@@ -112,7 +118,7 @@ class TestHubLifecycleAndSecurity(HubTestBase):
     def test_hub_start_permissions_socket_fallback_and_persistence_across_restart(self):
         # Create a very long path so macOS sun_path (>96 bytes) exercises /tmp/sd-<hash>/c.sock fallback.
         long_dir = os.path.join(self._tmp.name, "x" * 95, "subdots")
-        res = cli_run(["hub", "start", "--state-dir", long_dir, "--json"], long_dir)
+        res = cli_run(["hub", "start", "--state-dir", long_dir, "--json"], long_dir, timeout=HUB_START_CLI_TIMEOUT)
         self.assertEqual(res.returncode, 0, res.stderr)
         try:
             self.assertEqual(stat.S_IMODE(os.stat(long_dir).st_mode), 0o700)
@@ -135,7 +141,7 @@ class TestHubLifecycleAndSecurity(HubTestBase):
             self.assertEqual(st_down.returncode, 3)
 
             # Restart hub on same state dir and confirm SQLite WAL persisted agent & queued message.
-            res2 = cli_run(["hub", "start", "--state-dir", long_dir, "--json"], long_dir)
+            res2 = cli_run(["hub", "start", "--state-dir", long_dir, "--json"], long_dir, timeout=HUB_START_CLI_TIMEOUT)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             status_res = cli_run(["status", "w1", "--state-dir", long_dir, "--json"], long_dir)
             self.assertEqual(status_res.returncode, 0, status_res.stderr)
@@ -1680,7 +1686,7 @@ class TestRound2RegressionAndHardening(HubTestBase):
 
     def test_lifecycle_spaces_lock_sigkill_and_sqlite_permissions(self):
         space_dir = os.path.join(self._tmp.name, "dir with spaces", "sub dots state")
-        res1 = cli_run(["hub", "start", "--state-dir", space_dir, "--json"], space_dir, timeout=15.0)
+        res1 = cli_run(["hub", "start", "--state-dir", space_dir, "--json"], space_dir, timeout=HUB_START_CLI_TIMEOUT)
         self.assertEqual(res1.returncode, 0, res1.stderr)
         try:
             rt = sd.read_runtime(space_dir)
@@ -1693,7 +1699,7 @@ class TestRound2RegressionAndHardening(HubTestBase):
                     self.assertEqual(stat.S_IMODE(os.stat(aux).st_mode), 0o600)
 
             # Idempotent start reports already_running=True, while acquiring raw hub.lock is refused (HUB_ALREADY_RUNNING).
-            dup = cli_run(["hub", "start", "--state-dir", space_dir, "--json"], space_dir, timeout=10.0)
+            dup = cli_run(["hub", "start", "--state-dir", space_dir, "--json"], space_dir, timeout=HUB_START_CLI_TIMEOUT)
             self.assertEqual(dup.returncode, 0, dup.stderr)
             self.assertTrue(json.loads(dup.stdout).get("already_running"))
             with self.assertRaises(sd.HubError) as lock_ctx:
@@ -1706,7 +1712,7 @@ class TestRound2RegressionAndHardening(HubTestBase):
 
         # SIGKILL stale hub -> hub stop cleans up stale runtime/socket files.
         space_dir2 = os.path.join(self._tmp.name, "dir with spaces", "sigkill state")
-        res2 = cli_run(["hub", "start", "--state-dir", space_dir2, "--json"], space_dir2, timeout=15.0)
+        res2 = cli_run(["hub", "start", "--state-dir", space_dir2, "--json"], space_dir2, timeout=HUB_START_CLI_TIMEOUT)
         self.assertEqual(res2.returncode, 0, res2.stderr)
         rt2 = sd.read_runtime(space_dir2)
         sock_path2 = rt2["socket_path"]
@@ -4495,7 +4501,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
 
         # Online v1.3 Hub start migrates columns cleanly and preserves legacy contract/agent
         self.assertEqual(
-            cli_run(["hub", "start", "--state-dir", leg_dir, "--json"], leg_dir).returncode,
+            cli_run(["hub", "start", "--state-dir", leg_dir, "--json"], leg_dir, timeout=HUB_START_CLI_TIMEOUT).returncode,
             0,
         )
         try:
@@ -5411,6 +5417,102 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         self.core.watchdog_tick()
         self.assertEqual(len(self.notices(mid)), 4)
         self.assertEqual(self.delivery_state(mid), "queued")
+
+
+class TestHubStartUnderLoad(unittest.TestCase):
+    """`hub start` on a loaded host: a hub that is alive but slow to answer is waited for, not killed at a fixed
+    10 s; one that never answers is still stopped at --start-timeout. A fake clock replaces real waiting."""
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self.terminated = False
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    def run_start(self, ready_after_s, extra=()):
+        clock = [1000.0]
+        proc = self.FakeProc()
+        token = "a" * 48
+
+        def fake_rpc(state_dir, method, params=None, timeout=None):
+            if method == "hub.status" and clock[0] >= 1000.0 + ready_after_s:
+                return {"pid": 4242, "http_url": f"http://127.0.0.1:1/{token}", "mcp_url": f"http://127.0.0.1:1/{token}/mcp"}
+            raise OSError("hub not answering yet")
+
+        def fake_sleep(s):
+            clock[0] += max(float(s), 0.5)
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sd.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(sd, "control_rpc", side_effect=fake_rpc), \
+                mock.patch.object(sd.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(sd.time, "sleep", side_effect=fake_sleep), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            argv = ["hub", "start", "--state-dir", os.path.join(td, "st"), "--json", *extra]
+            try:
+                rc = sd.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, proc, out.getvalue()
+
+    def test_a_live_hub_slower_than_ten_seconds_still_starts(self):
+        rc, proc, out = self.run_start(ready_after_s=25.0)
+        self.assertEqual(rc, 0)
+        self.assertFalse(proc.terminated)
+        self.assertEqual(json.loads(out)["pid"], 4242)
+
+    def test_a_hub_that_never_answers_is_stopped_at_the_start_timeout(self):
+        rc, proc, _ = self.run_start(ready_after_s=10_000.0, extra=("--start-timeout", "30"))
+        self.assertEqual(rc, 3)
+        self.assertTrue(proc.terminated)
+
+
+class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
+    """The Dots root may read only the doorbell, so its numbered commands must work as written from a fresh shell
+    (no hub environment), deliver the message on registration, and land exactly one result for that message."""
+
+    def test_numbered_commands_register_and_reply_once_for_the_sent_message(self):
+        self.start_hub()
+        sent = cli_run(["send", "probe-door", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                        "--request-id", "rq-door-1", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        res = json.loads(sent.stdout)
+        mid = res["message"]["id"]
+        commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
+        self.assertEqual(sorted(commands), [1, 3])
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+
+        def run_step(cmd):
+            argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
+                    for a in shlex.split(cmd)]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+        reg = run_step(commands[1])
+        self.assertEqual(reg.returncode, 0, reg.stderr)
+        self.assertIn(mid, reg.stdout)
+        rep = run_step(commands[3])
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+
+        inbox = cli_run(["inbox", "probe-door", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(inbox.returncode, 0, inbox.stderr)
+        replies = [m for m in json.loads(inbox.stdout)["messages"] if m["re_id"] == mid]
+        self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
+        brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
 
 
 if __name__ == "__main__":
