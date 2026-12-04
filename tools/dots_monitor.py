@@ -57,6 +57,8 @@ FRACTION_RE = re.compile(r"\.([0-9]+)")
 CLASS_ORDER = ("BLOCKED", "UNPROVEN", "DONE", "STALLED", "WORKING", "QUIET",
                "ACTIVITY_UNKNOWN", "LEGACY", "NO_RECORD")
 MAX_LIVE_FILES = 200
+# A loop state grows with every done item; dots.py reads it up to MAX_JSONL_BYTES (16 MiB). Same cap here.
+LOOP_STATE_MAX_BYTES = 16 * 1024 * 1024
 
 DEFAULT_CONFIG = {
     "ledger": {"host": "local", "root": "~/.dots-ops/live", "dots": ["DOT-A", "DOT-B"]},
@@ -66,7 +68,7 @@ DEFAULT_CONFIG = {
     "thresholds": {"stall_minutes": 30, "active_window_minutes": 15, "long_window_minutes": 60,
                    "start_churn_window_minutes": 60, "start_churn_repeats": 3,
                    "stuck_work_minutes": 30, "loop_blocked_minutes": 1440},
-    "limits": {"tail_bytes": 262144, "roster_max_bytes": 1048576, "loop_state_max_bytes": 1048576,
+    "limits": {"tail_bytes": 262144, "roster_max_bytes": 1048576, "loop_state_max_bytes": LOOP_STATE_MAX_BYTES,
                "command_timeout_seconds": 25, "gh_timeout_seconds": 25},
     "daemon_health": {"enabled": False, "window_minutes": 30, "max_session_files": 20, "tail_bytes": 131072},
 }
@@ -350,7 +352,7 @@ def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_ro
     """Read each dot's live files and roster; with ``loops_root``, also its ``loops/<DOT>/*.state.json``."""
     tbytes = max(1, int(tail_bytes))
     rmax = max(1, int(roster_max_bytes or tbytes))
-    lmax = max(1, int(loop_max_bytes or rmax))
+    lmax = max(1, int(loop_max_bytes or LOOP_STATE_MAX_BYTES))
     quoted_root = _remote_path(root)
     parts = ["set -u", "export LC_ALL=C", 'root=%s' % quoted_root, probe_reader(tbytes, nonce)]
     if loops_root is not None:
@@ -448,7 +450,7 @@ def collect_ledger(config, transport, errors):
     nonce = new_nonce()
     script = ledger_script(ledger["root"], dots, tail_bytes, nonce, roster_max_bytes=roster_max_bytes,
                            loops_root=loops_root_for(ledger),
-                           loop_max_bytes=limits.get("loop_state_max_bytes", 1048576))
+                           loop_max_bytes=limits.get("loop_state_max_bytes", LOOP_STATE_MAX_BYTES))
     out, error = transport.run(ledger["host"], script)
     if error:
         errors.append({"source": "ledger", "host": ledger["host"], "detail": error})
@@ -1698,7 +1700,7 @@ def build_snapshot(config, transport, now, errors=None):
         work_slot = stuck_work.get(dot)
         loop_found, loops_checked = loop_findings(
             dot, (ledger.get(dot) or {}).get("loops"), config["ledger"]["host"], loops_root, now,
-            _threshold(config, "loop_blocked_minutes", 1440), limits.get("loop_state_max_bytes", 1048576), errors)
+            _threshold(config, "loop_blocked_minutes", 1440), limits.get("loop_state_max_bytes", LOOP_STATE_MAX_BYTES), errors)
         dots[dot]["stuck"] = sorted((work_slot["findings"] if work_slot else []) + loop_found,
                                     key=lambda f: (f["since"], f["kind"], f["id"]))
         dots[dot]["stuck_checked"] = {"daemon_work": bool(work_slot and work_slot["checked"]),

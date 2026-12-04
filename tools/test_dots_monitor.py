@@ -1414,8 +1414,16 @@ class TestStuckLoopItems(unittest.TestCase):
             command = item["action"].split("re-queue it: ", 1)[1]
             Path(base, "loops", "DOT-A", "yomanchi-theme.contract.json").write_text(json.dumps(
                 {"v": 1, "dot": "DOT-A", "track": "yomanchi-theme", "project": "example"}), encoding="utf-8")
+            # Run it on the interpreter under test, with the auto-update off: python3 from PATH would
+            # be another interpreter, and dots.py would otherwise ask api.github.com for a release.
+            argv = shlex.split(command)
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-            run = subprocess.run(["/bin/sh", "-c", command], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
+            while "=" in argv[0]:
+                key, value = argv.pop(0).split("=", 1)
+                env[key] = value
+            self.assertEqual(argv[:2], ["python3", "dots.py"])
+            env["DOTS_AUTO_UPDATE"] = "0"
+            run = subprocess.run([sys.executable, "-B"] + argv[1:], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
                                  env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("LOOP_ENQUEUED", run.stdout)
@@ -1434,6 +1442,20 @@ class TestStuckLoopItems(unittest.TestCase):
                              ["DOT-A: loop broken state is not a JSON object"])
             self.assertFalse(snap["dots"]["DOT-A"]["stuck_checked"]["loop_item"])
             snap = self.snap(base, loop_blocked_minutes=600)
+            self.assertEqual([f["id"] for f in snap["dots"]["DOT-A"]["stuck"]], [item["id"]])
+
+    def test_state_between_one_and_sixteen_mib_is_read(self):
+        # dots.py reads a loop state up to 16 MiB; the monitor must list its blocked items, not error.
+        item = loop_item("l-20261120T000000Z-dddd", "parked long ago", blocked_minutes_ago=5000)
+        done = [loop_item("l-20261101T000000Z-%04d" % n, "x" * 600) for n in range(3000)]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ops_base(tmp, {"long-track": loop_state(blocked=[item], done=done)})
+            size = os.path.getsize(os.path.join(base, "loops", "DOT-A", "long-track.state.json"))
+            self.assertGreater(size, 1024 * 1024)
+            self.assertLess(size, 16 * 1024 * 1024)
+            errors = []
+            snap = self.snap(base, errors)
+            self.assertEqual(stuck_errors(errors), [])
             self.assertEqual([f["id"] for f in snap["dots"]["DOT-A"]["stuck"]], [item["id"]])
 
     def test_dot_without_loops_folder_is_not_an_error(self):
