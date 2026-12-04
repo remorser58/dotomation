@@ -25,7 +25,6 @@ import base64
 import contextlib
 import datetime
 import fcntl
-import glob
 import hashlib
 import hmac
 import ipaddress
@@ -1553,19 +1552,6 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
     return doc, None
 
 
-def _loop_state_repair(ops_base, ev):
-    """The repair dots.py names for a held loop state, built from the state path under ops_base; None when the
-    event's dot or track is not a plain token."""
-    dot, track = str(ev.get("dot") or ""), str(ev.get("track") or "")
-    if not TOKEN_RE.fullmatch(dot) or not TOKEN_RE.fullmatch(track):
-        return None
-    path = os.path.join(ops_base, "loops", dot, f"{track}.state.json")
-    kept = sorted(glob.glob(glob.escape(path) + ".unreadable-*"))
-    if not kept:
-        return f"repair {path} (or delete it to restart the track empty)"
-    return f"repair {kept[-1]} and move it back to {path} (or delete it to restart the track empty)"
-
-
 def _wgpt_command_processes(pid):
     """(names, error): the processes under the daemon pid that still run. Only a direct child of the daemon named
     as its tunnel helper is left out, with its subtree; a helper name deeper down is a command like any other.
@@ -2464,11 +2450,13 @@ def _run_once_locked(cfg, pilot_dir):
                     + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume",
                                                                              str(ev.get("dot")), str(track)]))
         elif why == "LOOP_STATE_UNREADABLE":
-            # a held state stops the track until a person repairs it. {task} carries the repair, but dots.py cuts
-            # placeholders at 200 characters, so the paths are read from this pilot's own ops base when it can.
+            # a held state stops the track until a person repairs it. dots.py names the repair in `loop status`
+            # (state_fix); {task} carries it too, but cut at 200 characters, so it is only the fallback.
             nkey = f"notify:{ev.get('dot')}:{why}:{track}"
             title = f"{why} {ev.get('dot')}/{track}"
-            line = f"loop track {track} is held because its state cannot be read; {_loop_state_repair(ops_base, ev) or ev.get('task')}"
+            fix = next((lt.get("state_fix") for lt in loop_tracks
+                        if isinstance(lt, dict) and lt.get("track") == track and lt.get("state_fix")), None)
+            line = f"loop track {track} is held because its state cannot be read; {fix or ev.get('task')}"
         else:
             nkey = f"notify:{ev.get('dot')}:{ev.get('id') or why}"
             title = f"WATCH_NOTIFY {ev.get('dot')}"

@@ -5078,6 +5078,7 @@ def loop_status(a):
                 "last_agent": sdoc.get("last_agent"),
                 "idle_min": None if idle_m is None else round(idle_m),
                 "state_error": s_why,
+                "state_fix": _loop_state_fix(dot, track) if s_why else None,
             })
     if a.json:
         print(json.dumps(_redact_tree({"t": now(), "tracks": items}), ensure_ascii=False, indent=1))
