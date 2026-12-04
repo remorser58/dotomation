@@ -205,14 +205,15 @@ ASIDE_TIMEOUT = 150
 
 _DOT_JS_FIELD = r'''
 async function dotField(t) {
-  // The single instructions field, once the page is loaded and its value has stayed the same for 1.5 s.
+  // The single instructions field, once the page is loaded and its value has stayed the same for 1.5 s (5 s
+  // when it is empty, so a field whose saved text arrives late is not taken for an empty one).
   let last = null, same = 0;
   for (let i = 0; i < 100; i++) {
     const s = await t.evaluate(() => {
       const ta = document.querySelectorAll("textarea");
       return [ta.length, ta.length === 1 ? ta[0].value : null, ta.length === 1 ? ta[0].maxLength : -1, document.readyState];
     }).catch(() => [0, null, -1, ""]);
-    if (s[0] === 1 && s[3] === "complete" && s[1] === last) { if (++same >= 6) return { text: s[1], maxlength: s[2] }; }
+    if (s[0] === 1 && s[3] === "complete" && s[1] === last) { if (++same >= (s[1] === "" ? 20 : 6)) return { text: s[1], maxlength: s[2] }; }
     else same = 0;
     last = s[1];
     await sleep(250);
@@ -235,7 +236,8 @@ try {
     prev = s[0];
     await sleep(250);
   }
-  const m = /^\/dots\/([0-9a-f-]{36})(~|$)/.exec(prev || "");
+  // Only a path that settled counts: a page stuck at the requested link must not pass for its owner.
+  const m = same >= 3 ? /^\/dots\/([0-9a-f-]{36})(~|$)/.exec(prev || "") : null;
   if (m) out.dot = m[1] === REQ.dot_id ? "match" : "other";
   if (out.dot === "match") {
     await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
@@ -282,8 +284,8 @@ console.log("DOT_RULES_RESULT " + JSON.stringify(out));
 
 
 def aside_bin() -> Optional[str]:
-    """The Aside CLI: $DOTS_ASIDE (empty turns the sync off), else `aside` on PATH, else ~/.local/bin/aside.
-    Never read from dots.json, which the dot root can write."""
+    """The Aside CLI: $DOTS_ASIDE when set (empty or missing means none here), else `aside` on PATH, else
+    ~/.local/bin/aside. Never read from dots.json, which the dot root can write."""
     env = os.environ.get("DOTS_ASIDE")
     for cand in ([env] if env is not None else [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -295,7 +297,7 @@ def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tup
     """(exit code, stdout, first stderr line) of one Aside CLI call."""
     try:
         p = subprocess.run([aside, *args], input=script, stdin=None if script is not None else subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=ASIDE_TIMEOUT)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ASIDE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return 124, "", f"no answer in {ASIDE_TIMEOUT}s"
     except OSError as exc:
@@ -307,7 +309,8 @@ def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tup
 def _aside_page(aside: str, profile: str, req: Dict[str, Any], body: str) -> Tuple[Optional[Dict[str, Any]], str]:
     script = "const REQ = " + json.dumps(req, ensure_ascii=True) + ";\n" + _DOT_JS_FIELD + body
     rc, out, err = _aside_run(aside, ["repl", "--profile", profile, "--file", "-"], script)
-    for line in reversed(out.splitlines() if rc == 0 else []):
+    # Split on "\n" only: JSON.stringify leaves U+2028, U+2029 and U+0085 raw, and splitlines() would cut there.
+    for line in reversed(out.split("\n") if rc == 0 else []):
         if line.startswith("DOT_RULES_RESULT "):
             try:
                 doc = json.loads(line[len("DOT_RULES_RESULT "):])
@@ -469,9 +472,14 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
         for x in dots:
             args += ["--dot", x["id"]]
         try:
-            p = subprocess.run(args, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800,
+            p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=1800,
                                env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
             lines = p.stdout.splitlines()
+            if p.returncode not in (0, 1):
+                err = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), f"exit {p.returncode}")
+                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); "
+                             f"run `python3 {shlex.quote(str(updated_script))} dot-rules`")
         except (OSError, subprocess.TimeoutExpired) as exc:
             lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); run `python3 {shlex.quote(str(updated_script))} dot-rules`"]
     for line in lines:

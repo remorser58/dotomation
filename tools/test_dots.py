@@ -3939,8 +3939,9 @@ else:
     out = {"op": "write", "status": "saved", "readback": prof["text"]}
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(st, fh)
-print("a line the page printed")
-print("DOT_RULES_RESULT " + json.dumps(out))
+print("a line the page printed", flush=True)
+# Raw UTF-8 like JSON.stringify, which leaves U+2028, U+2029 and U+0085 unescaped.
+sys.stdout.buffer.write(("DOT_RULES_RESULT " + json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))
 '''
 DOT_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 DOT_LINK = f"https://chatgpt.com/dots/{DOT_UUID}~0123456789abcdef0123456789abcdef"
@@ -4059,6 +4060,13 @@ class DotRulesTests(unittest.TestCase):
                     self.assertEqual(self.writes(), [])
                 state = aside_state(self.env)["profiles"]
                 self.assertTrue(all(d.DOT_RULES_BEGIN not in p["text"] for p in state.values()), state)
+
+    def test_instructions_with_unicode_line_separators_sync(self):
+        own = "one\u2028two\u2029three\u0085four"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}")
+        self.assertIn("DOT_RULES DOT-A added ", res.stdout, res.stdout + res.stderr)
+        self.assertEqual(self.text(), own + "\n\n" + self.block + "\n")
 
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})
