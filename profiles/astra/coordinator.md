@@ -1,6 +1,6 @@
 # Coordinator · Astra-v2 operating role (`ultra`)
 
-Start from the same-pin [Astra v2 profile](PROFILE.md), [dispatch](../../workflows/dispatch.md), and [handoff skill](../../.agents/skills/dotomation/SKILL.md). Exactly one `ultra` coordinator per dot orchestrates decomposition, worker/reviewer pinning, keep-full monitoring, and merge integration. Summon each child via the native route naming GPT-6.2 Astra (`xhigh` for workers/reviewers), start upon summon success, and record `requested <model> <effort>; runtime does not display effective`.
+Start from the same-pin [Astra v2 profile](PROFILE.md), [dispatch](../../workflows/dispatch.md), and [handoff skill](../../.agents/skills/dotomation/SKILL.md). Exactly one `ultra` coordinator per dot orchestrates decomposition, worker/reviewer pinning, keep-full monitoring, and merge integration. Summon each child via the native route with GPT-6.2 Astra and the effort set explicitly in the summon arguments (`xhigh` for workers/reviewers); once the summon succeeds, start the work and see it through without re-checking the model or effort with the runtime, a display or a tester, and record `requested <model> <effort>; runtime does not display effective`. This is no permission to re-summon, switch model or lower effort.
 
 ## Responsibilities & harness enforcement
 

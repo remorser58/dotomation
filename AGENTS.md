@@ -1,6 +1,6 @@
-# Maintainer notes (`v1.4`)
+# Maintainer notes (`v1.5`)
 
-This repository supports two user-selectable operating modes — **Mode 1 (`dots-only`)** in `modes/dots-only/` (Dots quota only, zero local quota) and **Mode 2 (`sub-dots`)** in `modes/sub-dots/` + `tools/subdots.py` (reverse `web-gpt-agent` local-to-subagent steering) — alongside the instruction/skill layer (aligned with `dbc-hbin/omp-superkit@0159023e` SUPER/Superstack/Astra-v2) and the four owner-requested Python 3.9+ stdlib tools below. The skill's entry point is [.agents/skills/dotomation/SKILL.md](.agents/skills/dotomation/SKILL.md); read it and [dispatch](workflows/dispatch.md) before editing the kit. Preserve strict schemas in `protocol/` (`memory-v1.schema.json` has `additionalProperties: false` — never add extra keys to `memory/<DOT>/<agent>.json`; store Mode 1 loop/Astra tracking in `loops/<DOT>/<track>.state.json`).
+This repository supports two user-selectable operating modes — **Mode 1 (`dots-only`)** in `modes/dots-only/` (Dots quota only, zero local quota) and **Mode 2 (`sub-dots`)** in `modes/sub-dots/` + `tools/subdots.py` (reverse `web-gpt-agent` local-to-subagent steering) — alongside the instruction/skill layer (aligned with `dbc-hbin/omp-superkit@93982d9f` SUPER/Superstack/Astra-v2) and the four owner-requested Python 3.9+ stdlib tools below. The skill's entry point is [.agents/skills/dotomation/SKILL.md](.agents/skills/dotomation/SKILL.md); read it and [dispatch](workflows/dispatch.md) before editing the kit. Preserve strict schemas in `protocol/` (`memory-v1.schema.json` has `additionalProperties: false` — never add extra keys to `memory/<DOT>/<agent>.json`; store Mode 1 loop/Astra tracking in `loops/<DOT>/<track>.state.json`).
 
 Verification: run all three Python 3.9/3.12/3.14 unittest suites sequentially with `PYTHONDONTWRITEBYTECODE=1` and `-B`, verify cross-tool Astra v2 parity (`dots.py` == `subdots.py`), verify hook scripts cleanly, and never bundle third-party dependencies, credentials, private paths, or `__pycache__`.
 
@@ -10,7 +10,7 @@ Read-only activity observer ([monitoring](workflows/monitoring.md)) comparing li
 
 ## The second exception: `tools/dots.py`
 
-Single-file Python 3.9+ stdlib helper ([direct mail](workflows/direct-mail.md#steering-send-wait-reply), [Mode 1 README](modes/dots-only/README.md)) implementing `tick`, `board`, `memo`, `send`, `inbox`, `read`, `reply`, `wait`, `init`, `watch`, `prompt`, `loop` (`init|enqueue|claim|ack|progress|complete|block|pause|resume|status`), and release `update`. Keeps `memory-v1.schema.json` untouched while compiling and enforcing `[ASTRA_HARNESS_PROFILE v2]` (`ASTRA_SOURCE_PIN = "0159023e"`) inside `prompt` and `loop`. `SECRET` redaction covers PEM/PGP private key blocks and quoted secret assignments.
+Single-file Python 3.9+ stdlib helper ([direct mail](workflows/direct-mail.md#steering-send-wait-reply), [Mode 1 README](modes/dots-only/README.md)) implementing `tick`, `board`, `memo`, `send`, `inbox`, `read`, `reply`, `wait`, `init`, `watch`, `prompt`, `loop` (`init|enqueue|claim|ack|progress|complete|block|pause|resume|status`), and release `update`. Keeps `memory-v1.schema.json` untouched while compiling and enforcing `[ASTRA_HARNESS_PROFILE v2]` (`ASTRA_SOURCE_PIN = "93982d9f"`) inside `prompt` and `loop`. `SECRET` redaction covers PEM/PGP private key blocks and quoted secret assignments.
 
 ## The third exception: `tools/subdots.py` (Mode 2: `sub-dots`)
 

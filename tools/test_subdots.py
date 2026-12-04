@@ -417,6 +417,117 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertEqual(json.loads(body)["messages"], [])
         self.assertEqual(wait_until(lambda: os.path.exists(notify_log) and pathlib.Path(notify_log).read_text()), "UNACKED_DELIVERY_FAILED")
 
+    def test_reply_resent_after_lost_response_is_stored_and_delivered_once(self):
+        self.start_hub()
+        self.register_agent("w1")
+        mid = json.loads(
+            cli_run(["send", "w1", "task", "T1", "--text", "do T1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
+        )["message"]["id"]
+        reply = ["agent", "reply", "w1", "result", "T1", "--re", mid, "--no-wait", "--state-dir", self.state_dir, "--json"]
+        first = cli_run(reply + ["--text", "T1 done"], self.state_dir)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        # The agent never saw the first response and sends the identical reply again.
+        resent = cli_run(reply + ["--text", "T1 done"], self.state_dir)
+        self.assertEqual(resent.returncode, 0, resent.stderr)
+        self.assertEqual(json.loads(resent.stdout)["reply"]["id"], json.loads(first.stdout)["reply"]["id"])
+        self.assertTrue(json.loads(resent.stdout)["deduped"])
+
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        self.start_hub()
+
+        def results_for_request():
+            inbox = json.loads(cli_run(["inbox", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+            return [m["text"] for m in inbox["messages"] if m["re_id"] == mid and m["kind"] == "result"]
+
+        self.assertEqual(results_for_request(), ["T1 done"])
+        # A corrected result is new information, not a resend: it is kept beside the first one.
+        corrected = cli_run(reply + ["--text", "T1 done, corrected"], self.state_dir)
+        self.assertEqual(corrected.returncode, 0, corrected.stderr)
+        self.assertEqual(results_for_request(), ["T1 done", "T1 done, corrected"])
+
+    def test_resume_redelivers_only_unacknowledged_work(self):
+        self.start_hub()
+        reg = self.register_agent("w1")
+        rt = sd.read_runtime(self.state_dir)
+        send = ["--state-dir", self.state_dir, "--json"]
+        started = json.loads(cli_run(["send", "w1", "task", "T1", "--text", "started", *send], self.state_dir).stdout)["message"]["id"]
+        unseen = json.loads(cli_run(["send", "w1", "task", "T2", "--text", "never acked", *send], self.state_dir).stdout)["message"]["id"]
+        code, body = http_raw(
+            f"{rt['http_url']}/agent/poll",
+            method="POST",
+            body={"agent_id": "w1", "epoch": reg["epoch"], "session_token": reg["session_token"], "hold_s": 0.0},
+        )
+        self.assertEqual(code, 200, body)
+        self.assertEqual([m["id"] for m in json.loads(body)["messages"]], [started, unseen])
+        # The old session acknowledged T1 (it may already be running it) and then died before seeing T2's ack.
+        ack = cli_run(["agent", "ack", "w1", started, "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+
+        resumed = json.loads(cli_run(["agent", "resume", "w1", *send], self.state_dir).stdout)
+        self.assertEqual([m["id"] for m in resumed["messages"]], [unseen])
+
+    def test_agent_wait_survives_hub_restart_and_receives_work_once(self):
+        self.start_hub()
+        self.register_agent("w1")
+        with subprocess.Popen(
+            [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "agent", "wait", "w1",
+             "--timeout", "20", "--chunk", "2", "--json", "--state-dir", self.state_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
+        ) as wait_proc:
+            try:
+                self.assertTrue(wait_until(
+                    lambda: json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]["active_poll_count"] > 0
+                ))
+                self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+                self.start_hub()
+                mid = json.loads(
+                    cli_run(["send", "w1", "task", "T1", "--text", "after restart", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
+                )["message"]["id"]
+                out, err = wait_proc.communicate(timeout=25.0)
+            finally:
+                if wait_proc.poll() is None:
+                    wait_proc.kill()
+                    wait_proc.communicate()
+        self.assertEqual(wait_proc.returncode, 0, err)
+        self.assertEqual([m["id"] for m in json.loads(out.strip().splitlines()[-1])["messages"]], [mid])
+
+    def test_ask_survives_hub_restart_and_receives_its_reply(self):
+        self.start_hub()
+        self.register_agent("w1")
+        with subprocess.Popen(
+            [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "ask", "w1", "--task", "Q1", "--text", "ok?",
+             "--timeout", "20", "--json", "--state-dir", self.state_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
+        ) as ask_proc:
+            try:
+                qid = wait_until(lambda: next(
+                    (m["id"] for m in json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
+                     if m["task"] == "Q1" and m["direction"] == "to_agent"),
+                    None,
+                ))
+                self.assertIsNotNone(qid)
+                self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+                self.start_hub()
+                rep = cli_run(
+                    ["agent", "reply", "w1", "answer", "Q1", "--re", qid, "--text", "yes", "--no-wait", "--state-dir", self.state_dir],
+                    self.state_dir,
+                )
+                self.assertEqual(rep.returncode, 0, rep.stderr)
+                out, err = ask_proc.communicate(timeout=25.0)
+            finally:
+                if ask_proc.poll() is None:
+                    ask_proc.kill()
+                    ask_proc.communicate()
+        self.assertEqual(ask_proc.returncode, 0, err)
+        reply = json.loads(out)["reply"]
+        self.assertEqual((reply["re_id"], reply["text"]), (qid, "yes"))
+
 
 class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):
     def test_supervised_exec_mid_command_interrupt_kills_process_group(self):
@@ -3883,10 +3994,10 @@ class TestMode2AutonomyAndWatchdogV12(HubTestBase):
 
 class TestAstraSubagentHarnessV13(HubTestBase):
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.4.0")
-        self.assertEqual(sd.VERSION, "1.4.0")
+        self.assertEqual(d.VERSION, "1.5.0")
+        self.assertEqual(sd.VERSION, "1.5.0")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
-        self.assertEqual(sd.ASTRA_SOURCE_PIN, "0159023e")
+        self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
 
         for role in ("worker", "reviewer", "coordinator", None, "구현", "감사"):
             for mode in ("sub-dots", "dots-only"):
@@ -3913,7 +4024,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         )
         self.assertEqual(br_redacted.returncode, 0, br_redacted.stderr)
         self.assertIn("--- [MODE_2_AGENT_BRIEF] ---", br_redacted.stdout)
-        self.assertIn("Dotomation Mode 2: sub-dots v1.4", br_redacted.stdout)
+        self.assertIn("Dotomation Mode 2: sub-dots v1.5", br_redacted.stdout)
         self.assertIn("[ASTRA_HARNESS_PROFILE", br_redacted.stdout)
         self.assertIn("[REDACTED]", br_redacted.stdout)
 

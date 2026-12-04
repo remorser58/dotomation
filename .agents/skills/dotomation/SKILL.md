@@ -3,7 +3,7 @@ name: dotomation
 description: "Route approved Dots goal, SUPER/ULW/WISH, Superstack, plan, run, loop, research and specialist work through compiled Astra v2 harness enforcement, pinned peer handoffs, live records and checked evidence."
 ---
 
-# Dotomation (닷동화) · handoff-v1 (`v1.4`)
+# Dotomation (닷동화) · handoff-v1 (`v1.5`)
 
 ## Mode selection (1: `dots-only` vs 2: `sub-dots`)
 
@@ -13,7 +13,7 @@ Before routing work, identify which mode the user selected (`dots.json` `"mode"`
 
 ## Choose the requested behavior
 
-Start at [dispatch](../../../workflows/dispatch.md#confirm-the-run-and-target) for model/host/tool boundaries (`GPT-6.2 Astra`: `xhigh` for workers/reviewers, `ultra` for the one coordinator per dot; never Codex on any host), then route [goals](../../../workflows/goals.md) (`/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, legacy `/ulw*` aliases, branch-local `/superstack`, `/stop-continuation`/`/resume-continuation`, `/wish`) or [specialist recipes](../../../workflows/specialists.md).
+Start at [dispatch](../../../workflows/dispatch.md#confirm-the-run-and-target) for model/host/tool boundaries (`GPT-6.2 Astra`: `xhigh` for workers/reviewers, `ultra` for the one coordinator per dot, set explicitly in every summon and not re-checked with the runtime, a display or a tester once the summon succeeds; never Codex on any host), then route [goals](../../../workflows/goals.md) (`/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, legacy `/ulw*` aliases, branch-local `/superstack`, `/stop-continuation`/`/resume-continuation`, `/wish`) or [specialist recipes](../../../workflows/specialists.md).
 
 **Delegated Subagent Isolation (`subagent: true`):** Even when the local session/coordinator uses `/super` or `/superstack`, child subagents NEVER inherit parent `/super` or `/superstack` mode, never create extra goals or unrequested child agents, and execute strictly inside their pinned contract scope and Astra v2 role profile (`tools/dots.py prompt` / `tools/subdots.py prompt`).
 

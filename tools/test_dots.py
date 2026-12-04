@@ -3398,7 +3398,7 @@ class LoopTests(Base):
                     self.assertEqual(rj.returncode, 0, rj.stderr)
                     doc = json.loads(rj.stdout)
                     self.assertEqual(doc["version"], "astra-v2")
-                    self.assertEqual(doc["source_pin"], "0159023e")
+                    self.assertEqual(doc["source_pin"], "93982d9f")
                     self.assertEqual(doc["role"], role)
                     self.assertEqual(doc["mode"], mode)
                     self.assertEqual(doc["effort"], effort)
@@ -3881,7 +3881,7 @@ class LoopTests(Base):
         pr_doc = json.loads(pr_res.stdout)
         self.assertLessEqual(pr_doc["chars"], 3800)
         self.assertLess(pr_doc["chars"], 4000)
-        self.assertIn("0159023e", pr_doc["text"])
+        self.assertIn("93982d9f", pr_doc["text"])
         self.assertIn("separate GO", pr_doc["text"])
 
 

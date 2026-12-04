@@ -1,6 +1,6 @@
-# Dotomation (닷동화) · `v1.4`
+# Dotomation (닷동화) · `v1.5`
 
-Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하나를 선택해 세팅하고, `dbc-hbin/omp-superkit@0159023e`의 **SUPER/Superstack 워크플로우**와 **역할별 GPT-6.2 Astra v2 서브에이전트 프롬프트**를 **코드·훅·커넥터 지침·VM 워치독 수준으로 강제**하는 키트다. `python3 tools/dots.py init`을 실행하거나 아래 모드 문서를 보고 **1번(`dots-only`)** 과 **2번(`sub-dots`)** 중 하나를 고른다.
+Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하나를 선택해 세팅하고, `dbc-hbin/omp-superkit@93982d9f`의 **SUPER/Superstack 워크플로우**와 **역할별 GPT-6.2 Astra v2 서브에이전트 프롬프트**를 **코드·훅·커넥터 지침·VM 워치독 수준으로 강제**하는 키트다. `python3 tools/dots.py init`을 실행하거나 아래 모드 문서를 보고 **1번(`dots-only`)** 과 **2번(`sub-dots`)** 중 하나를 고른다.
 
 | 선택 | 모드 | 누구의 쿼터를 쓰나 | 핵심 목적 | 문서 / 도구 |
 |---|---|---|---|---|
@@ -9,7 +9,7 @@ Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하
 
 ---
 
-## Astra v2 서브에이전트 강제 하네스 (`omp-superkit@0159023e`)
+## Astra v2 서브에이전트 강제 하네스 (`omp-superkit@93982d9f`)
 
 문서(`profiles/astra/*.md`)만 수동으로 복붙하던 방식과 달리, v1.3부터는 [`tools/dots.py`](tools/dots.py)와 [`tools/subdots.py`](tools/subdots.py)가 동일한 컴파일 프로필(`astra_profile_bundle`, `role=worker|reviewer|coordinator`)을 내장해 자동으로 주입·검증한다:
 
@@ -73,14 +73,14 @@ python3 tools/subdots.py install-host-hooks --target antigravity --mode dots-onl
 
 ## 핵심 2: 목표·검증 워크플로 (`SUPER`, `Superstack`, Astra v2)
 
-- **SUPER 워크플로 (`omp-superkit@0159023e` 기준, 기존 `/ulw*` 별칭 호환):** `/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, `/stop-continuation`, `/resume-continuation`, 독립 교차 검토 `/hyperplan`, 결과 중심 `/wish`.
+- **SUPER 워크플로 (`omp-superkit@93982d9f` 기준, 기존 `/ulw*` 별칭 호환):** `/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, `/stop-continuation`, `/resume-continuation`, 독립 교차 검토 `/hyperplan`, 결과 중심 `/wish`.
 - **브랜치 로컬 `/superstack` (`/superstack off`):** 현재 세션/브랜치 안에서만 기존 전문 스킬을 결과에 맞게 조합해 라우팅하며, 추가 SUPER 목표를 만들지 않고 **자식 서브에이전트(`subagent: true`)에 상속되지 않는다**.
 - **엔지니어링·검증 규율:** 근본 원인 추적 + 최소 판별 검사(discriminating check), 최대 3회 서로 다른 접근 후 자신의 간섭 수정만 되돌리고(alternate-source 확인 + blocked 격리), `Refusals are final`(거부 우회 금지, 오너 명시 요청 시에만 프로젝트 규칙 수정), 결론/고위험 `file:line` 우선 무첨가 보고(`EXECUTED` vs `TRACED` vs `Not verified`), UI/시각 작업의 기능+참조 오라클 동시 검증.
 
 문서 안내:
 - [텍스트 호출법](workflows/dispatch.md), [목표와 모드별 절차](workflows/goals.md), [전문 작업 19종](workflows/specialists.md), [Astra v2 프로필과 역할별 브리핑](profiles/astra/PROFILE.md)
 - [호스트 배치와 승인 경로](workflows/hosts.md), [실시간 작업 기록](workflows/live-status.md), [서브에이전트 세션 메모리](workflows/session-memory.md), [직통 우편함](workflows/direct-mail.md), [실제 작업 여부 모니터링](workflows/monitoring.md), [VM 복구](workflows/vm-watchdog.md)
-- [교류 명세와 JSON Schema](protocol/handoff-v1.schema.json), [참조 원본과 구현 범위(0159023e)](SOURCES.md), [기능 매트릭스](FEATURES.md), [모드/역할 예시](examples/mode-cases.md) · [역할 판정 예시](examples/astra-cases.md)
+- [교류 명세와 JSON Schema](protocol/handoff-v1.schema.json), [참조 원본과 구현 범위(93982d9f)](SOURCES.md), [기능 매트릭스](FEATURES.md), [모드/역할 예시](examples/mode-cases.md) · [역할 판정 예시](examples/astra-cases.md)
 
 ### `dots.py` 자동 업데이트
 

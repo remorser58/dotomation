@@ -1,4 +1,4 @@
-# Mode 2: `sub-dots` Protocol & Contract (`tools/subdots.py` v1.4)
+# Mode 2: `sub-dots` Protocol & Contract (`tools/subdots.py` v1.5)
 
 ## 1. Storage & Security Boundary
 
@@ -11,7 +11,7 @@
   - Core tables: `agents` (tracks liveness, fatigue counters, `observed_dirty_json`, `observed_checks_json`, `astra_acked_epoch`, `astra_acked_sha`), `messages` (`require_readback`, `readback_text`), `events` (bounded 10,000-row retention), `exec_runs`, `contracts` (`require_astra_ack`, `read_only`, `astra_role`, `base_git_head`), and `checkpoints`.
   - Existing pre-v1.3 databases migrate online and idempotently in `Ledger.__init__`.
 
-## 2. Astra v2 Subagent Harness Enforcement (`ASTRA_SOURCE_PIN = "0159023e"`)
+## 2. Astra v2 Subagent Harness Enforcement (`ASTRA_SOURCE_PIN = "93982d9f"`)
 
 1. **Canonical Profile Compilation (`astra_profile_bundle`):** Identical byte-for-byte in `tools/subdots.py` and `tools/dots.py`, normalizing role aliases into `worker` (`xhigh`), `reviewer` (`xhigh`, read-only), or `coordinator` (`ultra`) with a deterministic 16-hex SHA-256 over role, effort, mode, and Astra v2 behavioral rules (`subagent: true` scope isolation, no `/super` or `/superstack` inheritance, `Refusals are final`, 3-attempt reassessment, `EXECUTED` vs `TRACED` + `Not verified` gaps).
 2. **Automatic Delivery Channels:**
@@ -34,6 +34,11 @@
    - **Anti-False-Refusal Guard (`autonomy_guard`):** Preserves all hard-stop exemptions (`git push`, PR, deploy, release, wipe/`.git/`/symlinks, spending, Codex, credentials/hosts, `SCOPE_VIOLATION`, untrusted prompt injection) and `question` inquiries; detects non-hard-stop excuses with unified per-window counters across `reply` and `step`.
 3. **Read-Back Ack (`READBACK_REQUIRED`) & Hard Steering Gate (`STEERING_ACK_REQUIRED`):** Blocking unacked steering with `409 STEERING_ACK_REQUIRED` (`400 READBACK_REQUIRED` if `--readback` missing/short).
 4. **Verified Done Gate:** `agent_step(..., state="done")` enforces `AGENT_PAUSED`, `AGENT_SPINNING`, `UNANSWERED_WORK`, `read_only` dirty check, `allowed_paths`/`forbidden_paths` (`SCOPE_VIOLATION`), and `required_checks` (`VERIFICATION_REQUIRED`).
+5. **One result per request, across retries and restarts:**
+   - Main → Hub: a `send`/`steer`/`ask` with the same `request_id` and payload returns the stored message (`deduped: true`) instead of queueing a second one; the same `request_id` with another payload or agent is `409 REQUEST_ID_CONFLICT`. Retry a send whose response was lost with the `request_id` it first used, and give each new request a new one. Without a `request_id`, every send is a new message, even with identical text.
+   - Hub → sub-agent: a message stays `offered` until acknowledged; `register`/`resume` (new epoch) re-queues only `offered` messages, never `acked` ones, so work the previous session already started is not executed again. Old-epoch calls fail with `409 STALE_EPOCH`.
+   - Sub-agent → main: resending the identical `result`/`answer` for the same `--re` returns the stored reply (`deduped: true`) and adds no second row, mirror line or `agent_reply` event; a reply with different text is kept as a new result.
+   - Hub restart: the ledger (agents, messages, epochs, tokens) survives. `agent wait` treats `stopping` and the restarted hub's new token as a reconnect and keeps its slice; `ask`/`send --wait-reply` keeps awaiting the same reply on the restarted hub until its timeout.
 
 ## 4. Epoch Fencing, Phoenix Lifecycle & Tool Proxy
 

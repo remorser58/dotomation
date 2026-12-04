@@ -10,7 +10,7 @@ For a clear implementation request, start authorized work directly without addin
 
 ## 2. Specific modes
 
-Canonical command names follow `omp-superkit@0159023e` **SUPER** (`super*`), while legacy `/ulw*` aliases remain accepted identically:
+Canonical command names follow `omp-superkit@93982d9f` **SUPER** (`super*`), while legacy `/ulw*` aliases remain accepted identically:
 
 | Canonical route (legacy alias) | Operator action | Stop / output |
 |---|---|---|
