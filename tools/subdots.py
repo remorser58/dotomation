@@ -9729,20 +9729,17 @@ def _write_hub_start_record(state_dir: str, flags: List[str], cwd: Optional[str]
     write_private_atomic(os.path.join(state_dir, HUB_START_RECORD), json.dumps(doc) + "\n", mode=0o600)
 
 
-def _hub_start_command(state_dir: str, rec: Optional[Dict[str, Any]] = None) -> str:
-    """The `hub start` command line for this state dir. Given its hub-start.json record, the command restores the
-    hub as it last ran: from its working directory (relative hooks resolve there) and with its recorded flags."""
+def _hub_start_command(state_dir: str, recorded: bool = False) -> str:
+    """The `hub start` command line for this state dir. With `recorded`, it starts the hub as it last ran (every flag
+    and the working directory from hub-start.json), so the line itself carries no hook commands or other settings."""
     cmd = f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
-    if rec is None:
-        return cmd
-    cmd = " ".join([cmd, *(shlex.quote(f) for f in rec["flags"])])
-    return f"cd {shlex.quote(rec['cwd'])} && {cmd}" if rec["cwd"] and os.path.isdir(rec["cwd"]) else cmd
+    return f"{cmd} --recorded" if recorded else cmd
 
 
 def start_recorded_hub(state_dir: str) -> None:
-    """Start the hub of this state dir through the official `hub start`, with the settings and working directory
-    it last ran with. A hub its owner stopped with `hub stop` stays down until `hub start`. The exit status is not
-    the verdict: a concurrent starter may win the lock, so the caller retries its call."""
+    """Start the hub of this state dir through the official `hub start --recorded`, with the settings and working
+    directory it last ran with. A hub its owner stopped with `hub stop` stays down until `hub start`. The exit status
+    is not the verdict: a concurrent starter may win the lock, so the caller retries its call."""
     rec = _read_hub_start_record(state_dir)
     if rec is None:
         raise HubError(
@@ -9753,16 +9750,15 @@ def start_recorded_hub(state_dir: str) -> None:
     if rec["held"]:
         raise HubError(
             "HUB_HELD",
-            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir, rec)}",
+            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir, recorded=True)}",
             status=503,
         )
     with contextlib.suppress(subprocess.SubprocessError, OSError):
         subprocess.run(
-            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", *rec["flags"]],
+            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", "--recorded"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            cwd=rec["cwd"] if rec["cwd"] and os.path.isdir(rec["cwd"]) else None,
             timeout=HUB_START_TIMEOUT_S + 30.0,
         )
 
@@ -9956,8 +9952,28 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
     return 0
 
 
+def _hub_start_recorded(a: argparse.Namespace, state_dir: str) -> int:
+    """`hub start --recorded`: start (or confirm) the hub with every flag and the working directory hub-start.json
+    records. Hub settings given beside it would make the result ambiguous, so they are refused."""
+    plain = build_parser().parse_args(["hub", "start", "--state-dir", state_dir])
+    if a.foreground or _hub_start_flags(a) != _hub_start_flags(plain):
+        die("--recorded takes every hub setting from hub-start.json; drop the other hub flags, or give them without --recorded")
+    rec = _read_hub_start_record(state_dir)
+    if rec is None:
+        die(f"no hub has run here yet, so there is no {HUB_START_RECORD} to start from; start it once: "
+            f"{_hub_start_command(state_dir)} <your flags>")
+    ran = build_parser().parse_args(["hub", "start", "--state-dir", state_dir, *rec["flags"]])
+    for keep in ("json", "show_token", "start_timeout"):
+        setattr(ran, keep, getattr(a, keep))
+    if rec["cwd"] and os.path.isdir(rec["cwd"]):
+        os.chdir(rec["cwd"])
+    return cmd_hub_start(ran)
+
+
 def cmd_hub_start(a: argparse.Namespace) -> int:
     state_dir = ensure_private_dir(a.state_dir)
+    if getattr(a, "recorded", False):
+        return _hub_start_recorded(a, state_dir)
 
     existing: Optional[Dict[str, Any]] = None
     with contextlib.suppress(Exception):
@@ -12084,10 +12100,8 @@ def _held_question_text(a: argparse.Namespace, state_dir: str, mid: str, text_bo
     """The one line for a reply wait that ended while the owner held the hub down: the question stays queued under
     its id; name the command that restores the hub and, for `ask`, the re-ask that its request id makes the same
     question (it waits for that question's reply instead of queueing a second one)."""
-    rec = None
-    with contextlib.suppress(OSError, ValueError):
-        rec = _read_hub_start_record(state_dir)
-    text = f"question {mid} is still queued; the hub was stopped with `hub stop`; start it: {_hub_start_command(state_dir, rec)}"
+    text = (f"question {mid} is still queued; the hub was stopped with `hub stop`; start it: "
+            f"{_hub_start_command(state_dir, recorded=True)}")
     if not getattr(a, "is_ask", False):
         return text
     parts = [
@@ -13759,6 +13773,9 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--capsule-every", dest="capsule_every_n", type=int, default=DEFAULT_SETTINGS["capsule_every_n"])
     hs.add_argument("--no-auto-policy", action="store_true", help="disable automatic rollover triggers and idle auto-hibernation")
     hs.add_argument("--show-token", action="store_true", help="print unredacted hub/mcp URLs")
+    hs.add_argument("--recorded", action="store_true",
+                    help="start the hub as it last ran: every flag and the working directory from hub-start.json "
+                         "(no other hub flags allowed)")
 
     hst = hub_sub.add_parser("status", help="check hub status")
     add_state_flags(hst)

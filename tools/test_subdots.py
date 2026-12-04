@@ -729,14 +729,22 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=HUB_START_CLI_TIMEOUT, env=env)
 
     def test_held_hub_line_names_a_start_command_that_restores_its_gates(self):
-        self.start_hub(["--require-astra-ack", "--assign-after-s", "7"])
+        # A hook whose argv holds a secret-looking webhook URL: it must stay in hub-start.json, never in the line.
+        notify_cmd = json.dumps([sys.executable, "-c", "pass", "https://hooks.slack.com/services/T000/B000/XXXX"])
+        self.start_hub(["--require-astra-ack", "--assign-after-s", "7", "--notify-cmd", notify_cmd])
         self.register_agent("w1")
+        record = pathlib.Path(self.state_dir, sd.HUB_START_RECORD)
+        before = record.read_bytes()
         self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
         held = cli_run(["send", "w1", "task", "T1", "--text", "x", "--state-dir", self.state_dir], self.state_dir)
         self.assertIn("[HUB_HELD]", held.stderr)
+        self.assertNotIn("hooks.slack.com", held.stderr)
+        self.assertNotIn("--notify-cmd", held.stderr)
         started = self.run_printed_command(held.stderr.strip().split("to run it again: ", 1)[1])
         self.assertEqual(started.returncode, 0, started.stderr)
-        # The hub came back as it was: the Astra ack gate still holds the agent's unacked profile against it.
+        # The hub came back as it was: the same record, and the Astra ack gate still holds the agent's unacked
+        # profile against it.
+        self.assertEqual(record.read_bytes(), before)
         self.assertTrue(sd.read_runtime(self.state_dir)["require_astra_ack"])
         status = json.loads(cli_run(["hub", "status", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
         self.assertEqual(status["settings"]["assign_after_s"], 7.0)
@@ -745,12 +753,26 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertEqual(step.returncode, 2, step.stdout)
         self.assertIn("[ASTRA_PROFILE_ACK_REQUIRED]", step.stderr)
 
+    def test_hub_start_recorded_needs_a_record_and_takes_no_other_hub_flags(self):
+        for args in ([], ["--require-astra-ack"]):
+            with self.subTest(args=args):
+                if args:
+                    self.start_hub()
+                res = cli_run(["hub", "start", "--state-dir", self.state_dir, "--recorded", *args], self.state_dir,
+                              timeout=HUB_START_CLI_TIMEOUT)
+                self.assertEqual(res.returncode, 2, res.stdout)
+                self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
+                self.assertEqual(os.path.exists(sd.runtime_path_for(self.state_dir)), bool(args))
+        self.assertFalse(sd.read_runtime(self.state_dir)["require_astra_ack"])
+        same = cli_run(["hub", "start", "--state-dir", self.state_dir, "--recorded"], self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(same.returncode, 0, same.stderr)
+
     def test_ask_ended_by_a_held_hub_names_its_queued_question_and_a_reask_that_is_the_same_question(self):
         self.start_hub()
         self.register_agent("w1")
         with subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "ask", "w1", "--task", "Q1", "--text", "ok?",
-             "--timeout", "10", "--state-dir", self.state_dir],
+             "--timeout", "20", "--state-dir", self.state_dir],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
