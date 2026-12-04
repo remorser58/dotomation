@@ -113,6 +113,19 @@ class HubTestBase(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
 
+    def crash_hub(self):
+        """Kill the hub without its cleanup, then hand its PID to another live process (this test runner), as the
+        OS did on the host: hub.lock and runtime.json keep naming a PID that is alive but is no subdots hub."""
+        rt = sd.read_runtime(self.state_dir)
+        os.kill(rt["pid"], signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: not sd.pid_alive(rt["pid"]), timeout=5.0))
+        recycled = os.getpid()
+        pathlib.Path(self.state_dir, "hub.lock").write_text(f"{recycled}\n")
+        sd.write_private_atomic(sd.runtime_path_for(self.state_dir), json.dumps({**rt, "pid": recycled}) + "\n")
+        down = cli_run(["hub", "status", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual((down.returncode, json.loads(down.stdout)["running"]), (3, False))
+        return rt
+
 
 class TestHubLifecycleAndSecurity(HubTestBase):
     def test_hub_start_permissions_socket_fallback_and_persistence_across_restart(self):
@@ -426,9 +439,8 @@ class TestReverseSteeringAndDelivery(HubTestBase):
     def test_reply_resent_after_lost_response_is_stored_and_delivered_once(self):
         self.start_hub()
         self.register_agent("w1")
-        mid = json.loads(
-            cli_run(["send", "w1", "task", "T1", "--text", "do T1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
-        )["message"]["id"]
+        send = ["send", "w1", "task", "T1", "--request-id", "rq-T1", "--text", "do T1", "--state-dir", self.state_dir, "--json"]
+        mid = json.loads(cli_run(send, self.state_dir).stdout)["message"]["id"]
         reply = ["agent", "reply", "w1", "result", "T1", "--re", mid, "--no-wait", "--state-dir", self.state_dir, "--json"]
         first = cli_run(reply + ["--text", "T1 done"], self.state_dir)
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -438,8 +450,19 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertEqual(json.loads(resent.stdout)["reply"]["id"], json.loads(first.stdout)["reply"]["id"])
         self.assertTrue(json.loads(resent.stdout)["deduped"])
 
-        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
-        self.start_hub()
+        # The hub dies (its PID passes to another process) and the agent still holds the URL it was given.
+        old_url = sd.read_runtime(self.state_dir)["http_url"]
+        self.crash_hub()
+        # The main session repeats its send after the lost connection: the hub comes back and the request id still
+        # names the one message.
+        again = cli_run(send, self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((json.loads(again.stdout)["message"]["id"], json.loads(again.stdout)["deduped"]), (mid, True))
+        # The agent resends the identical reply through its old URL: it reaches the restarted hub and is the same reply.
+        pinned = cli_run(reply + ["--text", "T1 done"], self.state_dir, env_extra={"SUBDOTS_HUB_URL": old_url})
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.assertEqual(json.loads(pinned.stdout)["reply"]["id"], json.loads(first.stdout)["reply"]["id"])
+        self.assertTrue(json.loads(pinned.stdout)["deduped"])
 
         def results_for_request():
             inbox = json.loads(cli_run(["inbox", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
@@ -474,31 +497,38 @@ class TestReverseSteeringAndDelivery(HubTestBase):
 
     def test_agent_wait_survives_hub_restart_and_receives_work_once(self):
         self.start_hub()
-        self.register_agent("w1")
-        with subprocess.Popen(
-            [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "agent", "wait", "w1",
-             "--timeout", "20", "--chunk", "2", "--json", "--state-dir", self.state_dir],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
-        ) as wait_proc:
-            try:
-                self.assertTrue(wait_until(
-                    lambda: json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]["active_poll_count"] > 0
-                ))
-                self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
-                self.start_hub()
-                mid = json.loads(
-                    cli_run(["send", "w1", "task", "T1", "--text", "after restart", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
-                )["message"]["id"]
-                out, err = wait_proc.communicate(timeout=25.0)
-            finally:
-                if wait_proc.poll() is None:
-                    wait_proc.kill()
-                    wait_proc.communicate()
-        self.assertEqual(wait_proc.returncode, 0, err)
-        self.assertEqual([m["id"] for m in json.loads(out.strip().splitlines()[-1])["messages"]], [mid])
+        # One agent finds the hub through the state dir; the other was given its URL (SUBDOTS_HUB_URL), which the
+        # restart invalidates. Both keep waiting on the restarted hub.
+        for agent, pinned in (("w1", False), ("w2", True)):
+            with self.subTest(pinned=pinned):
+                self.register_agent(agent)
+                env = {**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"}
+                if pinned:
+                    env["SUBDOTS_HUB_URL"] = sd.read_runtime(self.state_dir)["http_url"]
+                with subprocess.Popen(
+                    [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "agent", "wait", agent,
+                     "--timeout", "20", "--chunk", "2", "--json", "--state-dir", self.state_dir],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                ) as wait_proc:
+                    try:
+                        self.assertTrue(wait_until(
+                            lambda: json.loads(cli_run(["status", agent, "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]["active_poll_count"] > 0
+                        ))
+                        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+                        self.start_hub()
+                        mid = json.loads(
+                            cli_run(["send", agent, "task", "T1", "--text", "after restart", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
+                        )["message"]["id"]
+                        out, err = wait_proc.communicate(timeout=25.0)
+                    finally:
+                        if wait_proc.poll() is None:
+                            wait_proc.kill()
+                            wait_proc.communicate()
+                self.assertEqual(wait_proc.returncode, 0, err)
+                self.assertEqual([m["id"] for m in json.loads(out.strip().splitlines()[-1])["messages"]], [mid])
 
     def test_ask_survives_hub_restart_and_receives_its_reply(self):
         self.start_hub()
@@ -533,6 +563,116 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertEqual(ask_proc.returncode, 0, err)
         reply = json.loads(out)["reply"]
         self.assertEqual((reply["re_id"], reply["text"]), (qid, "yes"))
+
+    def test_work_queued_before_a_hub_crash_rings_again_and_is_delivered_once(self):
+        wake_log = os.path.join(self._tmp.name, "wake.log")
+        wake_cmd = json.dumps([
+            sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')", wake_log, "{id}",
+        ])
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1", "--wake-cmd", wake_cmd])
+        send = ["send", "late-w", "task", "T9", "--dot", "DOT-A", "--request-id", "rq-9", "--text", "queued before the crash",
+                "--state-dir", self.state_dir, "--json"]
+        mid = json.loads(cli_run(send, self.state_dir).stdout)["message"]["id"]
+
+        def rings():
+            lines = pathlib.Path(wake_log).read_text().splitlines() if os.path.exists(wake_log) else []
+            return lines.count(mid)
+
+        # No session ever holds late-w: the dot is told up to MAX_ASSIGN_NOTICES times, then this hub stays quiet.
+        self.assertTrue(wait_until(lambda: rings() == sd.MAX_ASSIGN_NOTICES, timeout=15.0))
+        last_seq = json.loads(
+            cli_run(["events", "--limit", "500", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout
+        )["events"][-1]["seq"]
+
+        self.crash_hub()
+        # The main session waits for news as it always does; the hub it needs comes back with the settings it ran
+        # with and tells the dot about the stranded work once more.
+        aw = cli_run(
+            ["await-any", "--after", str(last_seq), "--event-type", "work_unassigned", "--no-inbox", "--timeout", "20",
+             "--state-dir", self.state_dir, "--json"],
+            self.state_dir,
+            timeout=HUB_START_CLI_TIMEOUT,
+        )
+        self.assertEqual(aw.returncode, 0, aw.stderr)
+        self.assertEqual([ev["payload"]["id"] for ev in json.loads(aw.stdout)["events"]], [mid])
+        self.assertTrue(wait_until(lambda: rings() == sd.MAX_ASSIGN_NOTICES + 1, timeout=10.0))
+        status = json.loads(cli_run(["hub", "status", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual((status["settings"]["assign_after_s"], status["settings"]["watchdog_interval_s"]), (0.2, 0.1))
+
+        # The same request is still the one message, and a session that takes late-w gets it exactly once.
+        again = json.loads(cli_run(send, self.state_dir).stdout)
+        self.assertEqual((again["message"]["id"], again["deduped"]), (mid, True))
+        reg = self.register_agent("late-w")
+        self.assertEqual([m["id"] for m in reg["messages"]], [mid])
+        self.assertEqual(cli_run(["agent", "ack", "late-w", mid, "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        later = cli_run(["agent", "wait", "late-w", "--timeout", "0", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(json.loads(later.stdout.strip().splitlines()[-1])["messages"], [])
+        done = cli_run(
+            ["agent", "reply", "late-w", "result", "T9", "--re", mid, "--no-wait", "--text", "T9 done", "--state-dir", self.state_dir],
+            self.state_dir,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        inbox = json.loads(cli_run(["inbox", "late-w", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual([m["text"] for m in inbox["messages"] if m["re_id"] == mid], ["T9 done"])
+
+    def test_stdio_mcp_send_and_steer_start_a_stopped_hub(self):
+        self.start_hub(["--assign-after-s", "7"])
+        self.register_agent("w1")
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        reqs = "".join(
+            json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n"
+            for i, name, args in (
+                (1, "subdots_send", {"agent_id": "w1", "kind": "task", "task": "T1", "text": "do T1"}),
+                (2, "subdots_steer", {"agent_id": "w1", "text": "prefer option B"}),
+            )
+        )
+        res = cli_run(["mcp-stdio", "--state-dir", self.state_dir], self.state_dir, stdin_text=reqs, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {r["id"]: r["result"] for r in (json.loads(x) for x in res.stdout.splitlines() if x.strip())}
+        self.assertEqual([by_id[i]["isError"] for i in (1, 2)], [False, False], by_id)
+        sent = {json.loads(by_id[i]["content"][0]["text"])["message"]["id"] for i in (1, 2)}
+        recent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
+        self.assertLessEqual(sent, {m["id"] for m in recent})
+        status = json.loads(cli_run(["hub", "status", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual(status["settings"]["assign_after_s"], 7.0)
+
+    def test_send_where_no_hub_ever_ran_names_the_one_start_command_and_starts_nothing(self):
+        res = cli_run(["send", "w1", "task", "T1", "--text", "x", "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
+        self.assertIn("[HUB_NOT_STARTED]", res.stderr)
+        self.assertFalse(os.path.exists(sd.runtime_path_for(self.state_dir)))
+
+    def test_agent_commands_holding_the_old_hub_url_follow_a_restart_and_keep_the_ack_gate(self):
+        import socket
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
+        # A fixed port: the restarted hub answers at the same address, and refuses the old token (UNAUTHORIZED).
+        self.start_hub(["--port", port, "--require-astra-ack"])
+        reg = self.register_agent("w1")
+        pinned = {"SUBDOTS_HUB_URL": sd.read_runtime(self.state_dir)["http_url"]}
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        self.start_hub(["--port", port, "--require-astra-ack"])
+
+        step = ["agent", "step", "w1", "start", "--task", "T1", "--note", "ok", "--evidence", "ev:1", "--goal", "g",
+                "--doing", "d", "--next", "n", "--state-dir", self.state_dir]
+        # The step reaches the restarted hub, which still holds this epoch's unacked Astra profile against it.
+        blocked = cli_run(step, self.state_dir, env_extra=pinned)
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("[ASTRA_PROFILE_ACK_REQUIRED]", blocked.stderr)
+        ack = cli_run(
+            ["agent", "ack", "w1", "--profile-sha", reg["astra_profile"]["sha256"], "--state-dir", self.state_dir],
+            self.state_dir,
+            env_extra=pinned,
+        )
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        ok = cli_run(step, self.state_dir, env_extra=pinned)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        # The same session did all of it: no new epoch was taken behind the agent's back.
+        agent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]
+        self.assertEqual(agent["epoch"], reg["epoch"])
 
 
 class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):

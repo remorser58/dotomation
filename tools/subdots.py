@@ -2601,6 +2601,8 @@ class HubCore:
         self.mcp_url = ""
         self._hub_token = ""
         self.started_at = iso_utc()
+        # The first watchdog pass rings once more for main work queued before this start (see _renotice_unassigned_locked).
+        self._renotice_queued_before: Optional[float] = utc_now_ts()
         self._action_pool: List[threading.Thread] = []
         self._action_lock = threading.Lock()
         self._action_sem = threading.Semaphore(8)
@@ -2921,11 +2923,16 @@ class HubCore:
         }
 
     def _renotice_unassigned_locked(
-        self, conn: sqlite3.Connection, now_ts: float, hooks: List[Tuple[List[str], Dict[str, Any], str, str]]
+        self,
+        conn: sqlite3.Connection,
+        now_ts: float,
+        hooks: List[Tuple[List[str], Dict[str, Any], str, str]],
+        queued_before: Optional[float] = None,
     ) -> bool:
         """Tell the dot again about main work no hub session holds: first after assign_after_s, then with doubling
-        waits up to MAX_ASSIGN_NOTICES, and once more whenever an idle session frees on its dot. The work stays
-        queued throughout; nothing here fails or drops it."""
+        waits up to MAX_ASSIGN_NOTICES, and once more whenever an idle session frees on its dot. Work queued before
+        `queued_before` (this hub's start) is told once more at once: the hub that took it stopped before anyone
+        took the work. The work stays queued throughout; nothing here fails or drops it."""
         base_s = float(self.settings.get("assign_after_s") or 0.0)
         if base_s <= 0.0:
             return False
@@ -2933,7 +2940,9 @@ class HubCore:
         for item in self._unassigned_locked(conn, now_ts):
             m, idle, session = item["msg"], item["assignable"], item["session"]
             n = int(m.get("assign_notices") or 0)
-            if n == 0:
+            if queued_before is not None and float(m["created_at"]) < queued_before:
+                due, freed = True, False
+            elif n == 0:
                 due = now_ts - float(m["last_offered_at"] or m["created_at"]) >= base_s
                 freed = False
             else:
@@ -7817,8 +7826,10 @@ class HubCore:
                     )
                     notifies_to_run.append((ag, f"AGENT_{state.upper()}"))
 
-            if self._renotice_unassigned_locked(conn, now_ts, assign_hooks):
+            if self._renotice_unassigned_locked(conn, now_ts, assign_hooks, queued_before=self._renotice_queued_before):
                 events_emitted = True
+        # Only the first pass after this hub started rings again for work an earlier hub left queued.
+        self._renotice_queued_before = None
 
         agents_alive = sum(1 for st in final_states if st not in ("stalled", "dead", "disconnected"))
 
@@ -9522,14 +9533,20 @@ def _acquire_hub_lock(state_dir: str) -> int:
             raise OSError(f"{lock_path} owner mismatch")
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise HubError(
-                "HUB_ALREADY_RUNNING",
-                f"another hub already holds lock for {state_dir}",
-                status=409,
-            ) from exc
+        # Probes (_hub_lock_held, stale cleanup) hold the lock for an instant; only a holder that stays wins.
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise HubError(
+                        "HUB_ALREADY_RUNNING",
+                        f"another hub already holds lock for {state_dir}",
+                        status=409,
+                    ) from exc
+                time.sleep(0.005)
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -9538,6 +9555,25 @@ def _acquire_hub_lock(state_dir: str) -> int:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
+
+
+def _hub_lock_held(state_dir: str) -> bool:
+    """True while a live process holds hub.lock. The flock is the truth; the PID written in the file is not
+    (it outlives the hub and the OS may reuse it for another process)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.path.join(state_dir, "hub.lock"), os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
@@ -9576,6 +9612,117 @@ def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
         if lock_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(lock_fd)
+
+
+HUB_START_RECORD = "hub-start.json"
+
+
+def _hub_start_flags(a: argparse.Namespace) -> List[str]:
+    """The `hub start` flags (all but --foreground/--state-dir) that reproduce the settings in `a`."""
+    flags = ["--port", str(a.port)]
+    if a.ops_base:
+        flags += ["--ops-base", a.ops_base]
+    if a.mirror_ops:
+        flags.append("--mirror-ops")
+    if a.public_host:
+        flags += ["--public-host", a.public_host]
+    if getattr(a, "require_provision", False):
+        flags.append("--require-provision")
+    if getattr(a, "strict_steering", False):
+        flags.append("--strict-steering")
+    if getattr(a, "require_astra_ack", False):
+        flags.append("--require-astra-ack")
+    if getattr(a, "enable_tool_proxy", False):
+        flags.append("--enable-tool-proxy")
+    if getattr(a, "capsule_every_n", 8) != 8:
+        flags.extend(["--capsule-every", str(int(a.capsule_every_n))])
+    if getattr(a, "no_auto_policy", False):
+        flags.append("--no-auto-policy")
+    if a.wake_cmd is not None:
+        flags += ["--wake-cmd", a.wake_cmd]
+    if a.notify_cmd is not None:
+        flags += ["--notify-cmd", a.notify_cmd]
+    for flag, val in (
+        ("--lease-ttl", a.lease_ttl),
+        ("--dead-grace", a.dead_grace),
+        ("--watchdog-interval", a.watchdog_interval),
+        ("--reoffer-s", a.reoffer_s),
+        ("--max-offers", a.max_offers),
+        ("--wake-backoff", a.wake_backoff),
+        ("--max-wakes", a.max_wakes),
+        ("--notify-after", a.notify_after),
+        ("--spin-window", a.spin_window),
+        ("--spin-cmd-repeats", a.spin_cmd_repeats),
+        ("--spin-step-repeats", a.spin_step_repeats),
+        ("--spin-start-churn-repeats", getattr(a, "spin_start_churn_repeats", DEFAULT_SETTINGS["spin_start_churn_repeats"])),
+        ("--spin-poll-burst", a.spin_poll_burst),
+        ("--idle-slot-after-s", getattr(a, "idle_slot_after_s", DEFAULT_SETTINGS["idle_slot_after_s"])),
+        ("--assign-after-s", getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
+    ):
+        flags += [flag, str(val)]
+    return flags
+
+
+def _read_hub_start_flags(state_dir: str) -> Optional[List[str]]:
+    """The flags the hub of this state dir last ran with, or None when no hub recorded them."""
+    path = os.path.join(state_dir, HUB_START_RECORD)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise OSError(f"{path} owner mismatch")
+    if (st.st_mode & 0o077) != 0:
+        raise OSError(f"{path} permissions too open")
+    raw = read_regular_text(path, 65536)
+    try:
+        doc = json.loads(raw or "")
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid {path}: {exc}") from exc
+    flags = doc.get("flags") if isinstance(doc, dict) and doc.get("v") == 1 else None
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+        raise ValueError(f"invalid {path}")
+    return flags
+
+
+def start_recorded_hub(state_dir: str) -> None:
+    """Start the hub of this state dir through the official `hub start`, with the settings it last ran with.
+    Its exit status is not the verdict: a concurrent starter may win the lock, so the caller retries its call."""
+    flags = _read_hub_start_flags(state_dir)
+    if flags is None:
+        raise HubError(
+            "HUB_NOT_STARTED",
+            f"no hub has run here yet; start it once: python3 {shlex.quote(os.path.abspath(__file__))} hub start "
+            f"--state-dir {shlex.quote(state_dir)} <your flags>",
+            status=503,
+        )
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", *flags],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=HUB_START_TIMEOUT_S + 30.0,
+        )
+
+
+def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
+    """control_rpc for main-session entry points that need the hub: a hub that is down (no runtime.json, or a
+    control socket nobody listens on; the request was never sent) is started once, then the call is made again."""
+    try:
+        return control_rpc(state_dir, method, params, **kw)
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    start_recorded_hub(state_dir)
+    try:
+        return control_rpc(state_dir, method, params, **kw)
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise HubError(
+            "HUB_DOWN",
+            f"the hub did not come up ({exc}); run python3 {shlex.quote(os.path.abspath(__file__))} hub start "
+            f"--state-dir {shlex.quote(state_dir)} to see why",
+            status=503,
+        ) from exc
 
 
 def run_hub_foreground(a: argparse.Namespace) -> int:
@@ -9679,6 +9826,13 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             "require_astra_ack": bool(settings["require_astra_ack"]),
         }
         write_private_atomic(rt_path, json.dumps(runtime_doc, indent=1) + "\n", mode=0o600)
+        # What this hub runs with, so a main-session command can start it again the same way after it stops.
+        ran_with = argparse.Namespace(**{**vars(a), "ops_base": ops_base, "mirror_ops": False})
+        write_private_atomic(
+            os.path.join(state_dir, HUB_START_RECORD),
+            json.dumps({"v": 1, "flags": _hub_start_flags(ran_with)}) + "\n",
+            mode=0o600,
+        )
 
         def _on_signal(signum: int, frame: Any) -> None:
             trigger_stop()
@@ -9762,47 +9916,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
         return run_hub_foreground(a)
 
     cmd = [sys.executable, os.path.abspath(__file__), "hub", "start", "--foreground", "--state-dir", state_dir]
-    cmd += ["--port", str(a.port)]
-    if a.ops_base:
-        cmd += ["--ops-base", a.ops_base]
-    if a.mirror_ops:
-        cmd.append("--mirror-ops")
-    if a.public_host:
-        cmd += ["--public-host", a.public_host]
-    if getattr(a, "require_provision", False):
-        cmd.append("--require-provision")
-    if getattr(a, "strict_steering", False):
-        cmd.append("--strict-steering")
-    if getattr(a, "require_astra_ack", False):
-        cmd.append("--require-astra-ack")
-    if getattr(a, "enable_tool_proxy", False):
-        cmd.append("--enable-tool-proxy")
-    if getattr(a, "capsule_every_n", 8) != 8:
-        cmd.extend(["--capsule-every", str(int(a.capsule_every_n))])
-    if getattr(a, "no_auto_policy", False):
-        cmd.append("--no-auto-policy")
-    if a.wake_cmd is not None:
-        cmd += ["--wake-cmd", a.wake_cmd]
-    if a.notify_cmd is not None:
-        cmd += ["--notify-cmd", a.notify_cmd]
-    for flag, val in (
-        ("--lease-ttl", a.lease_ttl),
-        ("--dead-grace", a.dead_grace),
-        ("--watchdog-interval", a.watchdog_interval),
-        ("--reoffer-s", a.reoffer_s),
-        ("--max-offers", a.max_offers),
-        ("--wake-backoff", a.wake_backoff),
-        ("--max-wakes", a.max_wakes),
-        ("--notify-after", a.notify_after),
-        ("--spin-window", a.spin_window),
-        ("--spin-cmd-repeats", a.spin_cmd_repeats),
-        ("--spin-step-repeats", a.spin_step_repeats),
-        ("--spin-start-churn-repeats", getattr(a, "spin_start_churn_repeats", DEFAULT_SETTINGS["spin_start_churn_repeats"])),
-        ("--spin-poll-burst", a.spin_poll_burst),
-        ("--idle-slot-after-s", getattr(a, "idle_slot_after_s", DEFAULT_SETTINGS["idle_slot_after_s"])),
-        ("--assign-after-s", getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
-    ):
-        cmd += [flag, str(val)]
+    cmd += _hub_start_flags(a)
 
     log_path = os.path.join(state_dir, "hub.log")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -9842,7 +9956,8 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
     # child is alive, up to --start-timeout, instead of killing a hub that would have come up.
     deadline = time.monotonic() + float(getattr(a, "start_timeout", HUB_START_TIMEOUT_S))
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not _hub_lock_held(state_dir):
+            # A child that lost hub.lock to a concurrent starter is not a failure: wait for that hub to answer.
             die(f"hub exited prematurely with code {proc.returncode}; check {log_path}", code=3)
         try:
             st = control_rpc(state_dir, "hub.status", timeout=1.5)
@@ -10294,12 +10409,12 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                             {"agent_id": args.get("agent_id", ""), "id": args.get("id", "")},
                         )
                     elif name == "subdots_send":
-                        out = control_rpc(state_dir, "message.send", args)
+                        out = main_control_rpc(state_dir, "message.send", args)
                     elif name == "subdots_steer":
                         p = dict(args)
                         p["kind"] = "interrupt" if p.get("interrupt") else "steer"
                         p.setdefault("task", "steer")
-                        out = control_rpc(state_dir, "message.send", p)
+                        out = main_control_rpc(state_dir, "message.send", p)
                     elif name == "subdots_await_reply":
                         raw_tout = args.get("timeout_s")
                         tout = validate_finite_float(
@@ -10605,6 +10720,44 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
         raise HubError("HUB_UNAVAILABLE", f"cannot reach hub at {route}: {reason}", status=503) from exc
 
 
+def _rehomed_hub_url(state_dir: Optional[str], hub_url: str) -> Optional[str]:
+    """A restarted hub serves a fresh token (and a fresh port unless --port pins it), so its old URL is refused.
+    For a hub on this host (loopback URL), return the URL runtime.json names now, keeping an agent-scoped
+    /a/<agent_token> path; None when there is no other URL to try."""
+    if not state_dir:
+        return None
+    try:
+        old = urllib.parse.urlsplit(hub_url)
+        if not _is_loopback_host(old.hostname):
+            return None
+        rt = read_runtime(state_dir)
+        scoped = re.fullmatch(r"/a/([^/]+)/?", old.path or "")
+        if scoped:
+            fresh = f"http://{rt['http_host']}:{int(rt['http_port'])}/a/{scoped.group(1)}"
+        else:
+            fresh = str(rt["http_url"]).rstrip("/")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return fresh if fresh != hub_url.rstrip("/") else None
+
+
+def agent_http_post(
+    state_dir: str, hub_url: str, route: str, payload: Dict[str, Any], timeout: float = 35.0
+) -> Tuple[Dict[str, Any], str]:
+    """http_post for agent commands, returning the URL that answered. A hub restart between two commands refuses
+    the old URL; it is re-resolved from runtime.json once and the same call is made there. Epoch fencing and the
+    readback/Astra gates judge the repeated call exactly as the first."""
+    try:
+        return http_post(hub_url, route, payload, timeout=timeout), hub_url
+    except HubError as exc:
+        if exc.code not in ("UNAUTHORIZED", "HUB_UNAVAILABLE"):
+            raise
+        fresh = _rehomed_hub_url(state_dir, hub_url)
+        if fresh is None:
+            raise
+    return http_post(fresh, route, payload, timeout=timeout), fresh
+
+
 def print_agent_piggyback(messages: Sequence[Dict[str, Any]]) -> None:
     banner = format_piggyback_blocks(messages)
     if banner:
@@ -10644,7 +10797,6 @@ def run_agent_wait_loop(
     initial_messages: Sequence[Dict[str, Any]] = (),
     reply_id: Optional[str] = None,
     state_dir: Optional[str] = None,
-    explicit_hub_url: Optional[str] = None,
     reply_obj: Optional[Dict[str, Any]] = None,
     readback: Optional[str] = None,
     profile_sha: Optional[str] = None,
@@ -10726,20 +10878,15 @@ def run_agent_wait_loop(
                 if exc.code == "STALE_EPOCH":
                     print(f"subdots: {exc.message}", file=sys.stderr)
                     return 5
-                hub_url_from_state = bool(state_dir) and explicit_hub_url is None and not os.environ.get("SUBDOTS_HUB_URL")
-                if exc.code == "UNAUTHORIZED" and hub_url_from_state:
-                    # A restarted hub serves a fresh token from runtime.json; the old URL is no longer valid.
-                    fresh_url = hub_url
-                    with contextlib.suppress(Exception):
-                        fresh_url = resolve_hub_url(state_dir, None)
-                    if fresh_url == hub_url:
+                fresh_url = _rehomed_hub_url(state_dir, hub_url)
+                if exc.code == "UNAUTHORIZED":
+                    if fresh_url is None:
                         raise
                     hub_url = fresh_url
                     continue
                 if exc.code == "HUB_UNAVAILABLE":
-                    if hub_url_from_state:
-                        with contextlib.suppress(Exception):
-                            hub_url = resolve_hub_url(state_dir, None)
+                    if fresh_url is not None:
+                        hub_url = fresh_url
                     if stop_flag or time.monotonic() >= deadline:
                         break
                     time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
@@ -10842,7 +10989,8 @@ def run_agent_wait_loop(
 def cmd_agent_register(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     hub_url = resolve_hub_url(state_dir, a.hub_url)
-    res = http_post(
+    res, _ = agent_http_post(
+        state_dir,
         hub_url,
         "/agent/register",
         {
@@ -10867,7 +11015,8 @@ def cmd_agent_register(a: argparse.Namespace) -> int:
 def cmd_agent_resume(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     hub_url = resolve_hub_url(state_dir, a.hub_url)
-    res = http_post(
+    res, _ = agent_http_post(
+        state_dir,
         hub_url,
         "/agent/resume",
         {
@@ -10907,7 +11056,6 @@ def cmd_agent_wait(a: argparse.Namespace) -> int:
         ack_ids=a.ack,
         as_json=a.json,
         state_dir=state_dir,
-        explicit_hub_url=a.hub_url,
         readback=getattr(a, "readback", None),
         profile_sha=getattr(a, "profile_sha", None),
     )
@@ -10938,7 +11086,7 @@ def cmd_agent_step(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/step", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/step", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -10972,7 +11120,7 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         reply_payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         reply_payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/reply", reply_payload)
+    res, hub_url = agent_http_post(state_dir, hub_url, "/agent/reply", reply_payload)
     reply_id = res["reply"]["id"]
     waits = a.kind in REPLY_WAITS and not a.no_wait
     piggy_msgs = res.get("messages") or []
@@ -11008,7 +11156,6 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         initial_messages=piggy_msgs,
         reply_id=reply_id,
         state_dir=state_dir,
-        explicit_hub_url=a.hub_url,
         reply_obj=res["reply"],
         reply_extra={k: res[k] for k in ("autonomy_directive", "false_refusal_detected") if k in res},
     )
@@ -11023,7 +11170,7 @@ def cmd_agent_ack(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/ack", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/ack", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11041,7 +11188,7 @@ def cmd_agent_heartbeat(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/heartbeat", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/heartbeat", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11185,7 +11332,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
             start_payload["readback"] = a.readback
         if getattr(a, "profile_sha", None) is not None:
             start_payload["profile_sha"] = a.profile_sha
-        start_res = http_post(hub_url, "/agent/exec/start", start_payload)
+        start_res, hub_url = agent_http_post(state_dir, hub_url, "/agent/exec/start", start_payload)
     except HubError as exc:
         if exc.code == "INTERRUPT_PENDING":
             print_agent_context(exc.extra)
@@ -11316,6 +11463,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 conn.close()
 
     def _watch_interrupt() -> None:
+        nonlocal hub_url
         while not done_event.is_set():
             hold = min(heartbeat_s, 20.0)
             try:
@@ -11342,6 +11490,9 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                         interrupt_info["stale_exc"] = exc
                     _terminate_process_group(proc.pid, proc, grace_s, proc_lock=proc_lock, reaped_flag=reaped_flag)
                     return
+                if exc.code in ("UNAUTHORIZED", "HUB_UNAVAILABLE"):
+                    # A hub restarted during the command: keep watching for steering at its new URL.
+                    hub_url = _rehomed_hub_url(state_dir, hub_url) or hub_url
                 if done_event.wait(0.2):
                     return
                 continue
@@ -11423,7 +11574,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         _abort_watch_conn()
         watch_th.join(timeout=1.0)
         try:
-            fin_res = http_post(
+            fin_res, _ = agent_http_post(
+                state_dir,
                 hub_url,
                 "/agent/exec/finish",
                 {
@@ -11446,7 +11598,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         # Normal child exit: mark exec finished first so the Hub wakes the watch poll cleanly without losing interrupts.
         finish_ok = False
         try:
-            fin_res = http_post(
+            fin_res, _ = agent_http_post(
+                state_dir,
                 hub_url,
                 "/agent/exec/finish",
                 {
@@ -11522,7 +11675,7 @@ def cmd_agent_checkpoint(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/checkpoint", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/checkpoint", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11552,7 +11705,7 @@ def cmd_agent_hibernate(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/hibernate", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/hibernate", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11593,7 +11746,7 @@ def cmd_agent_gate_check(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/gate-check", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/gate-check", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11717,7 +11870,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if getattr(a, "wait_reply", False):
         tout = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
     text_body = a.text if a.text is not None else sys.stdin.read()
-    res = control_rpc(
+    res = main_control_rpc(
         state_dir,
         "message.send",
         {
@@ -11744,7 +11897,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             rem = max(0.0, deadline - time.monotonic())
             restart_exc: Optional[BaseException] = None
             try:
-                awaited = control_rpc(
+                awaited = main_control_rpc(
                     state_dir,
                     "message.await",
                     {"agent_id": a.agent, "re_id": msg["id"], "timeout_s": rem},
@@ -11946,7 +12099,7 @@ def cmd_local_contract(a: argparse.Namespace) -> int:
 def cmd_local_await_any(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     timeout_s = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
-    res = control_rpc(
+    res = main_control_rpc(
         state_dir,
         "events.await_any",
         {
