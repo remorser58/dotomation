@@ -476,8 +476,9 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
                                stdin=subprocess.DEVNULL, timeout=1800,
                                env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
             lines = p.stdout.splitlines()
-            if p.returncode not in (0, 1):
-                err = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), f"exit {p.returncode}")
+            if p.returncode not in (0, 1) or not lines:
+                # A traceback also exits 1 but prints no DOT_RULES line; its last line names the error.
+                err = next((ln.strip() for ln in reversed(p.stderr.splitlines()) if ln.strip()), f"exit {p.returncode}")
                 lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); "
                              f"run `python3 {shlex.quote(str(updated_script))} dot-rules`")
         except (OSError, subprocess.TimeoutExpired) as exc:
