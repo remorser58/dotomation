@@ -1275,6 +1275,31 @@ class WatchTests(Base):
         self.assertNotIn("WATCH_WAKE", res.stdout)
         self.assertFalse(os.path.exists(target))
 
+    def test_every_notify_ring_fills_one_template(self):
+        # unanswered mail, an open loop circuit and a held loop state all run the same notify template
+        self.waiting_message(read=False)
+        _, wake = self.recorder("wake.txt")
+        target, notify = self.recorder("notify.txt", ("{why}", "{track}", "{task}", "{state}"))
+        self.config_with(watch={"after_min": 0, "notify_after_min": 0})
+        res = run(["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps(notify)], self.base)
+        self.assertIn("WATCH_NOTIFY", res.stdout)
+        self.assertNotIn("missing=", res.stdout)
+        for track, extra in (("c", ["--continuous", "--max-consecutive-blocks", "1"]), ("h", [])):
+            init = run(["loop", "init", "DOT-A", track, "--project", "proj", "--objective", "go", *extra], self.base)
+            self.assertEqual(init.returncode, 0, init.stderr)
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", track, "--title", "one"], self.base).returncode, 0)
+        item = re.search(r"LOOP_CLAIMED (\S+)", run(["loop", "claim", "DOT-A", "c", "--agent", "w1"], self.base).stdout).group(1)
+        self.assertEqual(run(["loop", "block", "DOT-A", "c", "--agent", "w1", "--item", item, "--hard-stop",
+                              "--reason", "needs the owner's credentials"], self.base).returncode, 0)
+        hpath = os.path.join(self.base, "loops", "DOT-A", "h.state.json")
+        os.rename(hpath, hpath + ".unreadable-20991231T000000Z")
+        res = run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base)
+        self.assertNotIn("missing=", res.stdout)
+        lines = [line.split() for line in read(target).splitlines()]
+        self.assertEqual(sorted((x[0], x[1], x[-1]) for x in lines),
+                         [("LOOP_CIRCUIT_OPEN", "c", "circuit_open"), ("LOOP_STATE_UNREADABLE", "h", "state_unreadable"),
+                          ("MAIL_UNANSWERED", "none", "unanswered")])
+
     def test_a_notify_runs_once_when_the_wake_was_not_read(self):
         mid = self.waiting_message(read=False)
         _, wake = self.recorder("wake.txt")

@@ -3441,7 +3441,9 @@ def watch_once(expected, wake, notify, delays, st_path, src, scan, loop=0, fallb
             age = max(ages)
             held = listen_state(agent)
             values = {"project": project, "agent": agent, "id": mid, "dot": dot or "", "age": round(age),
-                      "lanes": agent, "track": "none"}
+                      "lanes": agent, "track": "none",
+                      # every notify ring fills the same keys, so one template serves all of them
+                      "why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"}
             if held and age >= delays["after_min"]:
                 # a marker holds the wake back. A real waiter prints and marks unread mail within POLL_S,
                 # so owed mail still unread past after_min contradicts it: say who holds it, every run.
