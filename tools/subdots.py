@@ -129,6 +129,7 @@ MAX_HOOK_CONTINUATIONS = 8
 MAX_CHUNK_S = 55.0
 WAKE_TIMEOUT_S = 25
 HUB_START_TIMEOUT_S = 60.0
+CONTROL_RPC_TIMEOUT_S = 120.0
 
 TO_AGENT_KINDS = (
     "task",
@@ -9389,7 +9390,7 @@ def control_rpc(
     state_dir: str,
     method: str,
     params: Optional[Dict[str, Any]] = None,
-    timeout: float = 120.0,
+    timeout: float = CONTROL_RPC_TIMEOUT_S,
     cancel_tracker: Optional[Tuple[threading.Lock, List[socket.socket]]] = None,
 ) -> Any:
     rt = read_runtime(state_dir)
@@ -9663,8 +9664,43 @@ def _hub_start_flags(a: argparse.Namespace) -> List[str]:
     return flags
 
 
-def _read_hub_start_flags(state_dir: str) -> Optional[List[str]]:
-    """The flags the hub of this state dir last ran with, or None when no hub recorded them."""
+def _resolved_ops_base(a: argparse.Namespace) -> Optional[str]:
+    ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
+    return os.path.abspath(os.path.expanduser(ops_base)) if ops_base else None
+
+
+def _ran_with(a: argparse.Namespace) -> argparse.Namespace:
+    """`a` as the hub runs it: the ops base resolved to an absolute path, so the recorded flags work from anywhere."""
+    return argparse.Namespace(**{**vars(a), "ops_base": _resolved_ops_base(a), "mirror_ops": False})
+
+
+HUB_SERVED_RECORD = "hub-served.json"
+HUB_SERVED_KEEP = 256
+
+
+def _served_token_digests(state_dir: str) -> List[str]:
+    try:
+        doc = json.loads(read_regular_text(os.path.join(state_dir, HUB_SERVED_RECORD), 65536) or "")
+    except (OSError, ValueError, RecursionError):
+        return []
+    digests = doc.get("sha256") if isinstance(doc, dict) else None
+    return [d for d in digests if isinstance(d, str)] if isinstance(digests, list) else []
+
+
+def _record_served_token(state_dir: str, token: str) -> None:
+    """Remember (as a digest) each base-URL token this state dir's hub has served, so an agent holding an older
+    URL of this hub can follow it across restarts, and never to another hub's runtime.json."""
+    digests = _served_token_digests(state_dir)
+    digests.append(hashlib.sha256(token.encode("utf-8")).hexdigest())
+    write_private_atomic(
+        os.path.join(state_dir, HUB_SERVED_RECORD),
+        json.dumps({"v": 1, "sha256": digests[-HUB_SERVED_KEEP:]}) + "\n",
+        mode=0o600,
+    )
+
+
+def _read_hub_start_record(state_dir: str) -> Optional[Dict[str, Any]]:
+    """What the hub of this state dir last ran with ({flags, cwd, held}), or None when no hub recorded it."""
     path = os.path.join(state_dir, HUB_START_RECORD)
     try:
         st = os.lstat(path)
@@ -9682,26 +9718,45 @@ def _read_hub_start_flags(state_dir: str) -> Optional[List[str]]:
     flags = doc.get("flags") if isinstance(doc, dict) and doc.get("v") == 1 else None
     if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
         raise ValueError(f"invalid {path}")
-    return flags
+    cwd = doc.get("cwd")
+    return {"flags": flags, "cwd": cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None, "held": doc.get("held") is True}
+
+
+def _write_hub_start_record(state_dir: str, flags: List[str], cwd: Optional[str], held: bool) -> None:
+    doc: Dict[str, Any] = {"v": 1, "flags": flags, "cwd": cwd}
+    if held:
+        doc["held"] = True
+    write_private_atomic(os.path.join(state_dir, HUB_START_RECORD), json.dumps(doc) + "\n", mode=0o600)
+
+
+def _hub_start_command(state_dir: str) -> str:
+    return f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
 
 
 def start_recorded_hub(state_dir: str) -> None:
-    """Start the hub of this state dir through the official `hub start`, with the settings it last ran with.
-    Its exit status is not the verdict: a concurrent starter may win the lock, so the caller retries its call."""
-    flags = _read_hub_start_flags(state_dir)
-    if flags is None:
+    """Start the hub of this state dir through the official `hub start`, with the settings and working directory
+    it last ran with. A hub its owner stopped with `hub stop` stays down until `hub start`. The exit status is not
+    the verdict: a concurrent starter may win the lock, so the caller retries its call."""
+    rec = _read_hub_start_record(state_dir)
+    if rec is None:
         raise HubError(
             "HUB_NOT_STARTED",
-            f"no hub has run here yet; start it once: python3 {shlex.quote(os.path.abspath(__file__))} hub start "
-            f"--state-dir {shlex.quote(state_dir)} <your flags>",
+            f"no hub has run here yet; start it once: {_hub_start_command(state_dir)} <your flags>",
+            status=503,
+        )
+    if rec["held"]:
+        raise HubError(
+            "HUB_HELD",
+            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir)}",
             status=503,
         )
     with contextlib.suppress(subprocess.SubprocessError, OSError):
         subprocess.run(
-            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", *flags],
+            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", *rec["flags"]],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            cwd=rec["cwd"] if rec["cwd"] and os.path.isdir(rec["cwd"]) else None,
             timeout=HUB_START_TIMEOUT_S + 30.0,
         )
 
@@ -9763,7 +9818,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
         "capsule_every_n": max(0, int(getattr(a, "capsule_every_n", 8))),
         "auto_policy": not bool(getattr(a, "no_auto_policy", False)),
     }
-    ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
+    ops_base = _resolved_ops_base(a)
     wake_cmd = parse_cmd_argv(a.wake_cmd, "--wake-cmd")
     notify_cmd = parse_cmd_argv(a.notify_cmd, "--notify-cmd")
     token = secrets.token_hex(24)
@@ -9826,13 +9881,10 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             "require_astra_ack": bool(settings["require_astra_ack"]),
         }
         write_private_atomic(rt_path, json.dumps(runtime_doc, indent=1) + "\n", mode=0o600)
-        # What this hub runs with, so a main-session command can start it again the same way after it stops.
-        ran_with = argparse.Namespace(**{**vars(a), "ops_base": ops_base, "mirror_ops": False})
-        write_private_atomic(
-            os.path.join(state_dir, HUB_START_RECORD),
-            json.dumps({"v": 1, "flags": _hub_start_flags(ran_with)}) + "\n",
-            mode=0o600,
-        )
+        # What this hub runs with and from where, so a main-session command can start it again the same way after
+        # it stops; starting it also lifts a hold set by `hub stop`.
+        _write_hub_start_record(state_dir, _hub_start_flags(_ran_with(a)), os.getcwd(), held=False)
+        _record_served_token(state_dir, token)
 
         def _on_signal(signum: int, frame: Any) -> None:
             trigger_stop()
@@ -9901,8 +9953,23 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
 def cmd_hub_start(a: argparse.Namespace) -> int:
     state_dir = ensure_private_dir(a.state_dir)
 
+    existing: Optional[Dict[str, Any]] = None
     with contextlib.suppress(Exception):
         existing = control_rpc(state_dir, "hub.status", timeout=2.0)
+    if existing is not None:
+        rec = None
+        with contextlib.suppress(OSError, ValueError):
+            rec = _read_hub_start_record(state_dir)
+        if rec is not None and rec["flags"] != _hub_start_flags(_ran_with(a)):
+            print(
+                f"subdots: HUB runs with other flags (pid={existing.get('pid')}); to apply yours: "
+                f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} "
+                f"&& {_hub_start_command(state_dir)} <your flags>",
+                file=sys.stderr,
+            )
+            return 2
+        if rec is not None and rec["held"]:
+            _write_hub_start_record(state_dir, rec["flags"], rec["cwd"], held=False)
         if not getattr(a, "show_token", False):
             existing["http_url"] = re.sub(r"/[0-9a-f]{48}$", "/<token>", existing["http_url"])
             existing["mcp_url"] = re.sub(r"/[0-9a-f]{48}/mcp$", "/<token>/mcp", existing["mcp_url"])
@@ -10049,6 +10116,11 @@ def _pid_matches_subdots_hub(pid: int, state_dir: str) -> bool:
 
 def cmd_hub_stop(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
+    # The owner wants the hub down: main-session commands must not start it again until `hub start`.
+    with contextlib.suppress(OSError, ValueError):
+        rec = _read_hub_start_record(state_dir)
+        if rec is not None and not rec["held"]:
+            _write_hub_start_record(state_dir, rec["flags"], rec["cwd"], held=True)
     try:
         rt = read_runtime(state_dir)
     except Exception as exc:
@@ -10336,7 +10408,7 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     out_lock = threading.Lock()
     sem = threading.BoundedSemaphore(16)
-    in_flight: List[threading.Thread] = []
+    in_flight: List[Tuple[threading.Thread, bool, float]] = []
     flight_lock = threading.Lock()
     sock_lock = threading.Lock()
     active_socks: List[socket.socket] = []
@@ -10540,16 +10612,22 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                 and isinstance(req.get("params"), dict)
                 and req["params"].get("name") in ("subdots_await_reply", "subdots_await_any")
             )
+            # At end of input a pending reply is still owed: allow each call its own RPC timeout (control_rpc's
+            # default), and for send/steer also the hub auto-start and the call made again after it.
+            tool_name = req["params"].get("name") if isinstance(req.get("params"), dict) else None
+            own_timeout = CONTROL_RPC_TIMEOUT_S
+            if req.get("method") == "tools/call" and tool_name in ("subdots_send", "subdots_steer"):
+                own_timeout = 2 * CONTROL_RPC_TIMEOUT_S + HUB_START_TIMEOUT_S + 30.0
             th = threading.Thread(target=_handle_req, args=(req,), daemon=True)
             with flight_lock:
-                in_flight = [(t, blk) for t, blk in in_flight if t.is_alive()]
-                in_flight.append((th, is_blocking))
+                in_flight = [f for f in in_flight if f[0].is_alive()]
+                in_flight.append((th, is_blocking, time.monotonic() + own_timeout))
             th.start()
         if not closing.is_set():
             with flight_lock:
-                fast_pending = [t for t, blk in in_flight if not blk]
-            for th in fast_pending:
-                th.join(timeout=5.0)
+                fast_pending = [(t, dl) for t, blk, dl in in_flight if not blk]
+            for th, dl in fast_pending:
+                th.join(timeout=max(0.0, dl - time.monotonic()))
     finally:
         closing.set()
         with sock_lock:
@@ -10560,7 +10638,7 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
             with contextlib.suppress(OSError):
                 sock.close()
         with flight_lock:
-            pending = [t for t, _ in in_flight]
+            pending = [f[0] for f in in_flight]
         for th in pending:
             th.join(timeout=1.0)
     return 0
@@ -10576,7 +10654,10 @@ def resolve_hub_url(state_dir: str, explicit_url: Optional[str]) -> str:
     if not url:
         rt = read_runtime(state_dir)
         url = rt["http_url"]
-    return url.rstrip("/")
+    url = url.rstrip("/")
+    if not explicit_url and not os.environ.get("SUBDOTS_HUB_URL"):
+        _STATE_DIR_HUB_URLS.add(url)
+    return url
 
 
 def session_cache_path(state_dir: str, agent_id: str, explicit_path: Optional[str]) -> str:
@@ -10720,25 +10801,42 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
         raise HubError("HUB_UNAVAILABLE", f"cannot reach hub at {route}: {reason}", status=503) from exc
 
 
+# Base URLs this process read from its state dir's runtime.json: they belong to that state dir's hub.
+_STATE_DIR_HUB_URLS: Set[str] = set()
+
+
 def _rehomed_hub_url(state_dir: Optional[str], hub_url: str) -> Optional[str]:
     """A restarted hub serves a fresh token (and a fresh port unless --port pins it), so its old URL is refused.
     For a hub on this host (loopback URL), return the URL runtime.json names now, keeping an agent-scoped
-    /a/<agent_token> path; None when there is no other URL to try."""
+    /a/<agent_token> path; None when there is no other URL to try.
+
+    Only the same hub is followed. An unscoped URL qualifies when this process read it from the state dir, or
+    when the state dir's hub records having served its token (hub-served.json): the 48-hex token is random per
+    hub run, so no other hub's state dir lists it. An agent-scoped token lives in the ledger of the hub that
+    issued it, which therefore stays the judge: any other hub refuses it."""
     if not state_dir:
         return None
+    base = hub_url.rstrip("/")
     try:
-        old = urllib.parse.urlsplit(hub_url)
+        old = urllib.parse.urlsplit(base)
         if not _is_loopback_host(old.hostname):
             return None
-        rt = read_runtime(state_dir)
         scoped = re.fullmatch(r"/a/([^/]+)/?", old.path or "")
+        if not scoped and base not in _STATE_DIR_HUB_URLS:
+            hub_token = re.fullmatch(r"/([0-9a-f]{48})", old.path or "")
+            if not hub_token:
+                return None
+            if hashlib.sha256(hub_token.group(1).encode("utf-8")).hexdigest() not in _served_token_digests(state_dir):
+                return None
+        rt = read_runtime(state_dir)
         if scoped:
             fresh = f"http://{rt['http_host']}:{int(rt['http_port'])}/a/{scoped.group(1)}"
         else:
             fresh = str(rt["http_url"]).rstrip("/")
+            _STATE_DIR_HUB_URLS.add(fresh)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return fresh if fresh != hub_url.rstrip("/") else None
+    return fresh if fresh != base else None
 
 
 def agent_http_post(
@@ -11904,7 +12002,9 @@ def cmd_local_send(a: argparse.Namespace) -> int:
                     timeout=rem + 10.0,
                 )
             except (OSError, HubError) as exc:
-                if isinstance(exc, HubError) and exc.code != "SOCKET_CLOSED":
+                # HUB_HELD: the owner stopped the hub. The question is already in its ledger, so keep waiting for
+                # the owner's `hub start` (never start it here); at the deadline the one line names that command.
+                if isinstance(exc, HubError) and exc.code not in ("SOCKET_CLOSED", "HUB_HELD"):
                     raise
                 restart_exc = exc
                 awaited = {"found": False, "reply": None, "stopping": True}

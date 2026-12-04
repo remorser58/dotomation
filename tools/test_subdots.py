@@ -37,7 +37,7 @@ import subdots as sd
 HUB_START_CLI_TIMEOUT = sd.HUB_START_TIMEOUT_S + 30.0
 
 
-def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None):
+def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=None):
     env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
     env["SUBDOTS_STATE_DIR"] = state_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -51,6 +51,7 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None):
         text=True,
         timeout=timeout,
         env=env,
+        cwd=cwd,
     )
 
 
@@ -618,7 +619,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
     def test_stdio_mcp_send_and_steer_start_a_stopped_hub(self):
         self.start_hub(["--assign-after-s", "7"])
         self.register_agent("w1")
-        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        self.crash_hub()
         reqs = "".join(
             json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n"
             for i, name, args in (
@@ -673,6 +674,146 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         # The same session did all of it: no new epoch was taken behind the agent's back.
         agent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]
         self.assertEqual(agent["epoch"], reg["epoch"])
+
+    def test_hub_stop_holds_the_hub_down_until_hub_start(self):
+        self.start_hub(["--assign-after-s", "7"])
+        self.register_agent("w1")
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        rt_path = sd.runtime_path_for(self.state_dir)
+        for args in (
+            ["send", "w1", "task", "T1", "--text", "x", "--state-dir", self.state_dir],
+            ["ask", "w1", "--task", "Q1", "--text", "ok?", "--timeout", "0", "--state-dir", self.state_dir],
+            ["await-any", "--timeout", "0", "--state-dir", self.state_dir],
+        ):
+            with self.subTest(cmd=args[0]):
+                res = cli_run(args, self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
+                self.assertIn("[HUB_HELD]", res.stderr)
+                self.assertIn("hub start", res.stderr)
+                self.assertFalse(os.path.exists(rt_path))
+        reqs = "".join(
+            json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n"
+            for i, name, args in (
+                (1, "subdots_send", {"agent_id": "w1", "kind": "task", "task": "T1", "text": "do T1"}),
+                (2, "subdots_steer", {"agent_id": "w1", "text": "prefer option B"}),
+            )
+        )
+        res = cli_run(["mcp-stdio", "--state-dir", self.state_dir], self.state_dir, stdin_text=reqs, timeout=HUB_START_CLI_TIMEOUT)
+        by_id = {r["id"]: r["result"] for r in (json.loads(x) for x in res.stdout.splitlines() if x.strip())}
+        self.assertEqual([by_id[i]["isError"] for i in (1, 2)], [True, True], by_id)
+        self.assertTrue(all("hub start" in by_id[i]["content"][0]["text"] for i in (1, 2)), by_id)
+        self.assertFalse(os.path.exists(rt_path))
+
+        # The owner's `hub start` lifts the hold: a later crash is healed by the next send, as before.
+        self.start_hub(["--assign-after-s", "7"])
+        self.crash_hub()
+        again = cli_run(["send", "w1", "task", "T2", "--text", "y", "--state-dir", self.state_dir], self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        # Nothing was queued while the hub was held.
+        recent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
+        self.assertEqual(sorted(m["task"] for m in recent if m["direction"] == "to_agent"), ["T2"])
+
+    def test_hub_start_with_other_flags_on_a_running_hub_is_refused(self):
+        self.start_hub(["--assign-after-s", "7"])
+        other = cli_run(
+            ["hub", "start", "--state-dir", self.state_dir, "--assign-after-s", "7", "--require-astra-ack"],
+            self.state_dir,
+            timeout=HUB_START_CLI_TIMEOUT,
+        )
+        self.assertNotEqual(other.returncode, 0, other.stdout)
+        self.assertEqual(len(other.stderr.strip().splitlines()), 1, other.stderr)
+        self.assertIn("hub stop", other.stderr)
+        self.assertFalse(sd.read_runtime(self.state_dir)["require_astra_ack"])
+        same = cli_run(["hub", "start", "--state-dir", self.state_dir, "--assign-after-s", "7"], self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(same.returncode, 0, same.stderr)
+
+    def test_auto_start_uses_the_absolute_ops_base_and_working_directory(self):
+        home = os.path.join(self._tmp.name, "owner-cwd")
+        elsewhere = os.path.join(self._tmp.name, "elsewhere")
+        os.makedirs(home)
+        os.makedirs(elsewhere)
+        wake_log = os.path.join(self._tmp.name, "wake.log")
+        pathlib.Path(home, "wake.py").write_text(
+            f"import sys\nopen({wake_log!r}, 'a').write(sys.argv[1] + '\\n')\n"
+        )
+        flags = ["--ops-base", "ops", "--assign-after-s", "0.2", "--watchdog-interval", "0.1",
+                 "--wake-cmd", json.dumps([sys.executable, "wake.py", "{id}"])]
+        res = cli_run(["hub", "start", "--state-dir", self.state_dir, "--json", *flags], self.state_dir,
+                      timeout=HUB_START_CLI_TIMEOUT, cwd=home)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.crash_hub()
+        sent = cli_run(["send", "late-w", "task", "T1", "--dot", "DOT-A", "--text", "x", "--state-dir", self.state_dir, "--json"],
+                       self.state_dir, timeout=HUB_START_CLI_TIMEOUT, cwd=elsewhere)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual(sd.read_runtime(self.state_dir)["ops_base"], os.path.realpath(os.path.join(home, "ops")))
+        mid = json.loads(sent.stdout)["message"]["id"]
+        self.assertTrue(wait_until(
+            lambda: os.path.exists(wake_log) and mid in pathlib.Path(wake_log).read_text().splitlines(), timeout=10.0
+        ))
+
+    def test_an_explicit_hub_url_is_never_rehomed_to_another_hubs_state_dir(self):
+        other_dir = os.path.join(self._tmp.name, "hub-a-state")
+        res = cli_run(["hub", "start", "--state-dir", other_dir, "--json"], other_dir, timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.addCleanup(cli_run, ["hub", "stop", "--state-dir", other_dir], other_dir)
+        url_a = sd.read_runtime(other_dir)["http_url"]
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", other_dir], other_dir).returncode, 0)
+        self.start_hub()
+        # The agent's state dir holds hub B; it was handed hub A's URL, and hub A is down.
+        reg = cli_run(["agent", "register", "w9", "--dot", "DOT-A", "--project", "p", "--state-dir", self.state_dir, "--json"],
+                      self.state_dir, env_extra={"SUBDOTS_HUB_URL": url_a})
+        self.assertNotEqual(reg.returncode, 0, reg.stdout)
+        agents = json.loads(cli_run(["agents", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertNotIn("w9", json.dumps(agents))
+
+    def test_stdio_mcp_keeps_the_reply_of_a_send_whose_hub_start_outlasts_end_of_input(self):
+        self.start_hub()
+        self.register_agent("w1")
+        self.crash_hub()
+        # Every Python started after `armed` exists (the auto-started `hub start` and its hub) waits for `open`, so
+        # the hub start outlasts end of input by as long as this test says.
+        gate = os.path.join(self._tmp.name, "gate")
+        site_dir = os.path.join(self._tmp.name, "site")
+        os.makedirs(gate)
+        os.makedirs(site_dir)
+        pathlib.Path(site_dir, "sitecustomize.py").write_text(
+            "import os, time\n"
+            f"if os.path.exists({os.path.join(gate, 'armed')!r}):\n"
+            "    end = time.monotonic() + 120\n"
+            f"    while not os.path.exists({os.path.join(gate, 'open')!r}) and time.monotonic() < end:\n"
+            "        time.sleep(0.01)\n"
+        )
+        env = {**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0",
+               "PYTHONPATH": site_dir}
+        env.pop("DOTS_OPS_BASE", None)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}) + "\n")
+            proc.stdin.flush()
+            self.assertEqual(json.loads(proc.stdout.readline())["id"], 0)
+            pathlib.Path(gate, "armed").write_text("")
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "subdots_send", "arguments": {"agent_id": "w1", "kind": "task", "task": "T1", "text": "x"}}}) + "\n")
+            proc.stdin.close()
+            # The behaviour under test is time: the start outlasts the old 5 s wait at end of input.
+            time.sleep(6.0)
+            pathlib.Path(gate, "open").write_text("")
+            proc.wait(timeout=HUB_START_CLI_TIMEOUT)
+            out, err = proc.stdout.read(), proc.stderr.read()
+        finally:
+            pathlib.Path(gate, "open").write_text("")
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        replies = [json.loads(x) for x in out.splitlines() if x.strip()]
+        self.assertEqual([r["id"] for r in replies], [1], err)
+        self.assertFalse(replies[0]["result"]["isError"], replies)
 
 
 class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):
