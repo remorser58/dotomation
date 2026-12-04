@@ -975,7 +975,7 @@ def open_read(path):
     fd = open_raw(path)
     return None if fd is None else os.fdopen(fd, encoding="utf-8")
 
-def jsonl(path):
+def jsonl(path, tail=False):
     """Lines of one JSONL file, skipping any line that is not a JSON object. A path the root made
     unreadable — a folder or a FIFO where the file should be, a file with no read permission — reads as
     no lines, never as a crash and never as a block, and says so once on stderr: every reader here runs
@@ -989,7 +989,11 @@ def jsonl(path):
     not UTF-8 must cost that one line: each line is decoded on its own, so damage cannot swallow the
     good lines after it, and the skipped count is printed once per change (skipped_lines). Decoding
     the stream instead would drop everything from the bad byte to the next buffer boundary, which is a
-    silent loss of mail a later `watch` never rings."""
+    silent loss of mail a later `watch` never rings.
+
+    With `tail`, a file past MAX_JSONL_BYTES is read from its newest MAX_JSONL_BYTES instead of not at
+    all, starting at the first whole line. That is for an append-only live log, whose readers want its
+    newest lines; a mailbox is never read in part, because an id missing from it is a wrong answer."""
     if not regular(path):
         unreadable(path, "not a regular file")
         return []
@@ -1000,7 +1004,14 @@ def jsonl(path):
     skipped = 0
     try:
         with os.fdopen(fd, "rb") as raw:
-            blob = raw.read(MAX_JSONL_BYTES + 1)
+            size = os.fstat(raw.fileno()).st_size
+            if tail and size > MAX_JSONL_BYTES:
+                raw.seek(size - MAX_JSONL_BYTES - 1)
+                blob = raw.read(MAX_JSONL_BYTES + 1)
+                cut = blob.find(b"\n")
+                blob = blob[cut + 1:] if cut >= 0 else b""
+            else:
+                blob = raw.read(MAX_JSONL_BYTES + 1)
             if len(blob) > MAX_JSONL_BYTES:
                 unreadable(path, f"file exceeds {MAX_JSONL_BYTES} bytes")
                 return out
@@ -1037,12 +1048,12 @@ def is_v1(x):
 
 def v1_lines(path):
     """Live lines that are live-record-v1 shaped; legacy lines are left out, never repaired."""
-    return [x for x in jsonl(path) if is_v1(x)]
+    return [x for x in jsonl(path, tail=True) if is_v1(x)]
 
 def legacy_t(path):
     """Newest time on a non-v1 line (t, timestamp, time, at, datetime), for the legacy stall clock only."""
     best = None
-    for x in jsonl(path):
+    for x in jsonl(path, tail=True):
         for k in ("t", "timestamp", "time", "at", "datetime"):
             t = parse_t(x.get(k)) if isinstance(x.get(k), str) else None
             if t:

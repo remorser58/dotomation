@@ -3970,6 +3970,22 @@ class UnattendedLoopTests(Base):
         self.assertEqual(len(after["done"]), 600)
         self.assertEqual([it["title"] for it in after["queue"]], ["first", "second", "third"])
 
+    def test_a_live_log_past_the_read_cap_still_shows_its_newest_line(self):
+        live = os.path.join(self.base, "live", "DOT-A", "w1.jsonl")
+        rec = {"agent": "w1", "role": "worker", "model": "m", "project": "proj", "host": "local",
+               "note": "n" * 200, "evidence": "rev/x"}
+        with open(live, "w", encoding="utf-8") as fh:
+            for i in range(200):
+                fh.write(json.dumps(dict(rec, t=d.iso_after(-3600 + i), task=f"task {i}", state="step")) + "\n")
+            fh.write(json.dumps(dict(rec, t=d.now(), task="newest", state="blocked")) + "\n")
+        with mock.patch.object(d, "MAX_JSONL_BYTES", 4096):
+            self.assertGreater(os.path.getsize(live), d.MAX_JSONL_BYTES)
+            rows, _errors, _slots = d.board_rows(["DOT-A"])
+        row = next(r for r in rows if r["agent"] == "w1")
+        self.assertEqual(row["task"], "newest")
+        self.assertEqual(row["state"], "blocked")
+        self.assertNotIn("NO-LIVE", row["flags"])
+
 
 # An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
 # read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).
