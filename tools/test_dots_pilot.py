@@ -1331,6 +1331,27 @@ class DotsPilotTests(unittest.TestCase):
         self.assertTrue(told[0].startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), told[0])
         self.assertIn(f"wgpt-instructions apply --config {wcfg}", told[0])
 
+    def test_owner_text_is_told_once_per_text_however_many_cooldowns_pass(self):
+        data_dir, _served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        wcfg = os.path.join(data_dir, "config.json")
+        cfg = _read_json(os.path.join(self.pilot_dir, "config.json"))
+        ledger = {"notify_cooldowns": {}}
+        day = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc)
+        for text, ticks in (("the owner's own rules", 3), ("the owner's newer rules", 2)):
+            _write_json(wcfg, {"mcp": {"instructions": text}})
+            for _ in range(ticks):
+                day += datetime.timedelta(days=1)   # far past the cooldown each tick
+                with contextlib.redirect_stdout(io.StringIO()):
+                    dp._wgpt_reapply_instructions(cfg, ledger, self.pilot_dir, data_dir, "DOT-A", 10, day)
+            self.assertEqual(_read_json(wcfg)["mcp"]["instructions"], text)
+        told = _lines(notes)
+        self.assertEqual(len(told), 2, told)
+        for line in told:
+            self.assertTrue(line.startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), line)
+            self.assertIn(f"wgpt-instructions apply --config {wcfg}", line)
+            self.assertIn("daemon_health.reapply_instructions to false", line)
+        self.assertEqual(_lines(restarts), [])
+
     def test_re_apply_fills_an_empty_config_with_this_pilots_render(self):
         data_dir, served, restarts, notes = self._instructions_daemon("", "", reapply=True)
         render = json.loads(run_pilot(["wgpt-instructions", "render", "--json"], self.pilot_dir).stdout)["text"]
@@ -1603,6 +1624,38 @@ class DotsPilotTests(unittest.TestCase):
         self.assertIn("loop resume DOT-A c", told[0])
         self.assertTrue(told[1].startswith("[LOOP_STATE_UNREADABLE DOT-A/h] "), told[1])
         self.assertIn(f"repair {kept} and move it back to {spath}", told[1])
+
+    def test_a_pinned_dots_py_that_cannot_fill_the_notify_command_is_told_once_per_pin(self):
+        old = os.path.join(self.tmp, "old", "dots.py")
+        os.makedirs(os.path.dirname(old))
+        # b6e1bfa's watch gives unanswered mail no {why} or {task}, so it cannot fill this pilot's notify command
+        pathlib.Path(old).write_bytes(subprocess.run(["git", "-C", TOOLS_DIR, "show", "b6e1bfa:tools/dots.py"],
+                                                     capture_output=True, check=True, timeout=60).stdout)
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
+                         "--dots-py", old], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+        dots_json = os.path.join(self.ops_base, "dots.json")
+        _write_json(dots_json, dict(_read_json(dots_json), watch={"after_min": 0, "notify_after_min": 0}))
+        os.makedirs(os.path.join(self.ops_base, "p", "mail"), exist_ok=True)
+        sent = subprocess.run([sys.executable, "-B", old, "send", "p", "agent-1", "review", "t1"], input="look", env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
+        outs = []
+        for _ in range(2):   # the unfilled ring records nothing, so watch rings again each tick
+            out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            outs.append(out.stdout)
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[NOTIFY_TEMPLATE_MISMATCH DOT-A] "), told[0])
+        self.assertIn(f"the pinned {old} cannot fill", told[0])
+        self.assertIn("re-pin: ", told[0])
+        for stdout in outs:
+            self.assertIn("PILOT_NOTIFY_UNFILLED dot=DOT-A missing=task", stdout)
 
     def test_run_survives_a_crashed_tick_and_reads_a_re_pinned_config_on_the_next(self):
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],

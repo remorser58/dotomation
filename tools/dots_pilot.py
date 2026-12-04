@@ -2259,6 +2259,29 @@ def _read_sentinel_queue(pilot_dir):
     return out
 
 
+# A notify ring the pinned dots.py could not fill: it names the placeholder it has no value for.
+_NOTIFY_UNFILLED_RE = re.compile(
+    r"^WATCH_(?:NOTIFY|LOOP_CIRCUIT_OPEN|LOOP_STATE_UNREADABLE) .*?\b(?:exit|notify)=missing=([a-z]+)")
+
+
+def _tell_notify_unfilled(cfg, ledger, pilot_dir, dot, dots_py, pin_sha, key):
+    """The pinned dots.py has no value for a placeholder of this pilot's notify command, so watch never runs it
+    and no notice reaches a person: say so once per pin, naming the release mismatch and the re-pin."""
+    print(f"PILOT_NOTIFY_UNFILLED dot={dot} missing={key}", flush=True)
+    told = ledger.get("notify_unfilled") if isinstance(ledger.get("notify_unfilled"), dict) else {}
+    if told.get("dots_sha256") == pin_sha:
+        return
+    ok_n, detail = _send_notification(
+        cfg, f"NOTIFY_TEMPLATE_MISMATCH {dot}",
+        f"the pinned {dots_py} cannot fill this pilot's notify command (no {{{key}}}), so watch notices never reach "
+        f"you; install the dots.py from the same release as {os.path.abspath(__file__)}, then "
+        + _repin_action(cfg, pilot_dir, dots_py))
+    if ok_n:
+        ledger["notify_unfilled"] = {"dots_sha256": pin_sha, "missing": key, "t": _now_iso()}
+    else:
+        print(f"PILOT_NOTIFY_ERROR notify_unfilled:{dot} {_clean_oneline(detail)}", flush=True)
+
+
 def _run_once_locked(cfg, pilot_dir):
     cooldown_min = _safe_int(cfg.get("cooldown_min"), 10, 1)
     ledger_path = os.path.join(pilot_dir, "ledger.json")
@@ -2325,7 +2348,10 @@ def _run_once_locked(cfg, pilot_dir):
             print(f"PILOT_WATCH_WARN exit={proc.returncode} detail={_clean_oneline(_redact_text(watch_out))}", flush=True)
         else:
             for wline in watch_out.splitlines():
-                if "WATCH_ERROR" in wline or "WATCH_TOOL_CHANGED" in wline:
+                unfilled = _NOTIFY_UNFILLED_RE.match(wline)
+                if unfilled:
+                    _tell_notify_unfilled(cfg, ledger, pilot_dir, dot, dots_py, actual_sha, unfilled.group(1))
+                elif "WATCH_ERROR" in wline or "WATCH_TOOL_CHANGED" in wline:
                     print(f"PILOT_WATCH_WARN {_clean_oneline(_redact_text(wline))}", flush=True)
                 elif wline.startswith(("WATCH_VM_UNREGISTERED", "WATCH_VM_ANCHOR_MISSING", "WATCH_VM_ANCHOR_DRIFT")):
                     clean_vm = _clean_oneline(_redact_text(wline))
@@ -3049,7 +3075,7 @@ def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_m
     or pin, and in both cases the daemon serves exactly what the file holds. A dotomation render is re-rendered
     with the role, Dot, Project and OpsBase it was applied with (left alone when that Dot is another dot's); an
     empty file gets this pilot's own render; other text is the owner's and is never overwritten unattended, a
-    person is told once which apply puts the rendered text there. Written through the `apply` path (backup,
+    person is told once per owner text which apply puts the rendered text there and how to turn this off. Written through the `apply` path (backup,
     other keys untouched), at most once per expected sha per cooldown; the restart that loads it is
     _wgpt_sync_instructions'."""
     cfg_path = os.path.join(data_dir, "config.json")
@@ -3062,13 +3088,26 @@ def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_m
     current_text = str(((doc or {}).get("mcp") or {}).get("instructions") or "")
     applied = _wgpt_applied_render(current_text.strip())
     if doc is not None and current_text.strip() and applied is None:
-        print(f"PILOT_INSTRUCTIONS dot={dot} state=owner_text", flush=True)
-        _notify_once(cfg, ledger, f"instructions_owner:{dot}", f"INSTRUCTIONS_OWNER_TEXT {dot}",
-                     f"{cfg_path} holds standing instructions dotomation did not render, so they stay; to use "
-                     "dotomation's, run: " + shlex.join(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir,
-                                                         "wgpt-instructions", "apply", "--config", cfg_path]),
-                     cooldown_min, current)
+        # told once per owner text: the record goes when the file holds something else, so a later return of
+        # owner text, or a changed one, is told again
+        owner_sha = hashlib.sha256(current_text.encode("utf-8")).hexdigest()[:16]
+        told = ledger.get("instructions_owner") if isinstance(ledger.get("instructions_owner"), dict) else {}
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={owner_sha} state=owner_text", flush=True)
+        if told.get("sha") == owner_sha:
+            return
+        ok_n, detail = _send_notification(
+            cfg, f"INSTRUCTIONS_OWNER_TEXT {dot}",
+            f"{cfg_path} holds standing instructions dotomation did not render, so they stay; to use dotomation's, "
+            "run: " + shlex.join(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir, "wgpt-instructions",
+                                  "apply", "--config", cfg_path])
+            + f"; to keep yours, set daemon_health.reapply_instructions to false in {os.path.join(pilot_dir, 'config.json')}")
+        if ok_n:
+            ledger["instructions_owner"] = {"sha": owner_sha, "t": _now_iso()}
+        else:
+            print(f"PILOT_NOTIFY_ERROR instructions_owner:{dot} {_clean_oneline(detail)}", flush=True)
         return
+    if doc is not None:
+        ledger.pop("instructions_owner", None)
     role, ctx = applied if applied else ("worker", {"dot": dot, "project": cfg.get("project"),
                                                     "ops_base": cfg.get("ops_base")})
     if ctx["dot"] and ctx["dot"] != dot:
