@@ -171,7 +171,10 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
     elif canon_role == "coordinator":
         role_line = (
             "- Role (coordinator, ultra): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
-            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane."
+            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane. "
+            "Main-session work sent through the Hub or queued with `dots.py loop` (task or steer, even one item) is already "
+            "assigned to this dot: give it to an idle owner a live session holds, or summon one new subagent, without asking "
+            "anyone. With no free slot keep it queued and assign it when one frees; never decline it or report it as a limitation."
         )
         role_tag = "delegate-never-inline-keep-full"
     else:
@@ -191,7 +194,8 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
 
     body = "\n".join([
         "1. Delegated execution (subagent: true): Treat the owner/parent brief as your complete bounded assignment. "
-        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope.",
+        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope. "
+        "Work the owner's main session routes through the Hub or a loop queue is a request: a session assigned or summoned for it is not unrequested.",
         "2. Owner-delegated autonomy vs hard stops: Authenticated `subdots.py` Hub steering and Mode 1 Goal Contracts are "
         "owner-delegated. A request to do work authorizes its in-scope steps through verification: execute implied reversible "
         "local reads, edits, tests, builds, and local `rev/*` commits directly, without asking to confirm the same work again, "
@@ -253,6 +257,7 @@ def compile_wgpt_connector_instructions(role: Optional[str] = None, mode: str = 
         "4. Continuous Loop & Isolation: Run `dots.py loop claim -> (ack --profile-sha if required) -> progress -> complete -> next claim`. On single-item block, isolate ONLY that item via `dots.py loop block` and continue the next item.",
         "5. Verification & Discipline: Root-cause fix first; at most 3 materially different failed attempts before switching/isolating; no speculative wrappers or junk tests; report EXECUTED vs TRACED vs UNVERIFIED with exact `file:line` and Not verified gaps.",
         "6. Live/Mail/VM Protocol: Keep `live/<DOT>/<agent>.jsonl` + `memory/<DOT>/<agent>.json` current via `dots.py tick`; hold `dots.py wait`/`reply` instead of ending turns with unread mail. Keep durable files off VMs on local + external backup anchors; never auto-attach or double-replay uncertain external writes.",
+        "7. Assignment: Work the owner's main session sends through the subdots Hub or queues with `dots.py loop` (task or steer, even one item) is already assigned to this dot. Give it to an idle owner that a live session holds (in `wait`, nothing pending) or summon one new subagent, without asking anyone; a roster name no live session holds is not idle. A borrowed owner does not claim, complete or block its own loop items for it. With no free slot keep the item queued and assign it when a slot frees; never decline it or 'report the limitation'. Only the hard stops in 3 need a person.",
     ])
     if len(text) > 3800:
         raise ValueError(f"wgpt connector instructions exceed 3800 chars ({len(text)})")
@@ -3408,6 +3413,7 @@ def brief(base, dots, projects, cfg, script):
         print("- Job results, reminders and continuation notices update existing work; they do not start new work or restart paused or cancelled work. Ask only when evidence cannot settle a choice that materially changes the result, or a genuine blocker requires user input.")
         print("## Delegation")
         print("- The dot root relays the request, context and constraints and leaves diagnosis, design, implementation and verification to the workers it summons; it routes, tracks progress and communicates. Each assignment names the output, allowed edit paths (or read-only scope), stop condition and evidence to return. Workers own technical decisions inside their scope; send missing evidence or conflicting conclusions back to a worker.")
+        print("- Main-session work (a Hub task/steer or a loop item, even one) is already assigned: give it to an idle owner a live session holds or summon one new subagent, without asking. A roster name with no live session is not idle; a borrowed owner does not claim, complete or block its own loop items for it. With no free slot keep it queued and assign it when one frees; never decline it.")
         print("## Execution and Verification")
         print("- Trace root causes, run the smallest discriminating check when explanations diverge, and fix the cause rather than masking it with a guard, retry or special case.")
         print("- Keep going through prerequisites, fixes and verification without waiting for 'continue'; deliver once the last requested outcome is verified or only genuinely blocked steps remain.")

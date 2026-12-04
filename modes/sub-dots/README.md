@@ -138,5 +138,6 @@ python3 tools/subdots.py await-any --timeout 1800 --json
 
 - **재시도와 `--request-id`:** `send`/`steer`/`ask`(MCP `subdots_send`/`subdots_steer`의 `request_id`)의 응답을 잃어 같은 전송을 다시 보낼 때는 처음 쓴 `request_id`를 그대로 씁니다. 허브는 저장된 메시지를 돌려주고(`deduped: true`) 두 번째 작업을 만들지 않습니다. 새 작업에는 새 `request_id`를 씁니다. `request_id` 없이 보내면 같은 문구라도 매번 새 요청으로 처리됩니다.
 - **서브에이전트 결과 재전송:** 서브에이전트가 같은 작업(`--re`)에 같은 내용의 `result`/`answer`를 다시 보내면 결과는 1건으로 유지됩니다. 허브가 재시작돼도 `agent wait`와 `ask`는 재연결해 기다림을 이어 갑니다.
+- **메인 작업은 이미 배정된 것:** 메인 세션이 허브로 보낸 `task`/`steer`는 단건이어도 그 자체가 배정입니다. 대상 agentId를 잡은 허브 세션이 없으면 `send` 결과에 `session: none|lapsed`, 같은 dot에서 쉬는 세션 목록 `assignable`, Dots 루트에 그대로 전할 `assignment` 지시문이 나옵니다(`--dot`으로 dot을 지정). 루트는 묻지 않고 쉬는 세션에 주거나(그 세션이 그 agentId로 등록하고 자기 루프 항목은 claim·complete·block하지 않음) 새 서브에이전트를 한 명 소환합니다. roster에 이름만 있고 허브 세션이 없는 담당자는 쉬는 담당자가 아닙니다. 빈 슬롯이 없으면 작업은 대기열에 그대로 남고, 허브가 `work_unassigned`를 다시 알리며(`--assign-after-s`, 기본 60초, 최대 3회와 슬롯이 날 때마다 1회) `subdots.py brief`의 `UNASSIGNED` 줄에 표시합니다. 사람 승인이 필요한 것은 원래의 하드 스톱뿐입니다.
 
 세부 프로토콜 계약은 [PROTOCOL.md](PROTOCOL.md)를 참고하세요.

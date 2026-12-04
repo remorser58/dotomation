@@ -5292,5 +5292,126 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             self.assertIn("subdots.py hook stop", stop_hooks[1]["hooks"][0]["command"])
 
 
+class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
+    """Main-session work for an agent id no hub session holds is assigned, never refused: a single item, a dot with
+    no free slot, and an idle existing owner, with roster-only and lapsed names kept off the idle list."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = 1_900_000_000.0
+        clock = mock.patch.object(sd, "utc_now_ts", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.core = sd.HubCore(
+            state_dir=os.path.join(tmp.name, "st"), settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0}
+        )
+        self.addCleanup(self.core.close)
+
+    def send(self, agent, task, request_id=None):
+        params = {"agent_id": agent, "kind": "task", "task": task, "text": f"read-only {task}", "dot": "DOT-A"}
+        if request_id:
+            params["request_id"] = request_id
+        return self.core.local_send(params)
+
+    def register(self, agent, dot="DOT-A", **extra):
+        return self.core.agent_register({"agent_id": agent, "dot": dot, "project": "proj", **extra})
+
+    def poll(self, agent, reg, ack_ids=None):
+        return self.core.agent_poll({
+            "agent_id": agent, "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "hold_s": 0, "ack_ids": ack_ids or [],
+        })["messages"]
+
+    def notices(self, msg_id):
+        events = self.core.local_events(limit=1000)["events"]
+        return [e["payload"] for e in events if e["event_type"] == "work_unassigned" and e["payload"]["id"] == msg_id]
+
+    def delivery_state(self, msg_id):
+        return self.core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (msg_id,)).fetchone()[0]
+
+    def test_single_item_to_an_unheld_agent_is_assigned_and_answered_once(self):
+        sent = self.send("probe-1", "M2-PROBE", request_id="req-probe-1")
+        mid = sent["message"]["id"]
+        self.assertEqual(sent["session"], "none")
+        self.assertTrue(sent["assignment"])
+        self.assertEqual(self.delivery_state(mid), "queued")
+        self.assertEqual([n["notice"] for n in self.notices(mid)], [1])
+
+        retry = self.send("probe-1", "M2-PROBE", request_id="req-probe-1")
+        self.assertTrue(retry["deduped"])
+        self.assertEqual(retry["message"]["id"], mid)
+        self.assertEqual(len(self.notices(mid)), 1)
+
+        reg = self.register("probe-1")
+        delivered = reg["messages"] + self.poll("probe-1", reg)
+        self.assertEqual([m["id"] for m in delivered], [mid])
+        self.core.agent_reply({
+            "agent_id": "probe-1", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "kind": "result", "task": "M2-PROBE", "text": "probe done", "re_id": mid, "ack_ids": [mid],
+        })
+        self.assertEqual(self.poll("probe-1", reg), [])
+        replies = [m for m in self.core.local_inbox("probe-1")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+
+    def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
+        self.register("owner-a")
+        self.register("lapsed-b", lease_ttl_s=1.0)
+        self.register("busy-c")
+        self.register("other-dot", dot="DOT-B")
+        self.send("busy-c", "C-WORK")
+        self.now += 5.0  # lapsed-b's lease runs out; owner-a's does not
+
+        sent = self.send("probe-2", "M2-PROBE")
+        mid = sent["message"]["id"]
+        # kice_lecture_owner is a roster name that never held a hub session: it is not offered.
+        self.assertEqual(sent["assignable"], ["owner-a"])
+        self.assertEqual(self.notices(mid)[0]["assignable"], ["owner-a"])
+        brief = self.core.local_brief()["unassigned"]
+        self.assertEqual([(u["id"], u["assignable"]) for u in brief], [(mid, ["owner-a"])])
+
+        owner_before = self.core.local_agent_status("owner-a")["agent"]["state"]
+        reg = self.register("probe-2")
+        delivered = reg["messages"] + self.poll("probe-2", reg, ack_ids=[mid]) + self.poll("probe-2", reg)
+        self.assertEqual([m["id"] for m in delivered], [mid])
+        self.assertEqual(self.core.local_agent_status("owner-a")["agent"]["state"], owner_before)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+
+    def test_no_free_slot_keeps_the_work_queued_and_notifies_again_when_a_slot_frees(self):
+        busy = self.register("busy-a")
+        t0 = self.send("busy-a", "A-WORK")["message"]["id"]
+        sent = self.send("probe-3", "M2-PROBE")
+        mid = sent["message"]["id"]
+        self.assertEqual(sent["assignable"], [])
+
+        self.now += 59.0
+        self.core.watchdog_tick()
+        self.assertEqual(len(self.notices(mid)), 1)
+        self.now += 2.0
+        self.core.watchdog_tick()
+        self.now += 120.0
+        self.core.watchdog_tick()
+        self.now += 10_000.0
+        self.core.watchdog_tick()
+        self.assertEqual([n["notice"] for n in self.notices(mid)], [1, 2, 3])
+        self.assertEqual(self.delivery_state(mid), "queued")
+
+        got = self.poll("busy-a", busy)
+        self.assertEqual([m["id"] for m in got], [t0])
+        self.core.agent_reply({
+            "agent_id": "busy-a", "epoch": busy["epoch"], "session_token": busy["session_token"],
+            "kind": "result", "task": "A-WORK", "text": "done", "re_id": t0, "ack_ids": [t0],
+        })
+        self.core.agent_heartbeat({"agent_id": "busy-a", "epoch": busy["epoch"], "session_token": busy["session_token"]})
+        self.core.watchdog_tick()
+        freed = self.notices(mid)
+        self.assertEqual([n["notice"] for n in freed], [1, 2, 3, 4])
+        self.assertEqual(freed[-1]["assignable"], ["busy-a"])
+        self.core.watchdog_tick()
+        self.assertEqual(len(self.notices(mid)), 4)
+        self.assertEqual(self.delivery_state(mid), "queued")
+
+
 if __name__ == "__main__":
     unittest.main()

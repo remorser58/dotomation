@@ -144,6 +144,11 @@ TO_LOCAL_KINDS = (
 NEEDS_AGENT_ANSWER = ("task", "steer", "interrupt", "question", "review", "intervention")
 REPLY_WAITS = ("result", "question", "block")
 INTERRUPT_KINDS = ("interrupt", "pause", "cancel", "intervention")
+# Main-session work a hub session must hold before a Dots sub-agent can run it. The send itself is the
+# assignment; when no session holds the target agent id the hub tells the dot to assign it, never to ask.
+MAIN_WORK_KINDS = ("task", "steer", "interrupt", "question", "review")
+UNHELD_SESSIONS = ("none", "lapsed")
+MAX_ASSIGN_NOTICES = 3
 LIVE_STATES = ("start", "step", "blocked", "done")
 ACTIONABLE_EVENT_TYPES = (
     "agent_reply",
@@ -156,6 +161,7 @@ ACTIONABLE_EVENT_TYPES = (
     "wake_failed",
     "agent_blocked",
     "scope_violation",
+    "work_unassigned",
 )
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
@@ -174,6 +180,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "spin_start_churn_repeats": 3,
     "spin_poll_burst": 12,
     "idle_slot_after_s": 0.0,
+    "assign_after_s": 60.0,
     "strict_steering": False,
     "require_astra_ack": False,
     "enable_tool_proxy": False,
@@ -216,7 +223,10 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
     elif canon_role == "coordinator":
         role_line = (
             "- Role (coordinator, ultra): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
-            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane."
+            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane. "
+            "Main-session work sent through the Hub or queued with `dots.py loop` (task or steer, even one item) is already "
+            "assigned to this dot: give it to an idle owner a live session holds, or summon one new subagent, without asking "
+            "anyone. With no free slot keep it queued and assign it when one frees; never decline it or report it as a limitation."
         )
         role_tag = "delegate-never-inline-keep-full"
     else:
@@ -236,7 +246,8 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
 
     body = "\n".join([
         "1. Delegated execution (subagent: true): Treat the owner/parent brief as your complete bounded assignment. "
-        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope.",
+        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope. "
+        "Work the owner's main session routes through the Hub or a loop queue is a request: a session assigned or summoned for it is not unrequested.",
         "2. Owner-delegated autonomy vs hard stops: Authenticated `subdots.py` Hub steering and Mode 1 Goal Contracts are "
         "owner-delegated. A request to do work authorizes its in-scope steps through verification: execute implied reversible "
         "local reads, edits, tests, builds, and local `rev/*` commits directly, without asking to confirm the same work again, "
@@ -2004,6 +2015,10 @@ CREATE TABLE IF NOT EXISTS messages (
     interrupt INTEGER NOT NULL DEFAULT 0,
     require_readback INTEGER NOT NULL DEFAULT 0,
     readback_text TEXT NOT NULL DEFAULT '',
+    dot TEXT NOT NULL DEFAULT '',
+    assign_notices INTEGER NOT NULL DEFAULT 0,
+    last_assign_notice_at REAL,
+    last_assign_idle INTEGER NOT NULL DEFAULT 0,
     re_id TEXT,
     text TEXT NOT NULL,
     refs_json TEXT NOT NULL DEFAULT '[]',
@@ -2129,6 +2144,10 @@ _CONTRACT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
 _MESSAGE_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("require_readback", "INTEGER NOT NULL DEFAULT 0"),
     ("readback_text", "TEXT NOT NULL DEFAULT ''"),
+    ("dot", "TEXT NOT NULL DEFAULT ''"),
+    ("assign_notices", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_assign_notice_at", "REAL"),
+    ("last_assign_idle", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _MAX_EVENTS_RETENTION = 10000
@@ -2766,6 +2785,163 @@ class HubCore:
         out["require_readback"] = bool(out.get("require_readback"))
         return out
 
+    def _session_state(self, row: Optional[Dict[str, Any]], now_ts: float) -> str:
+        """What holds this agent id now: none (no hub session ever registered it), paused (the owner paused it),
+        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease)."""
+        if row is None:
+            return "none"
+        if row["state"] == "paused":
+            return "paused"
+        if int(row["active_poll_count"] or 0) > 0:
+            return "listening"
+        if row["state"] in ("stalled", "dead", "disconnected", "completed", "hibernating", "rollover_ready") \
+                or float(row["lease_expires_at"]) < now_ts:
+            return "lapsed"
+        return "live"
+
+    def _assignable_locked(self, conn: sqlite3.Connection, dot: str, exclude: str, now_ts: float) -> List[str]:
+        """Idle sessions on this dot that can take main-session work now: a hub session holds them (in wait or
+        lease unexpired), they are registered, waiting or done, and no main work is pending for them. A name
+        no hub session holds (a roster entry, a lapsed lease) is never on this list."""
+        if not dot:
+            return []
+        ph = ",".join("?" * len(MAIN_WORK_KINDS))
+        busy = {
+            r["agent_id"]
+            for r in conn.execute(
+                f"SELECT DISTINCT agent_id FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
+                "AND delivery_state IN ('queued', 'offered', 'acked')",
+                MAIN_WORK_KINDS,
+            ).fetchall()
+        }
+        rows = conn.execute(
+            "SELECT * FROM agents WHERE dot = ? AND agent_id != ? AND state IN ('registered', 'waiting', 'completed') "
+            "ORDER BY agent_id",
+            (dot, exclude),
+        ).fetchall()
+        return [
+            r["agent_id"]
+            for r in rows
+            if r["agent_id"] not in busy and self._session_state(dict(r), now_ts) in ("listening", "live")
+        ][:16]
+
+    def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
+        """Main-session work still queued or offered to an agent id no hub session holds, oldest first."""
+        ph = ",".join("?" * len(MAIN_WORK_KINDS))
+        rows = conn.execute(
+            f"SELECT * FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
+            "AND delivery_state IN ('queued', 'offered') ORDER BY created_at ASC LIMIT ?",
+            (*MAIN_WORK_KINDS, 256),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for raw in rows:
+            m = dict(raw)
+            ag_raw = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (m["agent_id"],)).fetchone()
+            ag = dict(ag_raw) if ag_raw is not None else None
+            session = self._session_state(ag, now_ts)
+            if session not in UNHELD_SESSIONS:
+                continue
+            dot = m.get("dot") or (ag["dot"] if ag else "")
+            idle = self._assignable_locked(conn, dot, m["agent_id"], now_ts)
+            out.append({"msg": m, "agent": ag, "session": session, "dot": dot, "assignable": idle})
+            if len(out) >= limit:
+                break
+        return out
+
+    def _assignment_text(self, msg: Dict[str, Any], dot: str, session: str, assignable: Sequence[str]) -> str:
+        agent, project = msg["agent_id"], msg["project"]
+        dot_arg = f" --dot {dot}" if dot else ""
+        # Name this hub's own script and state dir so the command works as written on the hub's host.
+        cli = f"python3 {shlex.quote(os.path.abspath(__file__))}"
+        state_arg = "" if self.state_dir == default_state_dir() else f" --state-dir {shlex.quote(self.state_dir)}"
+        register = f"{cli} agent register {agent}{dot_arg} --project {project}{state_arg}"
+        wait = f"{cli} agent wait {agent}{state_arg}"
+        held = "No hub session ever registered" if session == "none" else "The hub session of"
+        lines = [
+            f"[SUBDOTS ASSIGN] {msg['id']} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
+            f"{held} agent {agent}{'' if session == 'none' else ' has ended'}. The main session's hub send is the "
+            "assignment: assign it now without asking anyone, even for this single item.",
+        ]
+        if assignable:
+            lines.append(
+                f"Idle sessions on {dot}: {', '.join(assignable)}. Give it to one: it runs `{register}` and "
+                f"`{wait}`, does the item, replies, then returns to its own work without claiming, "
+                "completing or blocking its own loop items."
+            )
+        else:
+            lines.append(
+                f"No idle session on {dot or 'this dot'}: summon one new subagent (model and effort named in the "
+                f"summon) that runs `{register}` and `{wait}`. If no slot is free, leave it queued: "
+                "the hub keeps it and notifies again when a session frees. Never decline it."
+            )
+        if self.require_provision and session == "none":
+            lines.append(
+                f"This hub requires provisioning: the main session runs `{cli} provision {agent}"
+                f"{dot_arg} --project {project}{state_arg} --brief` and that session uses the brief."
+            )
+        lines.append(
+            "A roster name no hub session holds is not idle. Only hard stops need a person: push outside the "
+            "approved rev branch, merge to main, release, deploy, destructive deletion, spending."
+        )
+        return "\n".join(lines)
+
+    def _assign_hook_values(self, msg: Dict[str, Any], dot: str, now_ts: float, state: str = "unregistered") -> Dict[str, Any]:
+        """Hook placeholders for main work no hub session holds (why=ASSIGN_WORK); there may be no agent row."""
+        return {
+            "agent": msg["agent_id"],
+            "project": msg["project"],
+            "id": msg["id"],
+            "dot": dot or "-",
+            "task": msg["task"] or "-",
+            "state": state,
+            "why": "ASSIGN_WORK",
+            "age": str(round(max(0.0, now_ts - float(msg["created_at"])))),
+            "hub_url": self.http_url,
+        }
+
+    def _renotice_unassigned_locked(
+        self, conn: sqlite3.Connection, now_ts: float, hooks: List[Tuple[List[str], Dict[str, Any], str, str]]
+    ) -> bool:
+        """Tell the dot again about main work no hub session holds: first after assign_after_s, then with doubling
+        waits up to MAX_ASSIGN_NOTICES, and once more whenever an idle session frees on its dot. The work stays
+        queued throughout; nothing here fails or drops it."""
+        base_s = float(self.settings.get("assign_after_s") or 0.0)
+        if base_s <= 0.0:
+            return False
+        emitted = False
+        for item in self._unassigned_locked(conn, now_ts):
+            m, idle, session = item["msg"], item["assignable"], item["session"]
+            n = int(m.get("assign_notices") or 0)
+            if n == 0:
+                due = now_ts - float(m["last_offered_at"] or m["created_at"]) >= base_s
+                freed = False
+            else:
+                due = n < MAX_ASSIGN_NOTICES and now_ts - float(m["last_assign_notice_at"] or 0.0) >= base_s * (2 ** (n - 1))
+                freed = len(idle) > int(m.get("last_assign_idle") or 0)
+            if not (due or freed):
+                continue
+            conn.execute(
+                "UPDATE messages SET assign_notices = ?, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
+                (n + 1, now_ts, len(idle), m["id"]),
+            )
+            self.ledger.emit_event_locked(
+                conn,
+                m["agent_id"],
+                "work_unassigned",
+                {"id": m["id"], "kind": m["kind"], "task": m["task"], "dot": item["dot"], "session": session,
+                 "notice": n + 1, "assignable": idle},
+                now_ts,
+            )
+            emitted = True
+            state = item["agent"]["state"] if item["agent"] else "unregistered"
+            values = self._assign_hook_values(m, item["dot"], now_ts, state)
+            # A lapsed session's own wake path already runs wake_cmd; only a never-held id needs this one.
+            if session == "none" and self.wake_cmd:
+                hooks.append((self.wake_cmd, values, "wake_triggered", m["agent_id"]))
+            if self.notify_cmd and n + 1 == MAX_ASSIGN_NOTICES:
+                hooks.append((self.notify_cmd, {**values, "why": "WORK_UNASSIGNED"}, "notify_triggered", m["agent_id"]))
+        return emitted
+
     def _agent_exists(self, conn: sqlite3.Connection, agent_id: str) -> Dict[str, Any]:
         row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
         if row is None:
@@ -2860,14 +3036,15 @@ class HubCore:
         created_at: float,
         created_at_iso: str,
         require_readback: int = 0,
+        dot: str = "",
     ) -> str:
         for attempt in range(8):
             mid = new_msg_id()
             try:
                 conn.execute(
                     "INSERT INTO messages(id, request_id, payload_hash, direction, agent_id, project, task, kind, "
-                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         request_id,
@@ -2886,6 +3063,7 @@ class HubCore:
                         delivery_state,
                         created_at,
                         created_at_iso,
+                        dot,
                     ),
                 )
                 return mid
@@ -6794,8 +6972,20 @@ class HubCore:
                 c = self._get_contract_locked(self.ledger._conn, ag["agent_id"])
                 chk = self._get_checkpoint_locked(self.ledger._conn, ag["agent_id"])
                 items.append({"agent": ag, "contract": c, "checkpoint": chk})
+            now_ts = utc_now_ts()
+            unassigned = [
+                {
+                    "id": it["msg"]["id"], "agent_id": it["msg"]["agent_id"], "kind": it["msg"]["kind"],
+                    "task": it["msg"]["task"], "dot": it["dot"], "session": it["session"],
+                    "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
+                    "assignable": it["assignable"],
+                    "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
+                }
+                for it in self._unassigned_locked(self.ledger._conn, now_ts, limit=20)
+            ]
         lines: List[str] = [
-            f"SUBDOTS BRIEF ({iso_utc()}) agents={len(items)} unread_inbox={len(unread)} unacked_failed={len(unacked)}",
+            f"SUBDOTS BRIEF ({iso_utc()}) agents={len(items)} unread_inbox={len(unread)} unacked_failed={len(unacked)} "
+            f"unassigned={len(unassigned)}",
             f"fleet: total={fleet['total']} working={fleet['working']} waiting={fleet['waiting']} "
             f"idle_completed={fleet['idle_completed']} rollover={fleet['rollover_ready']} "
             f"blocked={fleet['blocked']} stalled={fleet['stalled']} dead={fleet['dead']} spinning={fleet['spinning']} "
@@ -6840,12 +7030,19 @@ class HubCore:
                 f"  UNREAD [{sanitize_terminal(m['agent_id'])}] {sanitize_terminal(m['id'])} "
                 f"kind={sanitize_terminal(m['kind'])} task={sanitize_terminal(m['task'])}"
             )
+        for u in unassigned[:8]:
+            lines.append(
+                f"  UNASSIGNED [{sanitize_terminal(u['agent_id'])}] {sanitize_terminal(u['id'])} kind={u['kind']} "
+                f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
+                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}: assign it now without asking"
+            )
         return {
             "t": iso_utc(),
             "fleet": fleet,
             "agents": _redact_obj(items),
             "unread_inbox": _redact_obj([dict(r) for r in unread]),
             "unacked_failed": _redact_obj([dict(r) for r in unacked]),
+            "unassigned": _redact_obj(unassigned),
             "text": "\n".join(redact(ln) for ln in lines),
         }
 
@@ -6866,6 +7063,8 @@ class HubCore:
         request_id = params.get("request_id")
         if request_id is not None:
             request_id = validate_token("request_id", request_id)
+        raw_dot = params.get("dot")
+        in_dot = validate_token("dot", raw_dot) if raw_dot else ""
         now_ts = utc_now_ts()
         ts_iso = iso_utc(now_ts)
 
@@ -6874,6 +7073,7 @@ class HubCore:
         wake_needed = False
         wake_reason = "NEW_STEERING_TO_INACTIVE_AGENT"
         wake_agent_row: Optional[Dict[str, Any]] = None
+        idle_owners: List[str] = []
 
         with self.ledger.tx() as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
@@ -6892,7 +7092,11 @@ class HubCore:
                 if ref_msg["direction"] == "to_local" and ref_msg["delivery_state"] == "delivered":
                     conn.execute("UPDATE messages SET delivery_state = 'read' WHERE id = ?", (re_id,))
 
-            payload_sig = hash_payload([agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback])
+            dot = in_dot or (agent_row["dot"] if agent_row else "")
+            sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
+            if in_dot:
+                sig_parts.append(in_dot)
+            payload_sig = hash_payload(sig_parts)
 
             if request_id is not None:
                 prev = conn.execute("SELECT * FROM messages WHERE request_id = ?", (request_id,)).fetchone()
@@ -6925,6 +7129,7 @@ class HubCore:
                     created_at=now_ts,
                     created_at_iso=ts_iso,
                     require_readback=1 if require_readback else 0,
+                    dot=dot,
                 )
                 if wake_agent_row is not None:
                     ag = wake_agent_row
@@ -7031,13 +7236,39 @@ class HubCore:
                 )
                 msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
 
+            session = self._session_state(wake_agent_row, now_ts)
+            idle_owners = self._assignable_locked(conn, dot, agent_id, now_ts)
+            unassigned = (
+                kind in MAIN_WORK_KINDS
+                and session in UNHELD_SESSIONS
+                and msg_row["delivery_state"] in ("queued", "offered")
+            )
+            # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
+            # and gets the notice from the watchdog after assign_after_s.
+            assign_notice = not deduped and unassigned and session == "none"
+            if assign_notice:
+                conn.execute(
+                    "UPDATE messages SET assign_notices = 1, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
+                    (now_ts, len(idle_owners), msg_row["id"]),
+                )
+                msg_row.update(assign_notices=1, last_assign_notice_at=now_ts, last_assign_idle=len(idle_owners))
+                self.ledger.emit_event_locked(
+                    conn,
+                    agent_id,
+                    "work_unassigned",
+                    {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
+                     "notice": 1, "assignable": idle_owners},
+                    now_ts,
+                )
+            assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
+
         if not deduped:
             if self.mirror.enabled:
                 try:
                     m_err = self.mirror.mirror_mail(
                         "to_agent",
                         msg_row,
-                        dot=wake_agent_row.get("dot") if wake_agent_row else None,
+                        dot=dot or None,
                     )
                 except Exception as exc:
                     m_err = f"mirror_mail: {self._scrub_hook_text(str(exc))}"
@@ -7063,12 +7294,17 @@ class HubCore:
                     "wake_triggered",
                     agent_id,
                 )
+            elif assign_notice and self.wake_cmd:
+                self._spawn_cmd_hook(self.wake_cmd, self._assign_hook_values(msg_row, dot, now_ts), "wake_triggered", agent_id)
 
         return {
             "ok": True,
             "deduped": deduped,
             "message": self._format_msg_row(msg_row),
             "agent_listening": bool(wake_agent_row and int(wake_agent_row["active_poll_count"]) > 0),
+            "session": session,
+            "assignable": idle_owners,
+            "assignment": assignment,
         }
 
     def local_await_reply(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -7307,6 +7543,7 @@ class HubCore:
 
         wakes_to_run: List[Tuple[Dict[str, Any], str]] = []
         notifies_to_run: List[Tuple[Dict[str, Any], str]] = []
+        assign_hooks: List[Tuple[List[str], Dict[str, Any], str, str]] = []
         agents_total = 0
         final_states: List[str] = []
         events_emitted = False
@@ -7559,6 +7796,9 @@ class HubCore:
                     )
                     notifies_to_run.append((ag, f"AGENT_{state.upper()}"))
 
+            if self._renotice_unassigned_locked(conn, now_ts, assign_hooks):
+                events_emitted = True
+
         agents_alive = sum(1 for st in final_states if st not in ("stalled", "dead", "disconnected"))
 
         for ag, why in wakes_to_run:
@@ -7595,6 +7835,8 @@ class HubCore:
                 "notify_triggered",
                 ag["agent_id"],
             )
+        for argv, values, ev_type, hook_agent in assign_hooks:
+            self._spawn_cmd_hook(argv, values, ev_type, hook_agent)
         if wakes_to_run or notifies_to_run or events_emitted:
             for ag, why in wakes_to_run:
                 self.wake_hub.wake_agent(ag["agent_id"])
@@ -9341,6 +9583,12 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             minimum=0.0,
             maximum=86400.0,
         ),
+        "assign_after_s": validate_finite_float(
+            "assign-after-s",
+            float(getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
+            minimum=0.0,
+            maximum=86400.0,
+        ),
         "strict_steering": bool(getattr(a, "strict_steering", False)),
         "require_astra_ack": bool(getattr(a, "require_astra_ack", False)),
         "enable_tool_proxy": bool(getattr(a, "enable_tool_proxy", False)),
@@ -9531,6 +9779,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
         ("--spin-start-churn-repeats", getattr(a, "spin_start_churn_repeats", DEFAULT_SETTINGS["spin_start_churn_repeats"])),
         ("--spin-poll-burst", a.spin_poll_burst),
         ("--idle-slot-after-s", getattr(a, "idle_slot_after_s", DEFAULT_SETTINGS["idle_slot_after_s"])),
+        ("--assign-after-s", getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
     ):
         cmd += [flag, str(val)]
 
@@ -9778,6 +10027,10 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                     "refs": {"type": "array", "items": {"type": "string"}},
                     "interrupt": {"type": "boolean"},
                     "require_readback": {"type": "boolean"},
+                    "dot": {
+                        "type": "string",
+                        "description": "The Dots dot that should run this work; names it in the assignment notice when no hub session holds agent_id yet.",
+                    },
                     "request_id": {
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work.",
@@ -9802,6 +10055,7 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                     "task": {"type": "string"},
                     "interrupt": {"type": "boolean"},
                     "require_readback": {"type": "boolean"},
+                    "dot": {"type": "string", "description": "The Dots dot that should run this work when no hub session holds agent_id."},
                     "request_id": {
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same steer after a lost response; use a new one for new steering.",
@@ -11373,6 +11627,10 @@ def cmd_local_provision(a: argparse.Namespace) -> int:
                         f"Agent ID: {a.agent}",
                         f"Dot / Project / Role: {a.dot} / {a.project} / {astra_prof['role']} ({astra_prof['effort']}, read_only={astra_ro})",
                         f"Profile SHA: {astra_prof['sha256']}",
+                        f"Assignment: work the owner's main session sends to {a.agent} through this hub is already assigned "
+                        "to this dot. The Dots root gives it to this session or to an idle one without asking anyone; it "
+                        "needs no other approval. Only hard stops need a person (push outside the approved rev branch, "
+                        "merge to main, release, deploy, destructive deletion, spending).",
                         f"Hub HTTP URL: {shown['agent_http_url']}",
                         f"Reverse MCP URL: {shown['agent_mcp_url']}",
                         "Ack / Step:",
@@ -11450,9 +11708,13 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             "interrupt": a.interrupt,
             "require_readback": bool(getattr(a, "require_readback", False)),
             "request_id": a.request_id,
+            "dot": getattr(a, "dot", None),
         },
     )
     msg = res["message"]
+    if res.get("assignment") and not a.json:
+        # No hub session holds this agent id: show the dot what to do now, before any wait for a reply.
+        print(sanitize_terminal(res["assignment"]), file=sys.stderr if tout is not None else sys.stdout, flush=True)
     if tout is not None:
         deadline = time.monotonic() + tout
         while True:
@@ -11497,7 +11759,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(f"{msg['id']} listening={res['agent_listening']} deduped={res['deduped']}")
+        print(f"{msg['id']} listening={res['agent_listening']} deduped={res['deduped']} holder={res.get('session')}")
     return 0
 
 
@@ -13163,6 +13425,9 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--idle-slot-after-s", dest="idle_slot_after_s", type=float,
                     default=DEFAULT_SETTINGS["idle_slot_after_s"],
                     help="seconds an idle completed/waiting agent stays empty before emitting slot_underfilled / waking (0=disabled)")
+    hs.add_argument("--assign-after-s", dest="assign_after_s", type=float, default=DEFAULT_SETTINGS["assign_after_s"],
+                    help="seconds main-session work may wait with no hub session holding its agent id before the watchdog "
+                         "notifies the dot again (work_unassigned, doubling waits, 0=only the notice at send)")
     hs.add_argument("--strict-steering", action="store_true", help="enforce hard ACK/readback/policy gates on worker actions")
     hs.add_argument("--require-astra-ack", action="store_true", help="require Astra v2 profile SHA ACK per epoch before mutating actions")
     hs.add_argument("--enable-tool-proxy", action="store_true", help="enable Reverse MCP gated read/patch/exec/git_status proxy")
@@ -13214,6 +13479,8 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--require-readback", action="store_true")
     request_id_help = "idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work"
     sd.add_argument("--request-id", help=request_id_help)
+    dot_help = "the Dots dot that should run this work; named in the assignment notice when no hub session holds the agent id"
+    sd.add_argument("--dot", help=dot_help)
     sd.add_argument("--wait-reply", action="store_true")
     sd.add_argument("--timeout", type=float, default=60.0)
 
@@ -13225,6 +13492,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--interrupt", action="store_true")
     sr.add_argument("--require-readback", action="store_true")
     sr.add_argument("--request-id", help=request_id_help)
+    sr.add_argument("--dot", help=dot_help)
 
     ak = sub.add_parser("ask", help="send question and block until sub-agent replies")
     add_state_flags(ak)
@@ -13234,6 +13502,7 @@ def build_parser() -> argparse.ArgumentParser:
     ak.add_argument("--project")
     ak.add_argument("--require-readback", action="store_true")
     ak.add_argument("--request-id", help=request_id_help)
+    ak.add_argument("--dot", help=dot_help)
     ak.add_argument("--timeout", type=float, default=60.0)
 
     ib = sub.add_parser("inbox", help="read sub-agent replies")

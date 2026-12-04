@@ -1030,6 +1030,95 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(drift_res.returncode, 2)
         self.assertIn("single-writer read window", drift_res.stderr)
 
+    def _fake_wgpt_daemon(self, exited, running=0, instructions=""):
+        """A daemon data dir owned by this live test process plus a fake `wgpt` CLI that answers
+        `terminal status|archive` from a JSON state file, the way Web GPT Agent 2.3.0 does."""
+        data_dir = os.path.join(self.tmp, "wgpt-data")
+        os.makedirs(data_dir, mode=0o700)
+        rt = {"pid": os.getpid(), "socket_path": os.path.join(data_dir, "s"), "installation_id": "test-install", "version": "2.3.0"}
+        _write_json(os.path.join(data_dir, "runtime.json"), rt)
+        os.chmod(os.path.join(data_dir, "runtime.json"), 0o600)
+        _write_json(os.path.join(data_dir, "config.json"), {"mcp": {"instructions": instructions}})
+        state = os.path.join(self.tmp, "wgpt-state.json")
+        sessions = [{"session_id": 1000 + i, "state": "exited"} for i in range(exited)]
+        sessions += [{"session_id": 5000 + i, "state": "running"} for i in range(running)]
+        _write_json(state, {"sessions": sessions, "archives": 0})
+        cli = os.path.join(self.tmp, "fake_wgpt.py")
+        pathlib.Path(cli).write_text(
+            "import json, sys\n"
+            f"STATE = {state!r}\n"
+            "s = json.load(open(STATE))\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'terminal' and '--data-dir' in args and '--json' in args, args\n"
+            "if args[1] == 'archive':\n"
+            "    gone = [x for x in s['sessions'] if x['state'] == 'exited']\n"
+            "    s['sessions'] = [x for x in s['sessions'] if x['state'] != 'exited']\n"
+            "    s['archives'] += 1\n"
+            "    json.dump(s, open(STATE, 'w'))\n"
+            "    print(json.dumps({'archived': len(gone), 'reclaimed': len(gone), 'reserved': len(s['sessions'])}))\n"
+            "else:\n"
+            "    print(json.dumps({'reserved': len(s['sessions']), 'limit': 64, 'sessions': s['sessions']}))\n",
+            encoding="utf-8",
+        )
+        res_init = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"], self.pilot_dir)
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        cfg = _read_json(cfg_path)
+        cfg["chat"]["board_heartbeat_min"] = 0
+        cfg["daemon_health"] = {"enabled": True, "heal": False, "data_dir": data_dir,
+                                "wgpt_cli": [sys.executable, cli], "activity_paths": []}
+        _write_json(cfg_path, cfg)
+        return state, cfg_path
+
+    def test_once_archives_exited_terminal_sessions_before_the_daemon_cap(self):
+        state, _ = self._fake_wgpt_daemon(exited=40, running=2)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("PILOT_TERMINAL_ARCHIVE dot=DOT-A ok=true", out.stdout)
+        self.assertIn("archived=40 reclaimed=40 reserved_after=2", out.stdout)
+        after = _read_json(state)
+        self.assertEqual([x["state"] for x in after["sessions"]], ["running", "running"])
+
+    def test_once_leaves_terminal_sessions_alone_below_the_archive_threshold(self):
+        state, _ = self._fake_wgpt_daemon(exited=3, running=1)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("PILOT_TERMINAL_ARCHIVE", out.stdout)
+        self.assertEqual(_read_json(state)["archives"], 0)
+
+    def test_doctor_flags_empty_and_wrong_dot_standing_instructions(self):
+        _, cfg_path = self._fake_wgpt_daemon(exited=0, instructions="")
+        doc = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+        checks = {c["check"]: c for c in doc["checks"]}
+        self.assertTrue(checks["wgpt_daemon"]["ok"])
+        self.assertTrue(checks["wgpt_terminal"]["ok"])
+        self.assertFalse(checks["wgpt_instructions"]["ok"])
+        self.assertIn("empty", checks["wgpt_instructions"]["detail"])
+        data_dir = _read_json(cfg_path)["daemon_health"]["data_dir"]
+        _write_json(os.path.join(data_dir, "config.json"), {"mcp": {"instructions": "[HARNESS]\nContext: Dot=REV18 | Project=x"}})
+        doc2 = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+        wrong = {c["check"]: c for c in doc2["checks"]}["wgpt_instructions"]
+        self.assertFalse(wrong["ok"])
+        self.assertIn("Dot=REV18", wrong["detail"])
+
+    def test_doctor_reports_missing_ssh_only_when_the_monitor_reads_a_remote_host(self):
+        res_init = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"], self.pilot_dir)
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        empty_path = os.path.join(self.tmp, "empty-bin")
+        os.makedirs(empty_path)
+        env = {"PATH": empty_path}
+        local = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env).stdout)["checks"]}
+        self.assertTrue(local["cmd_ssh"]["ok"], local["cmd_ssh"])
+        mon_path = os.path.join(self.tmp, "mon.json")
+        _write_json(mon_path, {"activity": [{"dot": "DOT-A", "host": "osaka", "path": "/x/app.log"}]})
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        cfg = _read_json(cfg_path)
+        cfg["monitor_config"] = mon_path
+        _write_json(cfg_path, cfg)
+        remote = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env).stdout)["checks"]}
+        self.assertFalse(remote["cmd_ssh"]["ok"])
+        self.assertIn("osaka", remote["cmd_ssh"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

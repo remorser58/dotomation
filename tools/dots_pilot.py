@@ -33,10 +33,12 @@ import pathlib
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 import types
 import urllib.error
@@ -89,6 +91,10 @@ DEFAULT_OPS_BASE = os.environ.get("DOTS_OPS_BASE") or os.path.expanduser("~/.dot
 MAX_JSON_BYTES = 1024 * 1024
 MAX_CMD_TIMEOUT = 25
 MIN_HEAL_COOLDOWN_MIN = 10
+# Web GPT Agent 2.3.0: a terminal keeps its slot until its output is read, even after it exits, and
+# the daemon refuses every new command at 64 retained slots. Archive well before that.
+WGPT_ARCHIVE_EXITED_AT = 32
+WGPT_STANDING_MARKER = "The user's own standing instructions for this connector:"
 DEFAULT_WAIT_SECONDS = 180
 RESERVED_OPS_DIRS = ("live", "memory", "listen", "watch", "loops")
 
@@ -1390,6 +1396,230 @@ def _perform_daemon_heal(cfg, ledger, pilot_dir):
         return False, f"os_error:{exc.errno}"
 
 
+def _daemon_health_cfg(cfg):
+    dh = cfg.get("daemon_health")
+    return dh if isinstance(dh, dict) else {}
+
+
+def _wgpt_data_dir(cfg):
+    """The Web GPT Agent daemon data dir this pilot looks after: daemon_health.data_dir, or the parent of the
+    daemon_health.sessions_dir it already scans. None when neither is set; one pilot never picks another
+    dot's daemon on its own."""
+    dh = _daemon_health_cfg(cfg)
+    raw = dh.get("data_dir")
+    if not raw and dh.get("sessions_dir"):
+        raw = os.path.dirname(os.path.expanduser(str(dh["sessions_dir"]).rstrip("/")))
+    return os.path.abspath(os.path.expanduser(str(raw))) if raw else None
+
+
+def _wgpt_runtime(data_dir):
+    """The running daemon's own descriptor (owner-only runtime.json), or None when no live daemon owns data_dir."""
+    try:
+        raw, _ = _safe_read_regular_bytes(os.path.join(data_dir, "runtime.json"), max_bytes=MAX_JSON_BYTES)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("pid"), int) or not isinstance(doc.get("socket_path"), str) \
+            or not isinstance(doc.get("installation_id"), str):
+        return None
+    try:
+        os.kill(doc["pid"], 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    return doc
+
+
+def _wgpt_cli_argv(cfg, rt):
+    """argv for the daemon's own `wgpt` CLI: daemon_health.wgpt_cli, `wgpt` on PATH, or the cli/ next to the
+    running daemon build (read from /proc/<pid>/cmdline on Linux)."""
+    configured = _daemon_health_cfg(cfg).get("wgpt_cli")
+    if configured:
+        return _parse_argv_json(configured, "daemon_health.wgpt_cli")
+    on_path = shutil.which("wgpt")
+    if on_path:
+        return [on_path]
+    try:
+        with open(f"/proc/{rt['pid']}/cmdline", "rb") as fh:
+            argv = [part.decode("utf-8", "replace") for part in fh.read().split(b"\0") if part]
+    except OSError:
+        return None
+    if len(argv) >= 2 and argv[1].endswith(os.path.join("daemon", "index.js")):
+        cli = os.path.join(os.path.dirname(os.path.dirname(argv[1])), "cli", "index.js")
+        if os.path.isfile(cli):
+            return [argv[0], cli]
+    return None
+
+
+def _wgpt_terminal(cfg, data_dir, rt, action):
+    """Run `wgpt terminal <status|archive> --json` against the daemon that owns data_dir; returns (doc, error).
+
+    `archive` is the daemon's own operator recovery: it saves the unread output of exited sessions under
+    <data_dir>/terminal-archives/ and frees exactly those slots. Running commands keep theirs, and an
+    archived session's output can still be read back with write_stdin."""
+    cli = _wgpt_cli_argv(cfg, rt)
+    if not cli:
+        return None, "wgpt CLI not found (set daemon_health.wgpt_cli)"
+    with contextlib.ExitStack() as stack:
+        target_dir = data_dir
+        sock = rt["socket_path"]
+        if not os.path.exists(os.path.dirname(sock)):
+            # A systemd unit with PrivateTmp=true keeps its socket in the unit's own /tmp. Reach it through the
+            # daemon's mount namespace: the CLI reads only runtime.json from --data-dir, so give it a private
+            # copy that names the same socket by its /proc/<pid>/root path.
+            ns_sock = f"/proc/{rt['pid']}/root{sock}"
+            if not os.path.exists(ns_sock):
+                return None, "control socket unreachable"
+            target_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="wgpt-ns-"))
+            fd = os.open(os.path.join(target_dir, "runtime.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({**rt, "socket_path": ns_sock}, fh)
+        try:
+            proc = subprocess.run(
+                cli + ["terminal", action, "--data-dir", target_dir, "--json"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"wgpt CLI {exc.__class__.__name__}"
+    first = (proc.stdout or "").strip().splitlines()[:1]
+    try:
+        doc = json.loads(first[0]) if first else None
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict):
+        return None, _clean_oneline(_redact_text(proc.stderr or proc.stdout or f"exit={proc.returncode}"))[:200]
+    if isinstance(doc.get("error"), dict):
+        return None, _clean_oneline(_redact_text(doc["error"].get("message") or doc["error"].get("code")))[:200]
+    return doc, None
+
+
+def _exited_count(status):
+    sessions = status.get("sessions") if isinstance(status.get("sessions"), list) else []
+    return sum(1 for s in sessions if isinstance(s, dict) and s.get("state") == "exited")
+
+
+def _wgpt_reclaim_terminals(cfg, retained_hits):
+    """Archive exited terminal sessions before they reach the daemon's cap. Returns (ok, detail): ok=None when
+    there is nothing to do, True after an archive, False when one was needed and could not run."""
+    dh = _daemon_health_cfg(cfg)
+    data_dir = _wgpt_data_dir(cfg)
+    if dh.get("archive_exited") is False or not data_dir:
+        return None, "not_configured"
+    rt = _wgpt_runtime(data_dir)
+    if rt is None:
+        return (False, f"no running daemon owns {data_dir}") if retained_hits else (None, "daemon_not_running")
+    status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
+    if status is None:
+        return (False, f"terminal status unavailable:{err}") if retained_hits else (None, "status_unavailable")
+    exited = _exited_count(status)
+    summary = f"exited={exited} reserved={status.get('reserved')}/{status.get('limit')}"
+    if exited == 0 or (exited < _safe_int(dh.get("archive_exited_at"), WGPT_ARCHIVE_EXITED_AT, 1) and not retained_hits):
+        return None, summary
+    report, err = _wgpt_terminal(cfg, data_dir, rt, "archive")
+    if report is None:
+        return False, f"{summary} archive_failed:{err}"
+    return True, (f"{summary} archived={report.get('archived')} reclaimed={report.get('reclaimed')} "
+                  f"reserved_after={report.get('reserved')}")
+
+
+_CONTEXT_DOT_RE = re.compile(r"^Context: Dot=([A-Za-z0-9][A-Za-z0-9._:-]*)", re.MULTILINE)
+
+
+def _doctor_host_commands(cfg, add_check):
+    """Each external command this config would run: present, or missing with what needs it."""
+    dh = _daemon_health_cfg(cfg)
+    mon = {}
+    if cfg.get("monitor_config"):
+        with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
+            mon = json.loads(_safe_read_regular_bytes(cfg["monitor_config"], max_bytes=MAX_JSON_BYTES)[0].decode("utf-8"))
+    mon = mon if isinstance(mon, dict) else {}
+    hosts = {str(s.get("host") or "local") for s in (mon.get("activity") or []) if isinstance(s, dict)}
+    hosts.add(str((mon.get("ledger") or {}).get("host") or "local") if isinstance(mon.get("ledger"), dict) else "local")
+    remote = sorted(h for h in hosts if h not in ("local", "localhost", ""))
+    heal_launchctl = bool(dh.get("heal")) and not dh.get("heal_cmd")
+    wants = {
+        "git": (True, "subdots contracts and git hooks read `git status`; install git"),
+        "ssh": (bool(remote), f"monitor_config reads remote hosts {remote}; install OpenSSH and set up key login"),
+        "gh": (bool((mon.get("github") or {}).get("enabled")) if isinstance(mon.get("github"), dict) else False,
+               "monitor_config github.enabled needs the GitHub CLI; install gh and run `gh auth login`"),
+        "launchctl": (heal_launchctl and sys.platform == "darwin",
+                      "daemon_health.heal without heal_cmd restarts a launchd unit; on Linux set heal_cmd instead"),
+    }
+    for name, (needed, guidance) in wants.items():
+        found = shutil.which(name)
+        if found:
+            add_check(f"cmd_{name}", True, found)
+        elif needed:
+            add_check(f"cmd_{name}", False, f"missing: {guidance}")
+        else:
+            add_check(f"cmd_{name}", True, "not installed; this config does not use it")
+    if heal_launchctl and sys.platform != "darwin":
+        add_check("daemon_heal_cmd", False, "heal is on without heal_cmd and launchctl exists only on macOS; set daemon_health.heal_cmd")
+
+
+def _doctor_wgpt_daemon(cfg, add_check):
+    """The Web GPT Agent daemon Dots reaches this host through: running, terminal slots reachable, and the
+    standing instructions it actually serves (non-empty, equal to config.json, naming this pilot's dot).
+    daemon_health.data_dir requires that daemon to run; a data dir only derived from sessions_dir is checked
+    while a daemon runs there. Skipped when neither is configured."""
+    data_dir = _wgpt_data_dir(cfg)
+    if not data_dir:
+        add_check("wgpt_daemon", True, "not configured (set daemon_health.data_dir to check the daemon Dots uses)")
+        return
+    rt = _wgpt_runtime(data_dir)
+    if rt is None:
+        if _daemon_health_cfg(cfg).get("data_dir"):
+            add_check("wgpt_daemon", False, f"no running Web GPT Agent daemon owns {data_dir}; Dots cannot reach this host until its service runs")
+        else:
+            add_check("wgpt_daemon", True, f"no daemon runs at {data_dir} (derived from daemon_health.sessions_dir); "
+                                           "set daemon_health.data_dir to require one")
+        return
+    add_check("wgpt_daemon", True, f"pid={rt['pid']} data_dir={data_dir} version={rt.get('version')}")
+    status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
+    add_check("wgpt_terminal", status is not None,
+              f"exited={_exited_count(status)} reserved={status.get('reserved')}/{status.get('limit')}" if status
+              else f"terminal status unavailable ({err}); exited sessions cannot be archived automatically")
+    file_text, served = _wgpt_standing_state(data_dir, rt)
+    m = _CONTEXT_DOT_RE.search(file_text)
+    if not file_text:
+        add_check("wgpt_instructions", False, "config.json mcp.instructions is empty; run `wgpt-instructions apply`, then restart the daemon")
+    elif m and cfg.get("dot") and m.group(1) != cfg["dot"]:
+        add_check("wgpt_instructions", False, f"instructions name Dot={m.group(1)} but this pilot's dot is {cfg['dot']}; re-render with --dot {cfg['dot']}")
+    elif served is None:
+        add_check("wgpt_instructions", False, "could not read the running daemon's initialize instructions")
+    elif served != file_text:
+        add_check("wgpt_instructions", False, "the running daemon serves other instructions than config.json; run `check`, then restart the daemon")
+    else:
+        add_check("wgpt_instructions", True, f"served sha256={hashlib.sha256(served.encode('utf-8')).hexdigest()[:16]}")
+
+
+def _wgpt_standing_state(data_dir, rt):
+    """(file_text, served_text) of the daemon's standing mcp.instructions. served_text is what a fresh MCP
+    initialize returns now ('' when the daemon serves none), or None when the probe cannot run."""
+    try:
+        raw, _ = _safe_read_regular_bytes(os.path.join(data_dir, "config.json"), max_bytes=MAX_JSON_BYTES)
+        mcp = (json.loads(raw.decode("utf-8")) or {}).get("mcp") or {}
+        file_text = str(mcp.get("instructions") or "").strip()
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        file_text = ""
+    url = ((rt.get("mcp") or {}) if isinstance(rt.get("mcp"), dict) else {}).get("core")
+    parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if not parsed or parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return file_text, None
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "dots_pilot-doctor", "version": VERSION}}}).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read(1024 * 1024).decode("utf-8", "replace")
+        data_lines = [ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:")]
+        served = json.loads(data_lines[-1] if data_lines else text)["result"].get("instructions") or ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return file_text, None
+    return file_text, served.split(WGPT_STANDING_MARKER, 1)[1].strip() if WGPT_STANDING_MARKER in served else ""
+
 def cmd_init(args):
     pilot_dir = _ensure_private_dir(args.pilot_dir)
     base_cfg = {}
@@ -1795,11 +2025,18 @@ def _run_once_locked(cfg, pilot_dir):
             print(f"PILOT_CHAT_ERROR {detail_chat}", flush=True)
             notify_events.append({"dot": dot, "agent": "-", "why": f"chat_error:{detail_chat}"})
 
-    # Process daemon_health limits & opt-in self-heal
+    # Daemon terminal slots: archive exited sessions through the daemon's own CLI before they fill the cap,
+    # and restart the unit only if the opt-in heal is configured and the cap is still being hit.
     dh_map = ((mon_snap or {}).get("dots") or {}).get(dot, {}).get("daemon_health") or {}
     retained_hits = sum(_safe_int((v or {}).get("retained_limit_hits"), 0, 0) for v in dh_map.values() if isinstance(v, dict))
+    archived, archive_detail = _wgpt_reclaim_terminals(cfg, retained_hits)
+    if archived is not None:
+        print(f"PILOT_TERMINAL_ARCHIVE dot={dot} ok={str(archived).lower()} {archive_detail}", flush=True)
     if retained_hits > 0:
-        healed, heal_detail = _perform_daemon_heal(cfg, ledger, pilot_dir)
+        if archived:
+            healed, heal_detail = True, f"terminal_archive {archive_detail}"
+        else:
+            healed, heal_detail = _perform_daemon_heal(cfg, ledger, pilot_dir)
         print(f"PILOT_DAEMON_LIMIT dot={dot} healed={str(healed).lower()} detail={heal_detail}", flush=True)
         nkey = f"daemon_limit:{dot}"
         if not _cooldown_active(ledger["notify_cooldowns"], nkey, cooldown_min, current=current):
@@ -2080,6 +2317,9 @@ def cmd_doctor(args):
                     indep = True
                 anc_ok = os.path.isdir(adir) and not os.path.islink(adir) and indep
                 add_check("recovery_anchor", anc_ok, adir if indep else f"inside ops_base: {adir}")
+
+        _doctor_host_commands(cfg, add_check)
+        _doctor_wgpt_daemon(cfg, add_check)
 
     if args.json:
         print(json.dumps({"v": 1, "ok": ok_all, "checks": checks}, ensure_ascii=False, indent=1))
