@@ -2356,6 +2356,14 @@ def cmd_wgpt_instructions(args):
     new_mcp["instructions"] = text
     updated["mcp"] = new_mcp
     payload = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+    # A running Web GPT Agent daemon (observed in web-gpt-agent 2.3.0) reads config.json only at startup and
+    # rewrites the whole file from memory on its own settings saves. The new instructions reach no session,
+    # old or new, until the daemon restarts, and a settings save before then writes the old value back.
+    takes_effect = "after_daemon_restart"
+    restart_note = (
+        "the running daemon keeps serving its old instructions to every session until it restarts and may "
+        "write them back on its next settings save; run `check` again right before restarting the daemon"
+    )
     if getattr(args, "dry_run", False):
         out = {
             "ok": True,
@@ -2364,12 +2372,17 @@ def cmd_wgpt_instructions(args):
             "sha256": sha,
             "chars": len(text),
             "daemon_limit": 4000,
-            "restart_needed_for_live_sessions": True,
+            "takes_effect": takes_effect,
+            "note": restart_note,
         }
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=1))
         else:
-            print(f"WGPT_INSTRUCTIONS_DRY_RUN config={cfg_path} sha256={sha} chars={len(text)}/4000", flush=True)
+            print(
+                f"WGPT_INSTRUCTIONS_DRY_RUN config={cfg_path} sha256={sha} chars={len(text)}/4000 "
+                f"takes_effect={takes_effect}",
+                flush=True,
+            )
         return 0
 
     try:
@@ -2384,16 +2397,18 @@ def cmd_wgpt_instructions(args):
         "sha256": sha,
         "chars": len(text),
         "daemon_limit": 4000,
-        "restart_needed_for_live_sessions": True,
+        "takes_effect": takes_effect,
+        "note": restart_note,
     }
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
     else:
         print(
             f"WGPT_INSTRUCTIONS_APPLIED config={cfg_path} sha256={sha} chars={len(text)}/4000 "
-            f"restart_needed_for_live_sessions=true backup={backup_path}",
+            f"takes_effect={takes_effect} backup={backup_path}",
             flush=True,
         )
+        print(f"  note: {restart_note}", flush=True)
     return 0
 
 
@@ -2728,7 +2743,12 @@ def build_parser():
     pwg = sub.add_parser("wgpt-instructions", help="render, check, or safely apply standing mcp.instructions in wgpt-daemon config.json")
     pwg_sub = pwg.add_subparsers(dest="wgpt_cmd", required=True)
     for wact in ("render", "check", "apply"):
-        wsp = pwg_sub.add_parser(wact, help=f"{wact} Web GPT Agent mcp.instructions")
+        wact_help = {
+            "render": "print the standing Web GPT Agent mcp.instructions",
+            "check": "compare config.json mcp.instructions with the rendered text",
+            "apply": "write mcp.instructions into config.json; a running daemon serves them only after it restarts",
+        }[wact]
+        wsp = pwg_sub.add_parser(wact, help=wact_help)
         wsp.add_argument("--dot")
         wsp.add_argument("--project")
         wsp.add_argument("--ops-base", dest="ops_base")

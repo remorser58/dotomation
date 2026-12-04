@@ -709,9 +709,9 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
         ]) + "\n"
         res_stdio = cli_run(["mcp-stdio", "--state-dir", self.state_dir], self.state_dir, stdin_text=stdio_reqs)
         self.assertEqual(res_stdio.returncode, 0, res_stdio.stderr)
-        lines = [json.loads(x) for x in res_stdio.stdout.splitlines() if x.strip()]
-        self.assertEqual(len(lines), 2)
-        tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
+        lines = {r["id"]: r for r in (json.loads(x) for x in res_stdio.stdout.splitlines() if x.strip())}
+        self.assertEqual(sorted(lines), [1, 2])
+        tool_names = [t["name"] for t in lines[2]["result"]["tools"]]
         self.assertIn("subdots_steer", tool_names)
 
         # 2) Reverse HTTP MCP: register sub-agent
@@ -4049,24 +4049,26 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         stdio = cli_run(["mcp-stdio", "--state-dir", absent_state], absent_state, stdin_text=reqs)
         self.assertEqual(stdio.returncode, 0, stdio.stderr)
         resps = [json.loads(line) for line in stdio.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(resps), 5)
+        # mcp-stdio answers requests concurrently, so responses may arrive in any order; match them by id.
+        by_id = {r["id"]: r for r in resps}
+        self.assertEqual(sorted(by_id), [1, 2, 3, 4, 5])
         self.assertEqual(
-            resps[0]["result"]["instructions"],
+            by_id[1]["result"]["instructions"],
             sd.astra_profile_bundle("coordinator", mode="sub-dots")["full"],
         )
-        tools = {t["name"]: t for t in resps[1]["result"]["tools"]}
+        tools = {t["name"]: t for t in by_id[2]["result"]["tools"]}
         self.assertEqual(len(tools), 15)
         self.assertIn("subdots_astra_profile", tools)
         c_props = tools["subdots_set_contract"]["inputSchema"]["properties"]
         for k in ("require_astra_ack", "read_only", "astra_role"):
             self.assertIn(k, c_props)
-        prof_full = json.loads(resps[2]["result"]["content"][0]["text"])
+        prof_full = json.loads(by_id[3]["result"]["content"][0]["text"])
         self.assertTrue(prof_full["ok"])
         self.assertEqual(prof_full["role"], "reviewer")
         self.assertEqual(prof_full["mode"], "dots-only")
-        prof_cmp = json.loads(resps[3]["result"]["content"][0]["text"])
+        prof_cmp = json.loads(by_id[4]["result"]["content"][0]["text"])
         self.assertTrue(prof_cmp["prompt"].startswith("ASTRA_PROFILE:"))
-        self.assertTrue(resps[4]["result"]["isError"])
+        self.assertTrue(by_id[5]["result"]["isError"])
 
         # 2) Reverse MCP initialize returns default worker profile unbound, and reviewer on bound scoped endpoint
         self.start_hub()

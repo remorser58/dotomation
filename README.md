@@ -54,7 +54,7 @@ python3 tools/dots_pilot.py init --dot REM17 --project myproj --preset research-
 python3 tools/dots_pilot.py init --dot REM17 --project myproj --preset ux-ui-impl-3track --require-astra-ack \
   [--recovery-script /path/to/recovery.py --recovery-sha256 <sha256> --recovery-ledger /path/to/ledger --recovery-anchor-dir ~/.dots-recovery]
 python3 tools/dots_pilot.py brief          # 트랙별 Astra v2 서브에이전트 브리프 출력
-python3 tools/dots_pilot.py wgpt-instructions apply --config /path/to/wgpt-daemon/data/config.json  # Web GPT Agent mcp.instructions 주입
+python3 tools/dots_pilot.py wgpt-instructions apply --config /path/to/wgpt-daemon/data/config.json  # Web GPT Agent mcp.instructions 주입 (실행 중 데몬은 재시작해야 반영, 재시작 직전 `check`)
 python3 tools/dots_pilot.py vm-backup sync-anchor --json  # 읽기 전용 VM 원장 외장 앵커 이중검증 백업
 python3 tools/dots_pilot.py doctor
 python3 tools/dots_pilot.py once           # 1회 점검·깨우기(단일 인스턴스 flock + nonce 인증 sentinel)

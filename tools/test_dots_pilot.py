@@ -852,6 +852,7 @@ class DotsPilotTests(unittest.TestCase):
             self.pilot_dir,
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(json.loads(dry.stdout)["takes_effect"], "after_daemon_restart")
         self.assertEqual(json.loads(pathlib.Path(wgpt_cfg).read_text(encoding="utf-8"))["mcp"]["instructions"], "")
 
         app = run_pilot(
@@ -861,6 +862,7 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(app.returncode, 0, app.stderr)
         app_out = json.loads(app.stdout)
         self.assertTrue(app_out["ok"])
+        self.assertEqual(app_out["takes_effect"], "after_daemon_restart")
         self.assertTrue(os.path.isfile(app_out["backup"]))
         updated_doc = json.loads(pathlib.Path(wgpt_cfg).read_text(encoding="utf-8"))
         self.assertEqual(updated_doc["tunnel"], {"profileId": "p1"})
