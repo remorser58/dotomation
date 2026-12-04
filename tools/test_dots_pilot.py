@@ -1628,9 +1628,12 @@ class DotsPilotTests(unittest.TestCase):
     def test_a_pinned_dots_py_that_cannot_fill_the_notify_command_is_told_once_per_pin(self):
         old = os.path.join(self.tmp, "old", "dots.py")
         os.makedirs(os.path.dirname(old))
-        # b6e1bfa's watch gives unanswered mail no {why} or {task}, so it cannot fill this pilot's notify command
-        pathlib.Path(old).write_bytes(subprocess.run(["git", "-C", TOOLS_DIR, "show", "b6e1bfa:tools/dots.py"],
-                                                     capture_output=True, check=True, timeout=60).stdout)
+        # a dots.py from before every notify ring filled why/task/state: its unanswered mail cannot fill this
+        # pilot's notify command
+        source = pathlib.Path(TOOLS_DIR, "dots.py").read_text(encoding="utf-8")
+        filled = '"why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"}'
+        self.assertEqual(source.count(filled), 1)
+        pathlib.Path(old).write_text(source.replace(filled, "}"), encoding="utf-8")
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
                          "--dots-py", old], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
         self.assertEqual(res.returncode, 0, res.stderr)
