@@ -15,8 +15,9 @@ GitHub where it names a pull request, commit, issue, comment, workflow run or a
 
 Standard library only; ``ssh`` and ``gh`` are called as subprocesses. The tool
 never writes to a host it reads: the remote side runs only ``wc -c`` and
-``tail -c`` over the configured files, every subprocess has a timeout, and
-every printed value is redacted.
+``tail -c`` over the configured files, plus one ``python3`` read of the daemon's
+``work.sqlite`` opened read-only when daemon health is on; every subprocess has a
+timeout, and every printed value is redacted.
 """
 
 from __future__ import annotations
@@ -63,8 +64,9 @@ DEFAULT_CONFIG = {
     "activity": [],
     "github": {"enabled": True, "repos": [], "cache_seconds": 300, "max_lookups": 60},
     "thresholds": {"stall_minutes": 30, "active_window_minutes": 15, "long_window_minutes": 60,
-                   "start_churn_window_minutes": 60, "start_churn_repeats": 3},
-    "limits": {"tail_bytes": 262144, "roster_max_bytes": 1048576,
+                   "start_churn_window_minutes": 60, "start_churn_repeats": 3,
+                   "stuck_work_minutes": 30, "loop_blocked_minutes": 1440},
+    "limits": {"tail_bytes": 262144, "roster_max_bytes": 1048576, "loop_state_max_bytes": 1048576,
                "command_timeout_seconds": 25, "gh_timeout_seconds": 25},
     "daemon_health": {"enabled": False, "window_minutes": 30, "max_session_files": 20, "tail_bytes": 131072},
 }
@@ -254,16 +256,24 @@ def parse_ledger_dump(text, nonce):
 
     Every sentinel carries the nonce, so a record or note that happens to
     contain ``==END`` or a ``==DOT`` line cannot close a file early or move the
-    following lines into another dot's table.
+    following lines into another dot's table. A dot's ``loops`` entry stays
+    None when the dump carries no loop frame for it, is ``present: False`` when
+    the host has no ``loops/<DOT>`` folder, and otherwise holds its state files.
     """
     dot_tag = "==DOT %s " % nonce
     nodir_tag = "==NODIR %s" % nonce
     unread_tag = "==UNREAD %s " % nonce
     too_many_tag = "==TOOMANY %s" % nonce
     file_re = re.compile(r"^==FILE %s (.+) ([0-9]+)$" % re.escape(nonce))
+    loops_tag = "==LOOPS %s" % nonce
+    noloops_tag = "==NOLOOPS %s" % nonce
+    lunread_tag = "==LUNREAD %s " % nonce
+    ltoo_many_tag = "==LTOOMANY %s" % nonce
+    lfile_re = re.compile(r"^==LFILE %s (.+) ([0-9]+)$" % re.escape(nonce))
     end_tag = "==END %s" % nonce
     dots = {}
     current = None
+    target = None
     name = None
     size = None
     buf = []
@@ -271,30 +281,42 @@ def parse_ledger_dump(text, nonce):
         if line.startswith(dot_tag):
             current = line[len(dot_tag):].strip()
             dots.setdefault(current, {"files": {}, "nodir": False,
-                                      "unreadable": [], "too_many": False})
+                                      "unreadable": [], "too_many": False, "loops": None})
             name = None
             continue
         if current is None:
             continue
+        entry = dots[current]
         if line == nodir_tag:
-            dots[current]["nodir"] = True
+            entry["nodir"] = True
             continue
-        if line.startswith(unread_tag):
-            dots[current]["unreadable"].append(line[len(unread_tag):])
+        if line in (loops_tag, noloops_tag) and name is None:
+            entry["loops"] = {"present": line == loops_tag, "files": {}, "unreadable": [], "too_many": False}
+            continue
+        if line.startswith(unread_tag) or (line.startswith(lunread_tag) and entry["loops"] is not None):
+            if line.startswith(unread_tag):
+                entry["unreadable"].append(line[len(unread_tag):])
+            else:
+                entry["loops"]["unreadable"].append(line[len(lunread_tag):])
             name = None
             buf = []
             continue
         if name is None and line == too_many_tag:
-            dots[current]["too_many"] = True
+            entry["too_many"] = True
+            continue
+        if name is None and line == ltoo_many_tag and entry["loops"] is not None:
+            entry["loops"]["too_many"] = True
             continue
         match = file_re.match(line)
-        if match and name is None:
-            name = match.group(1)
-            size = int(match.group(2))
+        lmatch = lfile_re.match(line) if entry["loops"] is not None else None
+        if (match or lmatch) and name is None:
+            target = entry if match else entry["loops"]
+            name = (match or lmatch).group(1)
+            size = int((match or lmatch).group(2))
             buf = []
             continue
         if line == end_tag and name is not None:
-            dots[current]["files"][name] = {"size": size, "text": "\n".join(buf)}
+            target["files"][name] = {"size": size, "text": "\n".join(buf)}
             name = None
             buf = []
             continue
@@ -324,13 +346,32 @@ def probe_reader(tail_bytes, nonce):
 } 3>&1""" % (tail_bytes, nonce)
 
 
-def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None):
+def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_root=None, loop_max_bytes=None):
+    """Read each dot's live files and roster; with ``loops_root``, also its ``loops/<DOT>/*.state.json``."""
     tbytes = max(1, int(tail_bytes))
     rmax = max(1, int(roster_max_bytes or tbytes))
+    lmax = max(1, int(loop_max_bytes or rmax))
     quoted_root = _remote_path(root)
     parts = ["set -u", "export LC_ALL=C", 'root=%s' % quoted_root, probe_reader(tbytes, nonce)]
+    if loops_root is not None:
+        parts.append("loops=%s" % _remote_path(loops_root))
     parts.append("for dot in %s; do" % " ".join(shlex.quote(d) for d in dots))
     parts.append("""  printf '==DOT %s %%s\\n' "$dot" """ % nonce)
+    if loops_root is not None:
+        parts.append('  l="$loops/$dot"')
+        parts.append("""  if [ ! -d "$l" ]; then printf '==NOLOOPS %s\\n'""" % nonce)
+        parts.append("""  elif [ ! -r "$l" ] || [ ! -x "$l" ]; then printf '==LOOPS %s\\n==LUNREAD %s loops folder\\n'"""
+                     % (nonce, nonce))
+        parts.append("""  else printf '==LOOPS %s\\n'; m=0""" % nonce)
+        parts.append('    for f in "$l"/*.state.json; do')
+        parts.append('      [ -f "$f" ] || continue')
+        parts.append('      m=$((m+1))')
+        parts.append("""      [ "$m" -le %d ] || { printf '==LTOOMANY %s\\n'; break; }"""
+                     % (MAX_LIVE_FILES, nonce))
+        parts.append('      read_probe "$f" "==LFILE %s ${f##*/}" "==LUNREAD %s ${f##*/}" %d'
+                     % (nonce, nonce, lmax))
+        parts.append('    done')
+        parts.append('  fi')
     parts.append('  d="$root/$dot"')
     parts.append("""  if [ ! -d "$d" ]; then printf '==NODIR %s\\n'; continue; fi""" % nonce)
     parts.append('  n=0')
@@ -388,6 +429,16 @@ def legacy_time(raw):
     return None
 
 
+def loops_root_for(ledger):
+    """The Dots loops folder: ``ledger.loops_root``, else ``loops/`` next to the live root."""
+    configured = ledger.get("loops_root")
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    root = str(ledger["root"]).rstrip("/") or "/"
+    parent = os.path.dirname(root)
+    return (parent.rstrip("/") + "/loops") if parent else "loops"
+
+
 def collect_ledger(config, transport, errors):
     ledger = config["ledger"]
     dots = ledger["dots"]
@@ -395,7 +446,9 @@ def collect_ledger(config, transport, errors):
     tail_bytes = limits["tail_bytes"]
     roster_max_bytes = limits.get("roster_max_bytes", 1048576)
     nonce = new_nonce()
-    script = ledger_script(ledger["root"], dots, tail_bytes, nonce, roster_max_bytes=roster_max_bytes)
+    script = ledger_script(ledger["root"], dots, tail_bytes, nonce, roster_max_bytes=roster_max_bytes,
+                           loops_root=loops_root_for(ledger),
+                           loop_max_bytes=limits.get("loop_state_max_bytes", 1048576))
     out, error = transport.run(ledger["host"], script)
     if error:
         errors.append({"source": "ledger", "host": ledger["host"], "detail": error})
@@ -821,6 +874,45 @@ def _analyze_daemon_session_text(text, size, tail_bytes, now, window_minutes):
     }
 
 
+def _text_setting(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def daemon_sources(config):
+    """Return {host: [(source, sessions_dir, data_dir, data_dir_configured)]} for daemon_health's daemons.
+
+    A source's sessions dir is its own ``sessions_dir``, else ``daemon_health.sessions_dir``, else
+    ``sessions/`` next to its activity log. Its data dir is its own ``data_dir``, else
+    ``daemon_health.data_dir`` (both count as configured), else the parent of that sessions dir.
+    Without activity sources, a configured ``daemon_health.sessions_dir`` or ``data_dir`` is read
+    on the local host for the first dot.
+    """
+    dh_cfg = config.get("daemon_health") or {}
+    default_sess = _text_setting(dh_cfg.get("sessions_dir"))
+    default_data = _text_setting(dh_cfg.get("data_dir"))
+    by_host = {}
+
+    def add(src, sess_dir):
+        configured = _text_setting(src.get("data_dir")) or default_data
+        data_dir = configured or os.path.dirname(sess_dir.rstrip("/")) or "."
+        by_host.setdefault(src["host"], []).append((src, sess_dir, data_dir, bool(configured)))
+
+    for src in config.get("activity") or []:
+        sess_dir = _text_setting(src.get("sessions_dir")) or default_sess
+        if not sess_dir:
+            base_dir = os.path.dirname(src["path"])
+            if not base_dir:
+                continue
+            sess_dir = base_dir.rstrip("/") + "/sessions"
+        add(src, sess_dir)
+    if not by_host and (default_sess or default_data):
+        dots_cfg = (config.get("ledger") or {}).get("dots") or []
+        first_dot = dots_cfg[0] if dots_cfg else "DOT"
+        add({"dot": first_dot, "host": "local", "label": "local-sessions"},
+            default_sess or default_data.rstrip("/") + "/sessions")
+    return by_host
+
+
 def collect_daemon_health(config, transport, now, errors):
     """Collect optional read-only daemon session health per configured activity source or daemon_health.sessions_dir."""
     dh_cfg = config.get("daemon_health") or {}
@@ -829,20 +921,8 @@ def collect_daemon_health(config, transport, now, errors):
     tail_bytes = max(1, int(dh_cfg.get("tail_bytes", 131072)))
     max_files = max(1, int(dh_cfg.get("max_session_files", 20)))
     window_min = max(1, int(dh_cfg.get("window_minutes", 30)))
-    default_sess = dh_cfg.get("sessions_dir")
-    by_host = {}
-    for src in config.get("activity") or []:
-        sess_dir = src.get("sessions_dir") or (default_sess if isinstance(default_sess, str) and default_sess.strip() else None)
-        if not sess_dir:
-            base_dir = os.path.dirname(src["path"])
-            if not base_dir:
-                continue
-            sess_dir = base_dir.rstrip("/") + "/sessions"
-        by_host.setdefault(src["host"], []).append((src, sess_dir))
-    if not by_host and isinstance(default_sess, str) and default_sess.strip():
-        dots_cfg = (config.get("ledger") or {}).get("dots") or []
-        first_dot = dots_cfg[0] if dots_cfg else "DOT"
-        by_host.setdefault("local", []).append(({"dot": first_dot, "host": "local", "label": "local-sessions"}, default_sess.strip()))
+    by_host = {host: [(src, sess_dir) for src, sess_dir, _data, _configured in items]
+               for host, items in daemon_sources(config).items()}
     per_dot = {}
     for host, items in by_host.items():
         nonce = new_nonce()
@@ -887,6 +967,336 @@ def collect_daemon_health(config, transport, now, errors):
                 "truncated_scan": bool(info.get("too_many")),
             }
     return per_dot
+
+
+# ---------------------------------------------------------------------------
+# stuck work: daemon works and loop items that stopped and need a person
+
+
+STUCK_WORK_LIMIT = 200
+# Web GPT Agent ``works.status`` values the daemon only passes through; a work that
+# stays in one past the threshold has stalled. ``blocked`` carries a blocker_json.
+STALLED_WORK_STATUSES = ("starting", "recovering")
+
+# Runs on the daemon host. It only opens work.sqlite read-only: with no -wal/-shm beside
+# it no daemon has the database open, so the file alone is complete and immutable=1
+# reads it without creating either; otherwise mode=ro joins the live WAL read-only.
+_WORK_PROBE_PY = r'''
+import json, os, sqlite3, sys
+try:
+    from urllib.parse import quote
+except ImportError:
+    from urllib import quote
+limit = __LIMIT__
+keys = ("work_id", "title", "status", "desired_state", "blocker_json", "created_at",
+        "updated_at", "successor_work_id", "prime_state")
+out = []
+for index, data_dir in enumerate(sys.argv[2:]):
+    rec = {"index": index}
+    out.append(rec)
+    db = os.path.join(data_dir, "work.sqlite")
+    if not os.path.isfile(db):
+        rec["state"] = "missing" if os.path.isdir(data_dir) else "nodir"
+        continue
+    live = os.path.exists(db + "-wal") or os.path.exists(db + "-shm")
+    uri = "file:%s?mode=ro%s" % (quote(os.path.abspath(db)), "" if live else "&immutable=1")
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            rows = con.execute(
+                "SELECT w.work_id, w.title, w.status, w.desired_state, w.blocker_json, w.created_at,"
+                " w.updated_at, w.successor_work_id,"
+                " (SELECT a.state FROM work_agents a WHERE a.work_id = w.work_id AND a.role = 'prime')"
+                " FROM works w WHERE w.status NOT IN ('completed', 'cancelled')"
+                " ORDER BY w.updated_at LIMIT ?", (limit + 1,)).fetchall()
+        finally:
+            con.close()
+    except Exception as exc:
+        rec["state"] = "error"
+        rec["error"] = "%s: %s" % (type(exc).__name__, exc)
+        continue
+    rec["state"] = "ok"
+    rec["truncated"] = len(rows) > limit
+    rec["works"] = [dict(zip(keys, row)) for row in rows[:limit]]
+sys.stdout.write("==WORKS %s\n%s\n==END %s\n" % (sys.argv[1], json.dumps(out), sys.argv[1]))
+'''
+
+
+def stuck_work_script(data_dirs, nonce):
+    """Build a read-only shell script that lists unfinished works from each data dir's work.sqlite."""
+    return "\n".join([
+        "set -u",
+        "export LC_ALL=C",
+        "command -v python3 >/dev/null 2>&1 || { printf '==NOPYTHON %s\\n'; exit 0; }" % nonce,
+        "python3 -I -W ignore - %s %s <<'DOTS_WORK_PROBE'"
+        % (nonce, " ".join(_remote_path(d) for d in data_dirs)),
+        _WORK_PROBE_PY.replace("__LIMIT__", str(STUCK_WORK_LIMIT)).strip("\n"),
+        "DOTS_WORK_PROBE",
+    ])
+
+
+def parse_stuck_work_dump(text, nonce):
+    """Return (records, None) from stuck_work_script() output, or (None, reason)."""
+    lines = (text or "").splitlines()
+    if "==NOPYTHON %s" % nonce in lines:
+        return None, "python3 not found on the daemon host"
+    head = "==WORKS %s" % nonce
+    if head in lines:
+        at = lines.index(head)
+        if at + 2 < len(lines) and lines[at + 2] == "==END %s" % nonce:
+            try:
+                records = json.loads(lines[at + 1])
+            except ValueError:
+                records = None
+            if isinstance(records, list):
+                return records, None
+    return None, "work.sqlite probe gave no complete answer"
+
+
+def _epoch_time(value):
+    """Return an aware UTC datetime for the daemon's epoch milliseconds (or seconds), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    seconds = value / 1000.0 if value > 1e11 else float(value)
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _shell_word(text):
+    """Quote one word for a command a person pastes, keeping a leading ~/ expandable."""
+    text = str(text)
+    if text.startswith("~/"):
+        return "~/" + shlex.quote(text[2:])
+    return shlex.quote(text)
+
+
+def _stuck_line(dot, what, state, since, age, detail, action, alternative=None):
+    text = "%s %s %s since %s (%s)" % (dot, what, state, since, age)
+    if detail:
+        text += ": %s" % detail
+    text += ". Action: %s" % action
+    if alternative:
+        text += " (%s)" % alternative
+    return one_line(text, 600)
+
+
+def work_findings(dot, host, label, data_dir, works, now, minutes):
+    """Return findings for works blocked, or stalled in a passing status, longer than ``minutes``."""
+    found = []
+    where = "" if host in (None, "", "local", "localhost") else "on %s: " % host
+    for work in works:
+        if not isinstance(work, dict):
+            continue
+        work_id = work.get("work_id")
+        if not isinstance(work_id, str) or not TOKEN_RE.fullmatch(work_id):
+            continue
+        # A replaced work, or one already told to pause or cancel, is not waiting on a person.
+        if work.get("successor_work_id") or work.get("desired_state") in ("paused", "cancelled"):
+            continue
+        status = str(work.get("status") or "")
+        try:
+            blocker = json.loads(work.get("blocker_json") or "null")
+        except (TypeError, ValueError):
+            blocker = None
+        blocker = blocker if isinstance(blocker, dict) else {}
+        if status == "blocked":
+            since = _epoch_time(blocker.get("at")) or _epoch_time(work.get("updated_at"))
+        elif status in STALLED_WORK_STATUSES:
+            since = _epoch_time(work.get("updated_at"))
+        else:
+            continue
+        if since is None:
+            continue
+        age = (now - since).total_seconds()
+        if age < minutes * 60:
+            continue
+        code = one_line(blocker.get("code"), 60) or None
+        reason = " ".join(x for x in (code, one_line(blocker.get("detail"), 160)) if x)
+        prime = one_line(work.get("prime_state"), 30)
+        if prime:
+            reason = "%s; prime agent %s" % (reason, prime) if reason else "prime agent %s" % prime
+        cli = "wgpt work %%s %s --data-dir %s" % (work_id, _shell_word(data_dir))
+        action = where + cli % "resume"
+        if code == "AUTH_REQUIRED":
+            action = "sign in to ChatGPT in the daemon's browser, then " + action
+        alternative = "no longer wanted: " + where + cli % "cancel"
+        title = one_line(work.get("title"), 80)
+        what = "daemon work %s%s" % (work_id, ' "%s"' % title if title else "")
+        found.append({
+            "kind": "daemon_work", "dot": dot, "id": work_id, "source": label, "host": host,
+            "state": status, "code": code, "title": title, "detail": reason,
+            "since": iso(since), "age_seconds": int(age), "age": age_text(age),
+            "action": action, "alternative": alternative,
+            "line": _stuck_line(dot, what, status, iso(since), age_text(age), reason, action, alternative),
+        })
+    return found
+
+
+def collect_stuck_work(config, transport, now, errors):
+    """Return {dot: {"findings": [...], "checked": bool, "sources": [...]}} from each daemon's work.sqlite.
+
+    Runs only with daemon_health enabled. Each source says what was read: ``ok`` (with the
+    count of unfinished works), ``no_works_db`` (the data dir exists but the daemon never
+    recorded a work), ``no_data_dir`` (a data dir only derived from the sessions dir or the
+    activity log does not exist), or ``unread``. Neither ``no_works_db`` nor ``no_data_dir``
+    is an error; a missing ``data_dir`` that was configured is, like an unreadable database.
+    ``checked`` is False when any of the dot's databases could not be read, so a watcher
+    keeps its earlier findings instead of reporting them cleared.
+    """
+    if not (config.get("daemon_health") or {}).get("enabled"):
+        return {}
+    minutes = _threshold(config, "stuck_work_minutes", 30)
+    per_dot = {}
+    for host, items in daemon_sources(config).items():
+        targets = []
+        for src, _sess, data_dir, configured in items:
+            if (src["dot"], data_dir) not in [(s["dot"], d) for s, d, _c in targets]:
+                targets.append((src, data_dir, configured))
+        for src, _data, _configured in targets:
+            per_dot.setdefault(src["dot"], {"findings": [], "checked": True, "sources": []})
+        nonce = new_nonce()
+        out, error = transport.run(host, stuck_work_script([d for _s, d, _c in targets], nonce))
+        records, perr = (None, error) if error else parse_stuck_work_dump(out, nonce)
+        if perr:
+            errors.append({"source": "stuck_work", "host": host, "detail": perr})
+        by_index = {rec.get("index"): rec for rec in records or () if isinstance(rec, dict)}
+        for index, (src, data_dir, configured) in enumerate(targets):
+            dot = src["dot"]
+            label = src.get("label") or host
+            slot = per_dot[dot]
+            source = {"label": label, "host": host, "data_dir": data_dir, "state": "unread", "open_works": None}
+            slot["sources"].append(source)
+            rec = by_index.get(index) or {}
+            state = rec.get("state")
+            if state == "missing" or (state == "nodir" and not configured):
+                source["state"] = "no_works_db" if state == "missing" else "no_data_dir"
+                continue
+            if state != "ok" or not isinstance(rec.get("works"), list):
+                slot["checked"] = False
+                if perr:
+                    continue
+                problem = {"nodir": "data dir missing",
+                           "error": "work.sqlite unreadable (%s)" % one_line(rec.get("error"), 160)
+                           }.get(state, "no answer for work.sqlite")
+                errors.append({"source": "stuck_work", "host": host,
+                               "detail": "%s: %s: %s" % (dot, problem, data_dir)})
+                continue
+            source["state"] = "ok"
+            source["open_works"] = len(rec["works"])
+            if rec.get("truncated"):
+                errors.append({"source": "stuck_work", "host": host,
+                               "detail": "%s: more than %d unfinished works under %s; checked the oldest %d"
+                                         % (dot, STUCK_WORK_LIMIT, data_dir, STUCK_WORK_LIMIT)})
+            slot["findings"].extend(work_findings(dot, host, label, data_dir, rec["works"], now, minutes))
+    return per_dot
+
+
+def _loop_key(value):
+    """dots.py's loop item key: trimmed, lower-cased, whitespace collapsed."""
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def loop_findings(dot, loops, host, loops_root, now, minutes, max_bytes, errors):
+    """Return (findings, checked) for loop items parked in ``blocked`` longer than ``minutes``.
+
+    An item is no longer stuck once a track with goal_complete closes it, or once an
+    item with the same key is active, queued or done again (``dots.py loop enqueue``).
+    ``checked`` is False when the loop folder or one of its state files could not be read.
+    """
+    if loops is None:
+        return [], False
+    if not loops.get("present"):
+        return [], True
+    checked = True
+    base = os.path.dirname(str(loops_root).rstrip("/")) or "."
+
+    def problem(detail):
+        errors.append({"source": "loops", "host": host, "detail": "%s: %s" % (dot, detail)})
+
+    for name in loops.get("unreadable") or []:
+        shown = name if name == "loops folder" or (name.endswith(".state.json") and TOKEN_RE.fullmatch(name[:-11])) \
+            else "state file with invalid track name"
+        problem("%s unreadable" % shown)
+        checked = False
+    if loops.get("too_many"):
+        problem("more than %d loop state files; read the first %d" % (MAX_LIVE_FILES, MAX_LIVE_FILES))
+        checked = False
+    found = []
+    for fname, info in sorted((loops.get("files") or {}).items()):
+        track = fname[:-len(".state.json")] if fname.endswith(".state.json") else ""
+        if not TOKEN_RE.fullmatch(track):
+            problem("state file with invalid track name skipped")
+            continue
+        if info.get("size") is not None and info["size"] > max_bytes:
+            problem("loop %s state is larger than %d bytes; not read" % (track, max_bytes))
+            checked = False
+            continue
+        try:
+            doc = json.loads(info.get("text") or "")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            problem("loop %s state is not a JSON object" % track)
+            checked = False
+            continue
+        if doc.get("goal_complete"):
+            continue
+        live_keys = set()
+        for seq in ([doc.get("active")], doc.get("queue"), doc.get("done")):
+            for item in seq if isinstance(seq, list) else ():
+                if isinstance(item, dict):
+                    live_keys.add(_loop_key(item.get("key") or item.get("title")))
+        newest = {}
+        blocked = doc.get("blocked") if isinstance(doc.get("blocked"), list) else []
+        for item in blocked:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) \
+                    or not TOKEN_RE.fullmatch(item["id"]):
+                continue
+            since = parse_ts(item.get("blocked_at")) if isinstance(item.get("blocked_at"), str) else None
+            key = _loop_key(item.get("key") or item.get("title"))
+            if since is None or key in live_keys:
+                continue
+            if key not in newest or since > newest[key][0]:
+                newest[key] = (since, item)
+        for since, item in sorted(newest.values(), key=lambda pair: (pair[0], pair[1]["id"])):
+            age = (now - since).total_seconds()
+            if age < minutes * 60:
+                continue
+            title = one_line(item.get("title"), 200)
+            key = one_line(_loop_key(item.get("key") or item.get("title")), 200)
+            prio = item.get("priority") if isinstance(item.get("priority"), int) \
+                and not isinstance(item.get("priority"), bool) else 5
+            # enqueue keys an item by its title unless --key says otherwise.
+            key_arg = "" if title and _loop_key(title) == key else " --key %s" % shlex.quote(key)
+            action = "if it should still run, re-queue it: DOTS_OPS_BASE=%s python3 dots.py loop enqueue %s %s" \
+                     "%s --title %s --priority %d" % (
+                         _shell_word(base), dot, track, key_arg, shlex.quote(title or key), prio)
+            if host not in (None, "", "local", "localhost"):
+                action = "on %s, %s" % (host, action)
+            reason = one_line(item.get("reason"), 160)
+            hard = bool(item.get("hard_stop"))
+            what = "loop %s item %s%s" % (track, item["id"], ' "%s"' % one_line(title, 80) if title else "")
+            state = "blocked (hard stop)" if hard else "blocked"
+            found.append({
+                "kind": "loop_item", "dot": dot, "id": item["id"], "source": track, "host": host,
+                "state": "blocked", "code": "hard_stop" if hard else None, "title": title, "detail": reason,
+                "blocked_by": one_line(item.get("blocked_by"), 60) or None,
+                "since": iso(since), "age_seconds": int(age), "age": age_text(age),
+                "action": action, "alternative": None,
+                "line": _stuck_line(dot, what, state, iso(since), age_text(age), reason, action),
+            })
+    return found, checked
+
+
+def _threshold(config, key, default):
+    raw = (config.get("thresholds") or {}).get(key, default)
+    try:
+        value = default if isinstance(raw, bool) else int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, value)
 
 
 def detect_start_churn(records, now, window_minutes=60, min_starts=3):
@@ -1170,6 +1580,8 @@ def build_snapshot(config, transport, now, errors=None):
     ledger = collect_ledger(config, transport, errors)
     activity = collect_activity(config, transport, now, errors)
     daemon_health = collect_daemon_health(config, transport, now, errors)
+    stuck_work = collect_stuck_work(config, transport, now, errors)
+    loops_root = loops_root_for(config["ledger"])
     activity_configured = {src["dot"] for src in config["activity"]}
     resolver = EvidenceResolver(config, transport, now, errors)
     dots = {}
@@ -1283,6 +1695,15 @@ def build_snapshot(config, transport, now, errors=None):
             "agents": rows,
             "unrostered": [r["agent"] for r in rows if not r["in_roster"]],
         }
+        work_slot = stuck_work.get(dot)
+        loop_found, loops_checked = loop_findings(
+            dot, (ledger.get(dot) or {}).get("loops"), config["ledger"]["host"], loops_root, now,
+            _threshold(config, "loop_blocked_minutes", 1440), limits.get("loop_state_max_bytes", 1048576), errors)
+        dots[dot]["stuck"] = sorted((work_slot["findings"] if work_slot else []) + loop_found,
+                                    key=lambda f: (f["since"], f["kind"], f["id"]))
+        dots[dot]["stuck_checked"] = {"daemon_work": bool(work_slot and work_slot["checked"]),
+                                      "loop_item": loops_checked}
+        dots[dot]["stuck_sources"] = work_slot["sources"] if work_slot else []
     return {
         "tool": "dots-monitor",
         "version": TOOL_VERSION,
@@ -1336,6 +1757,8 @@ def render_table(snapshot):
                 lines.append("  ALERT daemon %-6s retained_limit_hits=%d limit=%s chat_errors=%d sessions=%d%s" % (
                     one_line(label, 30), dh.get("retained_limit_hits", 0), dh.get("retained_limit") or "?",
                     dh.get("chat_error_hits", 0), dh.get("sessions_scanned", 0), trunc_s))
+        for finding in data.get("stuck") or []:
+            lines.append("  STUCK %s" % one_line(finding["line"], 600))
         headers = ("AGENT", "CLASS", "STATE", "AGE", "EVID", "ROLE", "TASK")
         rows = []
         for row in data["agents"]:
@@ -1392,7 +1815,11 @@ def render_json(snapshot):
 def diff_events(previous, snapshot):
     """Return (events, state) where events hold only real changes."""
     events = []
-    state = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}}
+    state = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}, "stuck": {}}
+    # A dot missing from this snapshot was not read: keep what it last reported.
+    for key, value in (previous.get("stuck") or {}).items():
+        if isinstance(key, str) and key.split("\t", 1)[0] not in snapshot["dots"]:
+            state["stuck"][key] = value
     prev_dh = previous.get("daemon_health") or {}
     for dot, data in snapshot["dots"].items():
         for row in data["agents"]:
@@ -1446,6 +1873,9 @@ def diff_events(previous, snapshot):
                 if not has_ret and not has_chat:
                     events.append({"event": "DOTS_DAEMON_RECOVERED", "dot": dot, "agent": "-",
                                    "detail": {"source": one_line(label, 30)}})
+        stuck_events, stuck_state = _diff_stuck(dot, data, previous.get("stuck") or {})
+        events.extend(stuck_events)
+        state["stuck"].update(stuck_state)
         if not data["activity"]:
             # Compare the next successful read with the last observed activity.
             if dot in previous["activity"]:
@@ -1474,11 +1904,41 @@ def diff_events(previous, snapshot):
     return events, state
 
 
+def _diff_stuck(dot, data, prev_stuck):
+    """Return (events, state) for one dot's stuck findings.
+
+    State keys are ``"<dot>\\t<kind>\\t<id>"`` strings, so the state is plain JSON. A finding
+    is announced once with DOTS_STUCK; DOTS_UNSTUCK follows only after a successful read of
+    its source no longer shows it, and an unread source keeps its earlier findings.
+    """
+    events = []
+    state = {}
+    checked = data.get("stuck_checked") or {}
+    for finding in data.get("stuck") or []:
+        key = "%s\t%s\t%s" % (dot, finding["kind"], finding["id"])
+        state[key] = {"kind": finding["kind"], "since": finding["since"]}
+        if key not in prev_stuck:
+            events.append({"event": "DOTS_STUCK", "dot": dot, "agent": "-", "detail": {
+                "kind": finding["kind"], "id": finding["id"], "state": finding["state"],
+                "since": finding["since"], "age": finding["age"], "source": one_line(finding["source"], 40),
+                "action": finding["action"], "detail": one_line(finding["detail"], 100)}})
+    for key, old in sorted(prev_stuck.items(), key=lambda kv: str(kv[0])):
+        parts = key.split("\t") if isinstance(key, str) else ()
+        if len(parts) != 3 or parts[0] != dot or key in state:
+            continue
+        if checked.get(parts[1]):
+            events.append({"event": "DOTS_UNSTUCK", "dot": dot, "agent": "-",
+                           "detail": {"kind": parts[1], "id": parts[2]}})
+        else:
+            state[key] = old
+    return events, state
+
+
 def format_event(event):
     detail = event.get("detail") or {}
     parts = [event["event"], str(event["dot"]), str(event["agent"])]
-    for key in ("from", "class", "state", "age", "evidence", "calls_15m", "role", "task",
-                "source", "note", "detail"):
+    for key in ("from", "class", "kind", "id", "state", "since", "age", "evidence", "calls_15m", "role", "task",
+                "source", "action", "note", "detail"):
         if key in detail and detail[key] not in (None, ""):
             value = detail[key]
             if isinstance(value, str) and (" " in value or '"' in value):
@@ -1495,7 +1955,7 @@ def emit_event(event, as_json):
 
 
 def watch(config, transport, interval, as_json, out=sys.stdout):
-    previous = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}}
+    previous = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}, "stuck": {}}
     first = True
     while True:
         started = time.time()
