@@ -9776,8 +9776,7 @@ def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any
     except (FileNotFoundError, ConnectionRefusedError) as exc:
         raise HubError(
             "HUB_DOWN",
-            f"the hub did not come up ({exc}); run python3 {shlex.quote(os.path.abspath(__file__))} hub start "
-            f"--state-dir {shlex.quote(state_dir)} to see why",
+            f"the hub did not come up ({exc}); run {_hub_start_command(state_dir, recorded=True)} to see why",
             status=503,
         ) from exc
 
@@ -9954,9 +9953,12 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
 
 def _hub_start_recorded(a: argparse.Namespace, state_dir: str) -> int:
     """`hub start --recorded`: start (or confirm) the hub with every flag and the working directory hub-start.json
-    records. Hub settings given beside it would make the result ambiguous, so they are refused."""
+    records. Hub settings given beside it would make the result ambiguous, so they are refused, including one typed at
+    its default value (main() records the typed options; argparse already refused an ambiguous prefix)."""
     plain = build_parser().parse_args(["hub", "start", "--state-dir", state_dir])
-    if a.foreground or _hub_start_flags(a) != _hub_start_flags(plain):
+    allowed = ("--state-dir", "--json", "--show-token", "--start-timeout", "--recorded")
+    typed = [t for t in getattr(a, "typed_options", ()) if not any(opt.startswith(t) for opt in allowed)]
+    if a.foreground or typed or _hub_start_flags(a) != _hub_start_flags(plain):
         die("--recorded takes every hub setting from hub-start.json; drop the other hub flags, or give them without --recorded")
     rec = _read_hub_start_record(state_dir)
     if rec is None:
@@ -14101,6 +14103,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             a.command = raw_argv[dash_idx + 1 :]
         else:
             a = parser.parse_args(raw_argv)
+            if a.cmd == "hub" and getattr(a, "hub_cmd", None) == "start":
+                a.typed_options = tuple(t.split("=", 1)[0] for t in raw_argv if t.startswith("--"))
     except SystemExit as exc:
         if is_hook_call:
             if exc.code == 0:

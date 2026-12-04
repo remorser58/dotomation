@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -754,7 +755,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertIn("[ASTRA_PROFILE_ACK_REQUIRED]", step.stderr)
 
     def test_hub_start_recorded_needs_a_record_and_takes_no_other_hub_flags(self):
-        for args in ([], ["--require-astra-ack"]):
+        for args in ([], ["--require-astra-ack"], ["--assign-after-s", "60"]):
             with self.subTest(args=args):
                 if args:
                     self.start_hub()
@@ -766,6 +767,26 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         self.assertFalse(sd.read_runtime(self.state_dir)["require_astra_ack"])
         same = cli_run(["hub", "start", "--state-dir", self.state_dir, "--recorded"], self.state_dir, timeout=HUB_START_CLI_TIMEOUT)
         self.assertEqual(same.returncode, 0, same.stderr)
+
+    def test_hub_down_line_names_the_recorded_start(self):
+        # The recorded hub cannot come back (its --port is taken). The line must name the start that repeats it; a
+        # plain `hub start` would bring up a default hub that drops the recorded gates and overwrites hub-start.json.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        self.start_hub(["--port", str(port), "--require-astra-ack"])
+        self.crash_hub()
+        with socket.socket() as blocker:
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            blocker.bind(("127.0.0.1", port))
+            blocker.listen(1)
+            res = cli_run(["send", "w1", "task", "T", "--text", "x", "--state-dir", self.state_dir], self.state_dir,
+                          timeout=2 * HUB_START_CLI_TIMEOUT)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        down = [ln for ln in res.stderr.splitlines() if "HUB_DOWN" in ln]
+        self.assertEqual(len(down), 1, res.stderr)
+        self.assertIn(" hub start --state-dir ", down[0])
+        self.assertTrue(down[0].rstrip().endswith("--recorded to see why"), down[0])
 
     def test_ask_ended_by_a_held_hub_names_its_queued_question_and_a_reask_that_is_the_same_question(self):
         self.start_hub()
