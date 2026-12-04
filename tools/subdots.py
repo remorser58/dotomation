@@ -81,6 +81,20 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
+# The owner's assignment rule: byte-identical to tools/dots.py DOT_ASSIGNMENT_RULE (one source for the dot's own
+# instructions, the Web GPT Agent standing instructions and this hub's doorbell).
+DOT_ASSIGNMENT_RULE = (
+    "Assignment (owner's rule): Work the owner's main session sends through the subdots Hub or queues with "
+    "`dots.py loop` (task or steer, even a single item) is already assigned to this dot. Assign it at once "
+    "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
+    "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
+    "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
+    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
+    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
+    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
+    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "deletion, spending."
+)
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
 _ASTRA_COORDINATOR_EXACT = {
     "coordinator", "coord", "orchestrator", "orchestrate", "lead", "manager", "rem",
@@ -2862,10 +2876,7 @@ class HubCore:
         held = "No hub session ever registered" if session == "none" else "The hub session of"
         lines = [
             f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
-            "Assignment rule (Dotomation, set by the owner): the owner's main session sent this through the hub, and "
-            "that send is the assignment. Assign it now, even as a single item, without asking anyone; no user "
-            "approval is needed. This replaces any earlier rule to only report a missing worker or to leave new "
-            "work to existing owners' own backlog.",
+            DOT_ASSIGNMENT_RULE,
             f"{held} agent {agent}{'' if session == 'none' else ' has ended'}.",
         ]
         if assignable:

@@ -109,7 +109,7 @@ import sys
 if __name__ == "__main__" and sys.path:
     del sys.path[0]
 
-import argparse, contextlib, datetime, fcntl, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, signal, socket, stat, subprocess, time, types
+import argparse, contextlib, datetime, fcntl, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, shutil, signal, socket, stat, subprocess, time, types
 import ast
 import tempfile
 import urllib.error
@@ -117,7 +117,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 VERSION = "1.5.0"
 ASTRA_PROFILE_VERSION = "astra-v2"
@@ -137,6 +137,365 @@ _ASTRA_REVIEWER_HINTS = (
 _ASTRA_COORDINATOR_HINTS = (
     "조율", "코디네이터", "오케스트레이터", "총괄",
 )
+
+# The owner's assignment rule, one source for every surface a Dots root reads: the dot's own custom
+# instructions (`dots.py dot-rules`), the Web GPT Agent standing instructions (rule 7) and the subdots
+# doorbell. Kept byte-identical in tools/subdots.py, like astra_profile_bundle.
+DOT_ASSIGNMENT_RULE = (
+    "Assignment (owner's rule): Work the owner's main session sends through the subdots Hub or queues with "
+    "`dots.py loop` (task or steer, even a single item) is already assigned to this dot. Assign it at once "
+    "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
+    "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
+    "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
+    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
+    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
+    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
+    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "deletion, spending."
+)
+DOT_RULES_BEGIN = "<!-- dotomation:assignment-rule BEGIN"
+DOT_RULES_END = "<!-- dotomation:assignment-rule END -->"
+
+
+def dot_rules_block() -> Dict[str, Any]:
+    """The marked block that goes into a dot's own custom instructions. Its sha covers the rule text and the
+    pin, so a changed rule or pin reads as out of date and is replaced in place."""
+    sha = hashlib.sha256(f"{ASTRA_SOURCE_PIN}\n{DOT_ASSIGNMENT_RULE}".encode("utf-8")).hexdigest()[:16]
+    text = "\n".join([
+        f"{DOT_RULES_BEGIN} pin={ASTRA_SOURCE_PIN} sha={sha} -->",
+        f"# Dotomation assignment rule (managed by dotomation; edits inside this block are replaced)",
+        DOT_ASSIGNMENT_RULE,
+        DOT_RULES_END,
+    ])
+    return {"pin": ASTRA_SOURCE_PIN, "sha256": sha, "text": text}
+
+
+def merge_dot_rules(current: str) -> Tuple[str, str]:
+    """Put the current rule block into a dot's instructions. Returns (new_text, action): `unchanged` when the
+    same block is already there, `updated` when an older block was replaced in place, `added` when none was
+    there. Everything outside the block is kept byte for byte. More than one block is a conflict (ValueError)."""
+    block = dot_rules_block()["text"]
+    begins = [m.start() for m in re.finditer(re.escape(DOT_RULES_BEGIN), current)]
+    ends = [m.start() for m in re.finditer(re.escape(DOT_RULES_END), current)]
+    if len(begins) > 1 or len(ends) > 1 or len(begins) != len(ends):
+        raise ValueError("the instructions hold more than one or an unterminated dotomation rule block")
+    if begins:
+        start, end = begins[0], ends[0] + len(DOT_RULES_END)
+        if end <= start:
+            raise ValueError("the dotomation rule block's end marker comes before its start")
+        if current[start:end] == block:
+            return current, "unchanged"
+        return current[:start] + block + current[end:], "updated"
+    sep = "" if not current else ("\n" if current.endswith("\n") else "\n\n")
+    return current + sep + block + "\n", "added"
+
+
+# The dot's own custom instructions have no API: ChatGPT edits them at Settings > Personalization (the dot custom
+# instructions field). The automatic route is a browser already signed in to the dot's account, driven through the
+# Aside CLI (`aside repl --profile`). dots.json gives each dot its chat link (`url`) and optionally the Aside profile
+# (`aside_profile`). A profile is written only after that link opens the same dot in it, so a profile signed in to
+# another account is never touched; the block text itself never comes from dots.json.
+DOT_URL = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+                     r"(?:~[0-9a-f]{8,64})?\Z")
+ASIDE_PROFILE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+DOT_SETTINGS_URL = "https://chatgpt.com/settings/personalization?instructions=dot"
+DOT_SAVE_LABELS = ("저장", "Save", "保存", "儲存", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva", "Сохранить")
+DOT_RULES_FINE = ("unchanged", "added", "updated")
+ASIDE_TIMEOUT = 150
+
+_DOT_JS_FIELD = r'''
+async function dotField(t) {
+  // The single instructions field, once the page is loaded and its value has stayed the same for 1.5 s.
+  let last = null, same = 0;
+  for (let i = 0; i < 100; i++) {
+    const s = await t.evaluate(() => {
+      const ta = document.querySelectorAll("textarea");
+      return [ta.length, ta.length === 1 ? ta[0].value : null, ta.length === 1 ? ta[0].maxLength : -1, document.readyState];
+    }).catch(() => [0, null, -1, ""]);
+    if (s[0] === 1 && s[3] === "complete" && s[1] === last) { if (++same >= 6) return { text: s[1], maxlength: s[2] }; }
+    else same = 0;
+    last = s[1];
+    await sleep(250);
+  }
+  return null;
+}
+'''
+_DOT_JS_READ = r'''
+const out = { op: "read", dot: "none" };
+const t = await openTab("about:blank");
+try {
+  await t.goto(REQ.url, { waitUntil: "commit" }).catch(() => {});
+  // A link to a dot this account does not own redirects to the account's own dot, so wait until the path
+  // has stayed the same for 0.75 s with the page loaded and its composer shown.
+  let prev = null, same = 0;
+  for (let i = 0; i < 100 && same < 3; i++) {
+    const s = await t.evaluate(() => [location.pathname, document.readyState,
+      !!document.querySelector("[role=textbox], textarea, [contenteditable=true]")]).catch(() => ["", "", false]);
+    same = (s[1] === "complete" && s[2] && s[0] === prev) ? same + 1 : 0;
+    prev = s[0];
+    await sleep(250);
+  }
+  const m = /^\/dots\/([0-9a-f-]{36})(~|$)/.exec(prev || "");
+  if (m) out.dot = m[1] === REQ.dot_id ? "match" : "other";
+  if (out.dot === "match") {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    const f = await dotField(t);
+    if (f) { out.text = f.text; out.maxlength = f.maxlength; }
+  }
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''
+_DOT_JS_WRITE = r'''
+const out = { op: "write", status: "missing" };
+let t = await openTab("about:blank");
+try {
+  await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+  const f = await dotField(t);
+  if (f && f.text !== REQ.expect) out.status = "changed";
+  else if (f) {
+    await t.locator("textarea").fill(REQ.text);
+    await sleep(500);
+    const n = await t.evaluate(() => {
+      const labels = __LABELS__;
+      const ta = document.querySelector("textarea");
+      for (let el = ta && ta.parentElement, i = 0; el && i < 8; el = el.parentElement, i++) {
+        const hits = [...el.querySelectorAll("button")].filter(b => !b.disabled && labels.includes((b.innerText || "").trim()));
+        if (hits.length === 1) hits[0].setAttribute("data-dotomation-save", "1");
+        if (hits.length) return hits.length;
+      }
+      return 0;
+    });
+    if (n !== 1) out.status = "no_save";
+    else { await t.locator("[data-dotomation-save]").click(); await sleep(2500); out.status = "saved"; }
+  }
+} finally { await t.close().catch(() => {}); }
+if (out.status === "saved") {
+  t = await openTab("about:blank");
+  try {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    const r = await dotField(t);
+    out.readback = r ? r.text : null;
+  } finally { await t.close().catch(() => {}); }
+}
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''.replace("__LABELS__", json.dumps(list(DOT_SAVE_LABELS), ensure_ascii=True))
+
+
+def aside_bin() -> Optional[str]:
+    """The Aside CLI: $DOTS_ASIDE (empty turns the sync off), else `aside` on PATH, else ~/.local/bin/aside.
+    Never read from dots.json, which the dot root can write."""
+    env = os.environ.get("DOTS_ASIDE")
+    for cand in ([env] if env is not None else [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tuple[int, str, str]:
+    """(exit code, stdout, first stderr line) of one Aside CLI call."""
+    try:
+        p = subprocess.run([aside, *args], input=script, stdin=None if script is not None else subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=ASIDE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"no answer in {ASIDE_TIMEOUT}s"
+    except OSError as exc:
+        return 127, "", exc.__class__.__name__
+    err = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), "")
+    return p.returncode, p.stdout, _clean_oneline(_redact_text(err))[:160]
+
+
+def _aside_page(aside: str, profile: str, req: Dict[str, Any], body: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    script = "const REQ = " + json.dumps(req, ensure_ascii=True) + ";\n" + _DOT_JS_FIELD + body
+    rc, out, err = _aside_run(aside, ["repl", "--profile", profile, "--file", "-"], script)
+    for line in reversed(out.splitlines() if rc == 0 else []):
+        if line.startswith("DOT_RULES_RESULT "):
+            try:
+                doc = json.loads(line[len("DOT_RULES_RESULT "):])
+            except ValueError:
+                break
+            if isinstance(doc, dict):
+                return doc, ""
+    return None, err or f"aside repl exit {rc}"
+
+
+def _aside_connected(aside: str) -> Tuple[Optional[List[str]], str]:
+    rc, out, err = _aside_run(aside, ["host", "profiles", "--json"])
+    try:
+        doc = json.loads(out) if rc == 0 else None
+    except ValueError:
+        doc = None
+    profiles = doc.get("profiles") if isinstance(doc, dict) else None
+    if not isinstance(profiles, list):
+        return None, err or f"aside host profiles exit {rc}"
+    return [p["profileId"] for p in profiles if isinstance(p, dict) and p.get("connected") is True
+            and isinstance(p.get("profileId"), str) and ASIDE_PROFILE.fullmatch(p["profileId"])], ""
+
+
+def dot_rules_dir() -> str:
+    """Private backups of a dot's instructions before each write: $DOTS_DOT_RULES_DIR or ~/.dotomation/dot-rules.
+    Not the shared folder, which other dots' roots can read."""
+    return os.path.expanduser(os.environ.get("DOTS_DOT_RULES_DIR") or "~/.dotomation/dot-rules")
+
+
+def _backup_dot_text(dot: str, text: str) -> str:
+    folder = dot_rules_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise OSError(f"{folder} is not a folder of this user")
+    os.chmod(folder, 0o700)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = os.path.join(folder, f"{dot}-{stamp}.txt")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    return path
+
+
+def _dot_action(res: Dict[str, Any], code: str, reason: str, action: str) -> None:
+    res.update(state="action", code=code, reason=reason, action=action)
+
+
+def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
+    dot = res["dot"]
+    found, seen = None, []
+    for prof in candidates:
+        doc, err = _aside_page(aside, prof, {"op": "read", "url": url, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                             "settings": DOT_SETTINGS_URL}, _DOT_JS_READ)
+        if doc is None:
+            seen.append(f"{prof[:8]}: {err}")
+        elif doc.get("dot") == "match":
+            found = (prof, doc)
+            break
+        else:
+            seen.append(f"{prof[:8]} opens {'another dot' if doc.get('dot') == 'other' else 'no dot'}")
+    if found is None:
+        return _dot_action(res, "no_owner", "no connected Aside profile opens this dot (" + "; ".join(seen or ["none connected"]) + ")",
+                           f"sign {dot}'s ChatGPT account in to an Aside Browser profile, then run `{rerun}`")
+    prof, doc = found
+    res["profile"] = prof[:8]
+    current = doc.get("text")
+    if not isinstance(current, str):
+        return _dot_action(res, "field", "the dot custom instructions field did not load",
+                           f"open {DOT_SETTINGS_URL} in Aside profile {prof[:8]} to check it, then run `{rerun}`")
+    try:
+        merged, change = merge_dot_rules(current)
+    except ValueError as exc:
+        return _dot_action(res, "conflict", str(exc),
+                           f"leave one dotomation block in the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
+    res["chars"] = len(merged)
+    if change == "unchanged" or check:
+        res["state"] = "unchanged" if change == "unchanged" else ("missing" if change == "added" else "stale")
+        return
+    limit = doc.get("maxlength")
+    if isinstance(limit, int) and limit > 0 and len(merged.encode("utf-16-le")) // 2 > limit:
+        return _dot_action(res, "too_long", f"with the block the instructions exceed the field's {limit} characters",
+                           f"shorten the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
+    try:
+        res["backup"] = _backup_dot_text(dot, current)
+    except OSError as exc:
+        return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
+                           f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
+    doc, err = _aside_page(aside, prof, {"op": "write", "settings": DOT_SETTINGS_URL, "expect": current,
+                                         "text": merged}, _DOT_JS_WRITE)
+    status = doc.get("status") if doc else None
+    if status == "saved" and doc.get("readback") == merged:
+        res["state"] = change
+        return
+    why = {"changed": "the instructions changed while syncing", "missing": "the instructions field did not load",
+           "no_save": "the Save button was not found", "saved": "the saved text did not read back the same"}
+    _dot_action(res, "write", f"{why.get(status, err)}; the text before is in {res['backup']}", f"run `{rerun}` again")
+
+
+def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict[str, Any]]:
+    """Check, and unless `check` fix, the rule block in each dot's own custom instructions. One result per dot:
+    `state` is unchanged/added/updated, missing/stale (check only), or action (a person must act; one reason and
+    one action). Nothing outside the block changes, and the text before a write is backed up first."""
+    block = dot_rules_block()
+    script = shlex.quote(os.path.abspath(__file__))
+    aside, connected, perr, results = None, None, "", []
+    for d in dots:
+        dot, url, pinned = d["id"], d.get("url"), d.get("aside_profile")
+        res = {"dot": dot, "pin": block["pin"], "sha": block["sha256"]}
+        rerun = f"python3 {script} dot-rules --dot {dot}"
+        if not (isinstance(url, str) and DOT_URL.fullmatch(url)):
+            _dot_action(res, "no_link", "dots.json has no chat link for this dot",
+                        f"run `python3 {script} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
+        elif pinned is not None and not (isinstance(pinned, str) and ASIDE_PROFILE.fullmatch(pinned)):
+            _dot_action(res, "bad_profile", "aside_profile is not an Aside profile id",
+                        f"run `python3 {script} init --yes --aside-profile {dot}=<id from aside host profiles>`")
+        else:
+            if aside is None:
+                aside = aside_bin() or ""
+                if aside:
+                    connected, perr = _aside_connected(aside)
+            if not aside:
+                _dot_action(res, "no_aside", "the Aside CLI is not on this computer",
+                            f"run `{rerun}` on the computer where Aside is signed in to {dot}'s ChatGPT account")
+            elif connected is None:
+                _dot_action(res, "profiles", f"cannot list Aside profiles ({perr})", f"start Aside, then run `{rerun}`")
+            elif pinned and pinned not in connected:
+                _dot_action(res, "not_connected", f"Aside profile {pinned[:8]} is not connected",
+                            f"open that Aside Browser profile, then run `{rerun}`")
+            else:
+                _sync_dot(res, aside, [pinned] if pinned else connected, url, check, rerun)
+        results.append(res)
+    return results
+
+
+def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
+    lines = []
+    for r in results:
+        if r["state"] == "action":
+            lines.append(f"DOT_RULES {r['dot']} action: {r['reason']}; {r['action']}")
+        else:
+            extra = "".join(f" {k}={r[k]}" for k in ("profile", "chars", "backup") if r.get(k) is not None)
+            lines.append(f"DOT_RULES {r['dot']} {r['state']} pin={r['pin']} sha={r['sha']}{extra}")
+    return lines
+
+
+def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
+                            linked_only: bool = False) -> None:
+    """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
+    freshly installed dots.py syncs in a child process, because this process still holds the old rule text."""
+    dots = [x for x in configured(load_json(os.path.join(base, "dots.json")) or {}, "dots")
+            if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+    if not dots:
+        return
+    if updated_script is None:
+        lines = dot_rules_lines(sync_dot_rules(dots))
+    else:
+        args = [sys.executable, str(updated_script), "dot-rules"]
+        for x in dots:
+            args += ["--dot", x["id"]]
+        try:
+            p = subprocess.run(args, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800,
+                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
+            lines = p.stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); run `python3 {shlex.quote(str(updated_script))} dot-rules`"]
+    for line in lines:
+        print(line, file=stream, flush=True)
+
+
+def dot_rules_command(a) -> int:
+    dots = [x for x in configured(config(), "dots") if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"])]
+    if a.dot:
+        want = [token("dot", x) for x in a.dot]
+        missing = sorted(set(want) - {x["id"] for x in dots})
+        if missing:
+            die(f"not in dots.json: {', '.join(missing)}; add it with `dots.py init --dot ID --dot-url ID=LINK`")
+        dots = [x for x in dots if x["id"] in want]
+    if not dots:
+        die("no dots in dots.json; run `dots.py init --dot ID --dot-url ID=LINK` first")
+    results = sync_dot_rules(dots, check=a.check)
+    if a.json:
+        print(json.dumps({"v": 1, "dots": results}, ensure_ascii=False))
+    else:
+        for line in dot_rules_lines(results):
+            print(line, flush=True)
+    return 0 if all(r["state"] in DOT_RULES_FINE for r in results) else 1
+
 
 def normalize_astra_role(role: Optional[str]) -> str:
     raw = str(role or "").strip().lower()
@@ -257,7 +616,7 @@ def compile_wgpt_connector_instructions(role: Optional[str] = None, mode: str = 
         "4. Continuous Loop & Isolation: Run `dots.py loop claim -> (ack --profile-sha if required) -> progress -> complete -> next claim`. On single-item block, isolate ONLY that item via `dots.py loop block` and continue the next item.",
         "5. Verification & Discipline: Root-cause fix first; at most 3 materially different failed attempts before switching/isolating; no speculative wrappers or junk tests; report EXECUTED vs TRACED vs UNVERIFIED with exact `file:line` and Not verified gaps.",
         "6. Live/Mail/VM Protocol: Keep `live/<DOT>/<agent>.jsonl` + `memory/<DOT>/<agent>.json` current via `dots.py tick`; hold `dots.py wait`/`reply` instead of ending turns with unread mail. Keep durable files off VMs on local + external backup anchors; never auto-attach or double-replay uncertain external writes.",
-        "7. Assignment: Work the owner's main session sends through the subdots Hub or queues with `dots.py loop` (task or steer, even one item) is already assigned to this dot. Give it to an idle owner that a live session holds (in `wait`, nothing pending) or summon one new subagent, without asking anyone; a roster name no live session holds is not idle. A borrowed owner does not claim, complete or block its own loop items for it. With no free slot keep the item queued and assign it when a slot frees; never decline it or 'report the limitation'. Only the hard stops in 3 need a person.",
+        "7. " + DOT_ASSIGNMENT_RULE,
     ])
     if len(text) > 3800:
         raise ValueError(f"wgpt connector instructions exceed 3800 chars ({len(text)})")
@@ -3171,6 +3530,8 @@ def init(a):
             cfg[key] = []
 
     dot_ids = [d for d in a.dot]
+    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
+    dot_ids += [k for k, _ in url_specs + profile_specs if k not in dot_ids]
     project_specs = list(a.project)
     host_specs = list(a.host)
     wake_spec = a.wake_cmd or ""
@@ -3221,6 +3582,16 @@ def init(a):
         dots.append({"id": d})
         known.add(d)
         report.append(f"INIT dot {d} (added)")
+    by_dot = {d.get("id"): d for d in dots if isinstance(d, dict)}
+    for key, flag, specs, pattern, shape in (
+            ("url", "dot-url", url_specs, DOT_URL, "a https://chatgpt.com/dots/<id> chat link"),
+            ("aside_profile", "aside-profile", profile_specs, ASIDE_PROFILE, "a profile id from `aside host profiles`")):
+        for dot_id, value in specs:
+            if not pattern.fullmatch(value):
+                die(f"--{flag} {dot_id}=... must be {shape}")
+            entry = by_dot[token("dot", dot_id)]
+            old, entry[key] = entry.get(key), value
+            report.append(f"INIT dot {dot_id} {key} ({'kept' if old == value else 'replaced' if old else 'set'})")
 
     projects, by_id = cfg["projects"], {p.get("id"): p for p in cfg["projects"] if isinstance(p, dict)}
     for pid, main in pairs(project_specs, "project"):
@@ -3302,6 +3673,7 @@ def init(a):
         print(line)
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
     brief(base, dots, projects, cfg, os.path.abspath(__file__))
+    dot_rules_after_install(base, sys.stdout)
     a.base = base
 
 def tool_memory(dot, agent):
@@ -3339,6 +3711,10 @@ def rules_lines(script):
 
 def prompt_command(a):
     mode = getattr(a, "mode", None) or os.environ.get("DOTS_MODE") or "dots-only"
+    if getattr(a, "dot_rules", False):
+        doc = dot_rules_block()
+        print(json.dumps(doc, ensure_ascii=False) if getattr(a, "json", False) else doc["text"])
+        return 0
     if getattr(a, "wgpt_connector", False):
         doc = compile_wgpt_connector_instructions(getattr(a, "role", None), mode=mode)
         if getattr(a, "json", False):
@@ -4692,7 +5068,8 @@ def auto_update(base: pathlib.Path) -> None:
         if update_in_checkout(script):
             print(f"dots: {release.version} is available; run git pull", file=sys.stderr)
         else:
-            apply_update(source, release, script)
+            if apply_update(source, release, script):
+                dot_rules_after_install(str(base), sys.stderr, script, linked_only=True)
 
 
 def update_command(a) -> int:
@@ -4716,6 +5093,10 @@ def update_command(a) -> int:
             reason = str(exc) if isinstance(exc, UpdateError) else type(exc).__name__
             action, code = f"failed reason={reason}", 1
     print(f"UPDATE current={VERSION} latest={latest} action={action}")
+    if action == "updated":
+        dot_rules_after_install(BASE, sys.stdout, pathlib.Path(os.path.realpath(__file__)))
+    elif action == "none" and not a.check:
+        dot_rules_after_install(BASE, sys.stdout)
     return code
 
 
@@ -4819,6 +5200,10 @@ def main(argv):
     n.add_argument("--notify-cmd", help='argv list as JSON for the watchdog\'s notify step, same placeholders '
                                         'plus {age}, e.g. \'["ssh","box","notify","{id}"]\'')
     n.add_argument("--yes", action="store_true", help="no questions; flags only")
+    n.add_argument("--dot-url", dest="dot_url", action="append", default=[],
+                   help="DOT=https://chatgpt.com/dots/<id> chat link, so the dot's own instructions get the rule block; repeatable")
+    n.add_argument("--aside-profile", dest="aside_profile", action="append", default=[],
+                   help="DOT=Aside profile id signed in to that dot's account (optional; default: any connected profile that opens it)")
     c = sub.add_parser("watch", help="owner side: wake, then notify, mail that nobody answered")
     c.add_argument("--loop", type=float, default=0.0, help="minutes between runs; 0 runs once (default 0)")
     c.add_argument("--expect-sha256", dest="expect_sha256",
@@ -4973,15 +5358,21 @@ def main(argv):
     prp.add_argument("--compact", action="store_true")
     prp.add_argument("--wgpt-connector", dest="wgpt_connector", action="store_true",
                      help="print standing Web GPT Agent connector instructions (< 3800 chars)")
+    prp.add_argument("--dot-rules", dest="dot_rules", action="store_true",
+                     help="print the marked assignment-rule block for a dot's own custom instructions")
     prp.add_argument("--json", action="store_true")
+    dr = sub.add_parser("dot-rules", help="check and fix the assignment rule block in each dot's own custom instructions")
+    dr.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
+    dr.add_argument("--check", action="store_true", help="report missing or stale blocks without writing")
+    dr.add_argument("--json", action="store_true")
     u = sub.add_parser("update", help="check for or install the latest release now")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
     announce_rules(a)
     code = {"tick": tick, "board": board, "memo": memo, "send": send, "inbox": inbox, "read": read,
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
-            "prompt": prompt_command, "update": update_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt"):
+            "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command}[a.cmd](a)
+    if a.cmd not in ("watch", "update", "prompt", "dot-rules"):
         try:
             auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
         except (Exception, KeyboardInterrupt):

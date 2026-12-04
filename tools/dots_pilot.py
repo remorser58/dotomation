@@ -1213,7 +1213,7 @@ def _verify_monitor_pin(cfg):
     return True, mon_abs, actual, None
 
 
-def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None):
+def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None, timeout=120):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DOTS_AUTO_UPDATE"] = "0"
@@ -1270,14 +1270,14 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
         cmd = [sys.executable, "-I", "-B", "-c", runner, str(fd), apath, expected_sha256] + list(args)
         try:
             proc = subprocess.run(
-                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, pass_fds=(fd,)
+                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, pass_fds=(fd,)
             )
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
     else:
         cmd = [sys.executable, dots_py] + list(args)
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     if check and proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
     return proc
@@ -1556,6 +1556,35 @@ def _doctor_host_commands(cfg, add_check):
             add_check(f"cmd_{name}", True, "not installed; this config does not use it")
     if heal_launchctl and sys.platform != "darwin":
         add_check("daemon_heal_cmd", False, "heal is on without heal_cmd and launchctl exists only on macOS; set daemon_health.heal_cmd")
+
+
+def _doctor_dot_rules(cfg, dots_py, ops_base, add_check):
+    """The pinned dots.py checks, and fixes, the assignment rule block in this pilot's dot's own custom
+    instructions. Checked only when dots.json gives the dot a chat link: like the other checks, doctor looks at
+    what the config uses."""
+    dot = cfg.get("dot")
+    if not isinstance(dot, str):
+        return
+    try:
+        proc = _run_dots(dots_py, ops_base, ["dot-rules", "--dot", dot, "--json"],
+                         expected_sha256=cfg.get("dots_sha256"), timeout=900)
+    except subprocess.TimeoutExpired:
+        add_check("dot_rules", False, f"{dot}: dots.py dot-rules gave no answer in 900s")
+        return
+    if proc.returncode == 2:  # the dot is not in dots.json
+        return
+    try:
+        res = json.loads(proc.stdout)["dots"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        add_check("dot_rules", False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300])
+        return
+    if res.get("code") == "no_link":
+        return
+    if res.get("state") in ("unchanged", "added", "updated"):
+        add_check("dot_rules", True, f"{dot} {res['state']} pin={res.get('pin')} sha={res.get('sha')}"
+                  + (f" backup={res['backup']}" if res.get("backup") else ""))
+    else:
+        add_check("dot_rules", False, f"{dot}: {res.get('reason')}; {res.get('action')}")
 
 
 def _doctor_wgpt_daemon(cfg, add_check):
@@ -2320,6 +2349,8 @@ def cmd_doctor(args):
 
         _doctor_host_commands(cfg, add_check)
         _doctor_wgpt_daemon(cfg, add_check)
+        if ok_pin:
+            _doctor_dot_rules(cfg, dots_py, ops_base, add_check)
 
     if args.json:
         print(json.dumps({"v": 1, "ok": ok_all, "checks": checks}, ensure_ascii=False, indent=1))

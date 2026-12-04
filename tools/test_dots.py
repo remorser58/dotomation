@@ -2711,6 +2711,28 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assert_requests(self.API, *self.ASSETS)
 
+    def test_an_explicit_update_puts_the_new_rule_block_in_linked_dots(self):
+        env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": ""}})
+        (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
+        with mock.patch.dict(os.environ, env):
+            result = self.cli("update", auto="0")
+        out = result.stdout.splitlines()
+        self.assertEqual(out[0], f"UPDATE current={d.VERSION} latest={self.NEW} action=updated", result.stdout)
+        self.assertTrue(out[1].startswith("DOT_RULES DOT-A added "), result.stdout + result.stderr)
+        self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], d.dot_rules_block()["text"] + "\n")
+
+    def test_an_automatic_update_syncs_linked_dots_on_stderr_and_keeps_stdout(self):
+        env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "mine\n"}})
+        (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
+        with mock.patch.dict(os.environ, env):
+            baseline = self.cli(auto="0")
+            updated = self.cli()
+        self.assertEqual((updated.returncode, updated.stdout), (0, baseline.stdout))
+        err = updated.stderr.splitlines()
+        self.assertEqual(err[0], f"dots: updated {d.VERSION} -> {self.NEW} (backup {self.backup.name})")
+        self.assertTrue(err[1].startswith("DOT_RULES DOT-A added "), updated.stderr)
+        self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], "mine\n\n" + d.dot_rules_block()["text"] + "\n")
+
     def test_explicit_update_reports_asset_rejections_and_does_not_replace(self):
         fake_version = f'"""\nVERSION = "{self.NEW}"\n"""\n'.encode()
         for data, reason in [(self.original, "version-mismatch"),
@@ -3883,6 +3905,166 @@ class LoopTests(Base):
         self.assertLess(pr_doc["chars"], 4000)
         self.assertIn("93982d9f", pr_doc["text"])
         self.assertIn("separate GO", pr_doc["text"])
+
+
+# An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
+# read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).
+FAKE_ASIDE = r'''
+import json, os, re, sys
+path = os.environ["FAKE_ASIDE_STATE"]
+with open(path, encoding="utf-8") as fh:
+    st = json.load(fh)
+args = sys.argv[1:]
+if args[:2] == ["host", "profiles"]:
+    print(json.dumps({"host": "local", "profiles": [
+        {"profileId": pid, "label": pid[:4], "connected": p["connected"]} for pid, p in st["profiles"].items()]}))
+    sys.exit(0)
+pid = args[args.index("--profile") + 1]
+prof = st["profiles"].get(pid)
+script = sys.stdin.read()
+if not prof or not prof["connected"]:
+    print('Error: Aside Browser profile "%s" is not connected to the daemon.' % pid, file=sys.stderr)
+    sys.exit(1)
+req = json.loads(re.match(r"const REQ = (.*);\n", script).group(1))
+st["calls"].append([pid, req["op"]])
+if req["op"] == "read":
+    out = {"op": "read", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
+    if out["dot"] == "match":
+        out.update(text=prof["text"], maxlength=prof.get("maxlength", -1))
+        prof["text"] += prof.get("edit_after_read", "")
+elif prof["text"] != req["expect"]:
+    out = {"op": "write", "status": "changed"}
+else:
+    prof["text"] = req["text"]
+    out = {"op": "write", "status": "saved", "readback": prof["text"]}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(st, fh)
+print("a line the page printed")
+print("DOT_RULES_RESULT " + json.dumps(out))
+'''
+DOT_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+DOT_LINK = f"https://chatgpt.com/dots/{DOT_UUID}~0123456789abcdef0123456789abcdef"
+OTHER_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+PROFILE_A = "11111111-1111-4111-8111-111111111111"   # signed in to DOT-A's account
+PROFILE_B = "22222222-2222-4222-8222-222222222222"   # signed in to another account
+
+
+def fake_aside(folder, profiles):
+    """Write the stand-in and its state; return the env that points dots.py at it and keeps backups in `folder`."""
+    script = os.path.join(folder, "aside")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(f"#!{sys.executable}\n" + FAKE_ASIDE)
+    os.chmod(script, 0o755)
+    state = os.path.join(folder, "aside-state.json")
+    with open(state, "w", encoding="utf-8") as fh:
+        json.dump({"profiles": profiles, "calls": []}, fh)
+    return {"DOTS_ASIDE": script, "FAKE_ASIDE_STATE": state, "DOTS_DOT_RULES_DIR": os.path.join(folder, "backups")}
+
+
+def aside_state(env):
+    with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class DotRulesTests(unittest.TestCase):
+    """`dots.py dot-rules` and the install that runs it keep the owner's assignment rule in each dot's own custom
+    instructions: added once, replaced in place when the rule changes, nothing else touched, one line when a
+    person has to act."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        self.block = d.dot_rules_block()["text"]
+
+    def aside(self, profiles):
+        self.env = fake_aside(self.tmp, profiles)
+
+    def config(self, **dot):
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def install(self, *extra):
+        return run(["init", "--yes", "--base", self.base, "--dot", "DOT-A", *extra], self.base, env=self.env, timeout=60)
+
+    def dot_rules(self, *extra):
+        return run(["dot-rules", *extra], self.base, env=self.env, timeout=60)
+
+    def text(self, profile=PROFILE_A):
+        return aside_state(self.env)["profiles"][profile]["text"]
+
+    def writes(self):
+        return [c for c in aside_state(self.env)["calls"] if c[1] == "write"]
+
+    def test_install_adds_the_block_keeps_the_owner_text_and_a_rerun_changes_nothing(self):
+        own = "Draft replies; ask before sending.\n"
+        self.aside({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B's own"},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        [line] = [ln for ln in res.stdout.splitlines() if ln.startswith("DOT_RULES DOT-A ")]
+        self.assertTrue(line.startswith("DOT_RULES DOT-A added "), line)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+        self.assertEqual(self.text(PROFILE_B), "B's own")
+        backup = re.search(r" backup=(\S+)", line).group(1)
+        self.assertEqual(read(backup), own)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        rerun = self.dot_rules()
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        self.assertTrue(rerun.stdout.startswith("DOT_RULES DOT-A unchanged "), rerun.stdout)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+
+    def test_an_older_block_is_replaced_in_place(self):
+        old = (self.block.replace(f"sha={d.dot_rules_block()['sha256']}", "sha=0000000000000000")
+               .replace(d.DOT_ASSIGNMENT_RULE, "Old rule: only report a missing worker."))
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "above\n" + old + "\nbelow\n"}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}", "--aside-profile", f"DOT-A={PROFILE_A}")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("DOT_RULES DOT-A updated ", res.stdout)
+        self.assertEqual(self.text(), "above\n" + self.block + "\nbelow\n")
+
+    def test_check_reports_a_missing_block_and_writes_nothing(self):
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}})
+        self.config(url=DOT_LINK)
+        res = self.dot_rules("--check", "--json")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "missing")
+        self.assertEqual((self.writes(), self.text()), ([], "x"))
+
+    def test_a_dot_it_cannot_reach_gets_one_line_with_one_action_and_nothing_written(self):
+        cases = [
+            ("no_link", {}, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}}, {}),
+            ("no_aside", {"url": DOT_LINK}, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}},
+             {"DOTS_ASIDE": os.path.join(self.tmp, "no-such-aside")}),
+            ("not_connected", {"url": DOT_LINK, "aside_profile": PROFILE_A},
+             {PROFILE_A: {"connected": False, "dot": DOT_UUID, "text": "x"}}, {}),
+            ("no_owner", {"url": DOT_LINK}, {PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "x"}}, {}),
+            ("write", {"url": DOT_LINK},
+             {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x", "edit_after_read": " (edited)"}}, {}),
+        ]
+        for code, dot, profiles, env in cases:
+            with self.subTest(code=code):
+                self.aside(profiles)
+                self.env.update(env)
+                self.config(**dot)
+                res = self.dot_rules()
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                [line] = res.stdout.splitlines()
+                self.assertTrue(line.startswith("DOT_RULES DOT-A action: "), line)
+                self.assertEqual(json.loads(self.dot_rules("--json").stdout)["dots"][0]["code"], code)
+                if code != "write":
+                    self.assertEqual(self.writes(), [])
+                state = aside_state(self.env)["profiles"]
+                self.assertTrue(all(d.DOT_RULES_BEGIN not in p["text"] for p in state.values()), state)
+
+    def test_a_bad_link_is_refused_before_anything_is_written(self):
+        self.aside({})
+        res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.base, "dots.json")))
 
 
 if __name__ == "__main__":

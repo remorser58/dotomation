@@ -4004,6 +4004,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertEqual(sd.VERSION, "1.5.0")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
+        self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)
 
         for role in ("worker", "reviewer", "coordinator", None, "구현", "감사"):
             for mode in ("sub-dots", "dots-only"):

@@ -101,6 +101,25 @@ class DotsPilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dp._validate_cdp_url("http://192.168.1.50:9222")
 
+    def test_doctor_keeps_the_rule_block_in_the_dots_own_instructions(self):
+        from test_dots import DOT_LINK, DOT_UUID, PROFILE_A, aside_state, fake_aside
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "kice", "--ops-base", self.ops_base,
+                         "--preset", "research-3track"], self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        doc = run_pilot(["doctor"], self.pilot_dir)
+        self.assertNotIn("dot_rules", doc.stdout)   # no chat link in dots.json: nothing to check
+        _write_json(os.path.join(self.ops_base, "dots.json"), {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]})
+        env = fake_aside(self.tmp, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "own words"}})
+        doc = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertIn("DOCTOR PASS dot_rules: DOT-A added ", doc.stdout)
+        self.assertTrue(aside_state(env)["profiles"][PROFILE_A]["text"].startswith("own words\n\n"))
+        again = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertIn("DOCTOR PASS dot_rules: DOT-A unchanged ", again.stdout)
+        env["DOTS_ASIDE"] = os.path.join(self.tmp, "no-such-aside")
+        lost = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertEqual(lost.returncode, 2, lost.stdout)
+        self.assertIn("DOCTOR FAIL dot_rules: DOT-A: ", lost.stdout)
+
     def test_nonce_sentinel_rejects_forgery_and_once_dispatches_with_cooldown(self):
         chat_log = os.path.join(self.tmp, "chat.log")
         notify_log = os.path.join(self.tmp, "notify.log")

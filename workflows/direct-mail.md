@@ -118,13 +118,23 @@ While `wait` blocks it holds one marker per waiting process, `<base>/listen/<age
 | Key | Meaning |
 |---|---|
 | `v` | Always `1`. |
-| `dots` | The dot ids this machine keeps `live/` and `memory/` folders for. |
+| `dots` | The dot ids this machine keeps `live/` and `memory/` folders for. A dot may also carry `url`, its chat link, and `aside_profile`, the Aside Browser profile signed in to its account (optional); `init --dot-url` and `--aside-profile` set them, and `dot-rules` uses them ([below](#dotspy-dot-rules-the-rule-in-each-dots-own-instructions)). |
 | `projects` | `id`, plus `main`, the session id that appears as `from` in that project's `in.jsonl`. |
 | `hosts` | `label`, the value a live record's `host` uses, plus what that host is for. `vm` and `local` are always there; `init --host` adds the user's own ([hosts](hosts.md#placement-the-vm-first-then-the-one-local-machine)). |
 | `wake` | Optional argv list, no shell. `{project}`, `{agent}`, `{id}` and `{dot}` are substituted; a command that names `{dot}` is not run when the dot is unknown. One run per `send`, 25-second timeout (under the connector's 30-second yield, so the result is not lost), never retried. |
 | `notify` | Optional argv list, same placeholders plus `{age}`. Run by `watch`, never by `send`, if the message is still unanswered after a wake or the first `WATCH_HELD` starts the notification clock. |
 | `watch` | `after_min` (default 10), `notify_after_min` (default 20), `rewake_min` (default 120) and `blocked_after_min` (default 120), the delays `watch` uses. Integers, 0 or more; anything else is ignored and the default stays. |
 | `auto_update` | Set to `false` to disable automatic release checks. `DOTS_AUTO_UPDATE=0` does the same; neither affects an explicit `update`. |
+
+### `dots.py dot-rules`: the rule in each dot's own instructions
+
+The owner's assignment rule (main-session work is assigned without asking; an idle existing owner, else one new subagent; no slot means queued, not refused) also goes into each dot's own custom instructions, the text the dot root has before it calls any connector. OpenAI documents no API for them: you tell the dot in the conversation or edit them in the app ([Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot), "Custom Instructions"); on the web the field is at `chatgpt.com/settings/personalization?instructions=dot`. `dot-rules` therefore drives a browser already signed in to the dot's account, through the Aside CLI (`aside repl --profile`; `$DOTS_ASIDE`, else `aside` on `PATH`, else `~/.local/bin/aside`).
+
+- **When it runs:** `init` (after the brief), an explicit `update`, an automatic update that installed a release (dots with a link only, on stderr), and the pilot's `doctor` (when its dot has a link), plus `dots.py dot-rules [--dot ID] [--check] [--json]` by hand.
+- **What it writes:** only the marked block `<!-- dotomation:assignment-rule BEGIN pin=… sha=… -->` … `<!-- dotomation:assignment-rule END -->`, appended once or replaced in place; every character outside it stays. The `sha` covers the rule and the pin, so a changed rule is replaced on the next run and a run with nothing to change writes nothing.
+- **Which account:** a profile is used only after the dot's link opens that same dot in it. A link to a dot the account does not own lands on the account's own dot, so a profile signed in to another account is never written. Without `aside_profile` it tries each connected profile.
+- **Safety:** before a write it copies the current text to `$DOTS_DOT_RULES_DIR` or `~/.dotomation/dot-rules/` (folder 0700, file 0600), writes only if the field still holds what it read, and reads the result back from a fresh page.
+- **Output:** one line per dot, `DOT_RULES <DOT> unchanged|added|updated pin=… sha=…`, or `DOT_RULES <DOT> action: <reason>; <one action>` when only a person can fix it (no link, no Aside CLI on this computer, the profile not connected, no connected profile signed in to that account, the field not loading). Exit 0 when every dot holds the current block, 1 otherwise.
 
 `dots.json` sits in the folder the dot root can write. `auto_update` can only turn automatic checks off.
 For watchdog settings, `watch` takes the same values from its own command line, and the command line wins —

@@ -31,6 +31,7 @@ Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하
   python3 tools/subdots.py hub start --ops-base ~/.dots-ops --strict-steering --require-astra-ack
   ```
   로컬 메인 세션(CLI 또는 `subdots.py mcp-stdio`)에서 Reverse Bridge Hub(`tools/subdots.py`)를 통해 Dots 서브에이전트(`subdots.py agent ...` 또는 Reverse Streamable-HTTP MCP)와 직접 양방향으로 주고받습니다.
+- **닷 자체 지침의 배정 규칙(공통, 자동):** `init`에 닷 채팅 링크를 주면(`--dot-url <DOT_ID>=https://chatgpt.com/dots/<id>`, 필요하면 `--aside-profile <DOT_ID>=<Aside 프로필 id>`) 설치·업데이트·`dots_pilot.py doctor` 때마다 `dots.py dot-rules`가 그 계정에 로그인된 Aside 프로필로 닷의 사용자 지정 지침에 표시 블록을 넣거나 그 자리만 갱신합니다. 사용자 문구는 그대로 두고, 쓰기 전에 `~/.dotomation/dot-rules/`에 백업하고, 쓴 뒤 다시 읽어 확인합니다. 자동으로 할 수 없을 때만 `DOT_RULES <DOT> action: …` 한 줄로 이유와 할 일 하나를 알립니다([자세히](workflows/direct-mail.md#dotspy-dot-rules-the-rule-in-each-dots-own-instructions)).
 
 ---
 
