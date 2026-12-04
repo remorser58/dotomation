@@ -1194,9 +1194,10 @@ class DotsPilotTests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]
 
-    def _instructions_daemon(self, served_text, file_text, heal=True, running=0):
+    def _instructions_daemon(self, served_text, file_text, heal=True, running=0, reapply=False):
         """A live fake daemon serving served_text while config.json holds file_text, whose heal_cmd restarts it
-        the way a real restart does: it loads config.json and gets a new instance in runtime.json."""
+        the way a real restart does: it loads config.json and gets a new instance in runtime.json. reapply is
+        daemon_health.reapply_instructions; off unless a test is about it, so file_text stays as written."""
         _state, cfg_path = self._fake_wgpt_daemon(exited=0, running=running, instructions=file_text)
         cfg = _read_json(cfg_path)
         data_dir = cfg["daemon_health"]["data_dir"]
@@ -1218,7 +1219,8 @@ class DotsPilotTests(unittest.TestCase):
             "json.dump(rt, open(data_dir + '/runtime.json', 'w'))\n"
             "open(log, 'a').write('restart\\n')\n", encoding="utf-8")
         notes = os.path.join(self.tmp, "notes.log")
-        cfg["daemon_health"].update(heal=heal, heal_cmd=[sys.executable, restart, data_dir, served, restarts])
+        cfg["daemon_health"].update(heal=heal, heal_cmd=[sys.executable, restart, data_dir, served, restarts],
+                                    reapply_instructions=reapply)
         cfg["notify"] = {"mode": "command", "command": _append_cmd(notes)}
         _write_json(cfg_path, cfg)
         return data_dir, served, restarts, notes
@@ -1257,13 +1259,66 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(_lines(restarts), [])
 
     def test_heal_off_tells_a_person_once_to_restart_the_daemon(self):
-        _data_dir, _served, restarts, notes = self._instructions_daemon("old rules", "new rules", heal=False)
+        data_dir, _served, restarts, notes = self._instructions_daemon("old rules", "new rules", heal=False)
         for _ in range(2):
             out = run_pilot(["once"], self.pilot_dir)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         told = _lines(notes)
         self.assertEqual(len(told), 1, told)
         self.assertIn("[INSTRUCTIONS_PENDING DOT-A]", told[0])
+        self.assertEqual(_lines(restarts), [])
+        # reapply_instructions false: the file keeps what the owner put there
+        self.assertEqual(_read_json(os.path.join(data_dir, "config.json"))["mcp"]["instructions"], "new rules")
+
+    def _older_render(self, data_dir, served):
+        """config.json (with keys outside mcp) and the served text both hold an older render than the pilot's
+        own, the state a daemon settings save or a dotomation update leaves; returns (current render, bytes)."""
+        render = json.loads(run_pilot(["wgpt-instructions", "render", "--json"], self.pilot_dir).stdout)["text"]
+        older = render.replace("pin=93982d9f", "pin=0159023e")
+        self.assertNotEqual(older, render)
+        wcfg = os.path.join(data_dir, "config.json")
+        _write_json(wcfg, {"roots": ["/srv/a", "/srv/b"], "server": {"port": 4100, "tunnel": True},
+                           "mcp": {"instructions": older, "tools": ["core", "desktop"]}})
+        pathlib.Path(served).write_text(older, encoding="utf-8")
+        return render, pathlib.Path(wcfg).read_bytes()
+
+    def test_once_puts_back_the_instructions_this_pilot_renders_and_loads_them_while_idle(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        render, before_bytes = self._older_render(data_dir, served)
+        wcfg = os.path.join(data_dir, "config.json")
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        backups = [n for n in os.listdir(data_dir) if n.startswith("config.json.bak-dotomation-")]
+        self.assertEqual(len(backups), 1, os.listdir(data_dir))
+        self.assertEqual(pathlib.Path(data_dir, backups[0]).read_bytes(), before_bytes)
+        before, after = json.loads(before_bytes), _read_json(wcfg)
+        self.assertEqual(list(after), list(before))
+        for key in ("roots", "server"):
+            self.assertEqual(json.dumps(after[key]).encode(), json.dumps(before[key]).encode())
+        self.assertEqual(after["mcp"]["tools"], ["core", "desktop"])
+        self.assertEqual(after["mcp"]["instructions"], render)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), render)
+        again = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(len([n for n in os.listdir(data_dir) if n.startswith("config.json.bak-dotomation-")]), 1)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(_lines(notes), [])
+
+    def test_stale_instructions_that_cannot_be_rewritten_are_told_once(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        _render, before_bytes = self._older_render(data_dir, served)
+        os.chmod(data_dir, 0o500)   # config.json readable, its folder not writable: no backup, no replace
+        try:
+            for _ in range(2):
+                out = run_pilot(["once"], self.pilot_dir)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        finally:
+            os.chmod(data_dir, 0o700)   # before tearDown removes the tree
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[INSTRUCTIONS_STALE DOT-A] "), told[0])
+        self.assertEqual(pathlib.Path(data_dir, "config.json").read_bytes(), before_bytes)
         self.assertEqual(_lines(restarts), [])
 
     def test_daemon_counts_as_idle_only_when_no_command_work_turn_or_recent_call_is_open(self):

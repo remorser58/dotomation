@@ -644,7 +644,7 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
     parent = os.path.dirname(abs_path)
     base_name = os.path.basename(abs_path)
     if os.path.islink(parent):
-        _die(f"parent directory must not be a symlink: {parent}")
+        raise OSError(f"parent directory must not be a symlink: {parent}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nb = getattr(os, "O_NONBLOCK", 0)
@@ -1646,11 +1646,16 @@ def _wgpt_sync_instructions(cfg, ledger, pilot_dir, dot, cooldown_min, current=N
     """The daemon reads config.json only when it starts, and its own settings save writes what it serves back
     over the file. When config.json holds standing instructions it does not serve yet, restart it once through
     the opt-in heal (with the heal cooldown) as soon as it is idle, then check that it serves them. A person is
-    told only when heal is off, the daemon stays busy, or the restart did not take."""
+    told only when heal is off, the daemon stays busy, or the restart did not take. Before that, when this pilot
+    manages the daemon (daemon_health.data_dir set, reapply_instructions not false), config.json is first brought
+    back to the text this pilot renders now."""
     data_dir = _wgpt_data_dir(cfg)
     rt = _wgpt_runtime(data_dir) if data_dir else None
     if rt is None:
         return
+    dh = _daemon_health_cfg(cfg)
+    if dh.get("data_dir") and dh.get("reapply_instructions", True) is not False:
+        _wgpt_reapply_instructions(cfg, ledger, data_dir, dot, cooldown_min, current)
     file_text, served = _wgpt_standing_state(data_dir, rt)
     if served is not None and served == file_text:
         ledger.pop("instructions_pending", None)
@@ -1662,7 +1667,6 @@ def _wgpt_sync_instructions(cfg, ledger, pilot_dir, dot, cooldown_min, current=N
     pend = ledger.get("instructions_pending")
     if not isinstance(pend, dict) or pend.get("sha") != sha:
         pend = ledger["instructions_pending"] = {"sha": sha, "since": _now_iso()}
-    dh = _daemon_health_cfg(cfg)
     key = f"instructions:{dot}:{sha}"
     title = f"INSTRUCTIONS_PENDING {dot}"
     if pend.get("restarted_at"):
@@ -2865,7 +2869,11 @@ def _load_pilot_cfg_optional(args):
     return pdir, (cfg if isinstance(cfg, dict) else {})
 
 
-def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker", dots_py=None, expected_sha256=None):
+def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker", dots_py=None, expected_sha256=None,
+                             require_pinned=False):
+    """(text, sha16) of the standing connector instructions, rendered by the pinned `dots.py prompt
+    --wgpt-connector`. require_pinned: raise ValueError instead of falling back to the built-in text or exiting,
+    for the unattended re-apply, which must never write anything but the pinned render."""
     base_text = None
     dots_cand = os.path.abspath(os.path.expanduser(dots_py)) if dots_py else os.path.join(_TOOL_DIR, "dots.py")
     if os.path.isfile(dots_cand) and not os.path.islink(dots_cand):
@@ -2886,6 +2894,8 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
                     parsed = json.loads(proc.stdout)
                     if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
                         base_text = parsed["text"]
+    if not base_text and require_pinned:
+        raise ValueError(f"pinned dots.py gave no connector text ({dots_cand})")
     if not base_text:
         base_text = "\n".join([
             f"[DOTOMATION STANDBY HARNESS | astra-v2 | mode=dots-only | role={role}]",
@@ -2904,9 +2914,71 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
         ctx_parts.append(f"OpsBase={_clean_oneline(_redact_text(ops_base))}")
     text = _redact_text(base_text if not ctx_parts else f"{base_text}\nContext: {' | '.join(ctx_parts)}")
     if len(text) > WGPT_MAX_INSTRUCTIONS_CHARS:
-        _die(f"rendered wgpt connector instructions exceed {WGPT_MAX_INSTRUCTIONS_CHARS} chars ({len(text)})")
+        msg = f"rendered wgpt connector instructions exceed {WGPT_MAX_INSTRUCTIONS_CHARS} chars ({len(text)})"
+        if require_pinned:
+            raise ValueError(msg)
+        _die(msg)
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     return text, sha
+
+
+def _wgpt_read_config(cfg_path):
+    """The daemon's config.json as a dict, read the way `wgpt-instructions` does; OSError/ValueError otherwise."""
+    raw_bytes, _ = _safe_read_regular_bytes(cfg_path, max_bytes=MAX_JSON_BYTES)
+    if hasattr(os, "geteuid") and os.lstat(cfg_path).st_uid != os.geteuid():
+        raise OSError(f"uid mismatch: {cfg_path}")
+    doc = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("wgpt config must contain a JSON object")
+    if doc.get("mcp") is not None and not isinstance(doc["mcp"], dict):
+        raise ValueError("wgpt config 'mcp' field must be an object")
+    return doc
+
+
+def _wgpt_instructions_payload(doc, text):
+    """config.json text with mcp.instructions set to text and every other key, in and outside mcp, as it was."""
+    updated = dict(doc)
+    new_mcp = dict(doc.get("mcp") or {})
+    new_mcp["instructions"] = text
+    updated["mcp"] = new_mcp
+    return json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+
+
+def _wgpt_reapply_instructions(cfg, ledger, data_dir, dot, cooldown_min, current=None):
+    """Put the standing instructions this pilot renders now (its dot, project, ops_base and pinned dots.py, as
+    `wgpt-instructions render`/`check` do) back into the daemon's config.json when they differ: the daemon's own
+    settings save writes old text back, and a dotomation update changes the rules or pin, and in both cases the
+    daemon serves exactly what the file holds. Written through the `apply` path (backup, other keys untouched),
+    at most once per expected sha per cooldown; the restart that loads it is _wgpt_sync_instructions'."""
+    cfg_path = os.path.join(data_dir, "config.json")
+    try:
+        expected, sha = _build_wgpt_instructions(dot=dot, project=cfg.get("project"), ops_base=cfg.get("ops_base"),
+                                                 dots_py=cfg.get("dots_py"), expected_sha256=cfg.get("dots_sha256"),
+                                                 require_pinned=True)
+    except ValueError as exc:
+        print(f"PILOT_INSTRUCTIONS dot={dot} state=render_failed detail={_clean_oneline(_redact_text(str(exc)))}", flush=True)
+        return
+    try:
+        if os.path.islink(cfg_path):
+            raise OSError(f"{cfg_path} is a symlink")
+        doc = _wgpt_read_config(cfg_path)
+        if str((doc.get("mcp") or {}).get("instructions") or "") == expected:
+            return
+        rec = ledger.get("instructions_applied") if isinstance(ledger.get("instructions_applied"), dict) else {}
+        if rec.get("sha") == sha and _cooldown_active(rec, "t", cooldown_min, current=current):
+            print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=stale_again_within_cooldown", flush=True)
+            return
+        backup = _atomic_replace_owned_file(cfg_path, _wgpt_instructions_payload(doc, expected),
+                                            preserve_mode=True, create_backup=True)
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=stale_unwritable", flush=True)
+        _notify_once(cfg, ledger, f"instructions_stale:{dot}:{sha}", f"INSTRUCTIONS_STALE {dot}",
+                     f"{cfg_path} does not hold the standing instructions this pilot renders ({sha}) and cannot be "
+                     f"rewritten ({_clean_oneline(str(exc))[:160]}); make it a readable, writable JSON file owned by "
+                     "this user, and the next tick applies them", cooldown_min, current)
+        return
+    ledger["instructions_applied"] = {"sha": sha, "t": _now_iso(), "backup": backup}
+    print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=applied backup={backup}", flush=True)
 
 
 def cmd_wgpt_instructions(args):
@@ -2937,19 +3009,10 @@ def cmd_wgpt_instructions(args):
 
     cfg_path = _check_safe_filesystem_path(args.config, "--config")
     try:
-        raw_bytes, _ = _safe_read_regular_bytes(cfg_path, max_bytes=MAX_JSON_BYTES)
-        st_cfg = os.lstat(cfg_path)
-        if hasattr(os, "geteuid") and st_cfg.st_uid != os.geteuid():
-            _die(f"wgpt config uid mismatch: {cfg_path}")
-        doc = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        doc = _wgpt_read_config(cfg_path)
+    except (OSError, ValueError, RecursionError) as exc:
         _die(f"cannot read wgpt config {cfg_path}: {exc}")
-    if not isinstance(doc, dict):
-        _die("wgpt config must contain a JSON object")
-
     mcp_obj = doc.get("mcp")
-    if mcp_obj is not None and not isinstance(mcp_obj, dict):
-        _die("wgpt config 'mcp' field must be an object")
 
     if action == "check":
         current_txt = str((mcp_obj or {}).get("instructions") or "")
@@ -2974,11 +3037,7 @@ def cmd_wgpt_instructions(args):
         return 0 if matched else 2
 
     # action == "apply"
-    updated = dict(doc)
-    new_mcp = dict(mcp_obj or {})
-    new_mcp["instructions"] = text
-    updated["mcp"] = new_mcp
-    payload = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+    payload = _wgpt_instructions_payload(doc, text)
     # A running Web GPT Agent daemon (observed in web-gpt-agent 2.3.0) reads config.json only at startup and
     # rewrites the whole file from memory on its own settings saves. The new instructions reach no session,
     # old or new, until the daemon restarts, and a settings save before then writes the old value back.

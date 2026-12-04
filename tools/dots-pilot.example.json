@@ -53,6 +53,7 @@
     "heal_cmd": null,
     "heal_cooldown_min": 15,
     "restart_wait_sec": 45,
+    "reapply_instructions": true,
     "sessions_dir": "~/.local/state/web-gpt-agent/sessions",
     "activity_paths": [
       "~/.local/state/web-gpt-agent/app.log"
