@@ -9729,8 +9729,14 @@ def _write_hub_start_record(state_dir: str, flags: List[str], cwd: Optional[str]
     write_private_atomic(os.path.join(state_dir, HUB_START_RECORD), json.dumps(doc) + "\n", mode=0o600)
 
 
-def _hub_start_command(state_dir: str) -> str:
-    return f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
+def _hub_start_command(state_dir: str, rec: Optional[Dict[str, Any]] = None) -> str:
+    """The `hub start` command line for this state dir. Given its hub-start.json record, the command restores the
+    hub as it last ran: from its working directory (relative hooks resolve there) and with its recorded flags."""
+    cmd = f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
+    if rec is None:
+        return cmd
+    cmd = " ".join([cmd, *(shlex.quote(f) for f in rec["flags"])])
+    return f"cd {shlex.quote(rec['cwd'])} && {cmd}" if rec["cwd"] and os.path.isdir(rec["cwd"]) else cmd
 
 
 def start_recorded_hub(state_dir: str) -> None:
@@ -9747,7 +9753,7 @@ def start_recorded_hub(state_dir: str) -> None:
     if rec["held"]:
         raise HubError(
             "HUB_HELD",
-            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir)}",
+            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir, rec)}",
             status=503,
         )
     with contextlib.suppress(subprocess.SubprocessError, OSError):
@@ -12011,6 +12017,8 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             if awaited["found"] or not awaited.get("stopping"):
                 break
             if time.monotonic() >= deadline:
+                if isinstance(restart_exc, HubError) and restart_exc.code == "HUB_HELD":
+                    raise HubError("HUB_HELD", _held_question_text(a, state_dir, msg["id"], text_body), status=503) from restart_exc
                 if restart_exc is not None:
                     raise restart_exc
                 break
@@ -12057,7 +12065,46 @@ def cmd_local_ask(a: argparse.Namespace) -> int:
     a.interrupt = False
     a.require_readback = bool(getattr(a, "require_readback", False))
     a.wait_reply = True
+    # Every question carries a request id, so asking it again (after a lost response or a held hub) is the same
+    # question and waits for its one reply.
+    a.request_id = a.request_id or f"ask-{secrets.token_hex(8)}"
+    a.is_ask = True
     return cmd_local_send(a)
+
+
+def _one_line_shell_word(s: str) -> str:
+    """One shell word for `s` on one line: shlex quoting, or bash/zsh $'...' when `s` holds control characters."""
+    if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return shlex.quote(s)
+    named = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return "$'" + "".join(named.get(c) or (f"\\x{ord(c):02x}" if ord(c) < 0x20 or ord(c) == 0x7F else c) for c in s) + "'"
+
+
+def _held_question_text(a: argparse.Namespace, state_dir: str, mid: str, text_body: str) -> str:
+    """The one line for a reply wait that ended while the owner held the hub down: the question stays queued under
+    its id; name the command that restores the hub and, for `ask`, the re-ask that its request id makes the same
+    question (it waits for that question's reply instead of queueing a second one)."""
+    rec = None
+    with contextlib.suppress(OSError, ValueError):
+        rec = _read_hub_start_record(state_dir)
+    text = f"question {mid} is still queued; the hub was stopped with `hub stop`; start it: {_hub_start_command(state_dir, rec)}"
+    if not getattr(a, "is_ask", False):
+        return text
+    parts = [
+        "python3", shlex.quote(os.path.abspath(__file__)), "ask", shlex.quote(a.agent),
+        "--task", shlex.quote(a.task), "--text", _one_line_shell_word(text_body),
+    ]
+    if a.project:
+        parts += ["--project", shlex.quote(a.project)]
+    if getattr(a, "dot", None):
+        parts += ["--dot", shlex.quote(a.dot)]
+    if a.require_readback:
+        parts.append("--require-readback")
+    parts += ["--request-id", shlex.quote(a.request_id), "--timeout", shlex.quote(str(a.timeout)),
+              "--state-dir", shlex.quote(state_dir)]
+    if a.json:
+        parts.append("--json")
+    return f"{text}; then wait for its reply (same question, not a new one): {' '.join(parts)}"
 
 
 def cmd_local_inbox(a: argparse.Namespace) -> int:

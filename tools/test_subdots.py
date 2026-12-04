@@ -714,6 +714,77 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         recent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
         self.assertEqual(sorted(m["task"] for m in recent if m["direction"] == "to_agent"), ["T2"])
 
+    def run_printed_command(self, command):
+        """Run a command line subdots printed for a person, as a shell would, with its `python3` being this test's
+        interpreter."""
+        shim = os.path.join(self._tmp.name, "shim-bin")
+        if not os.path.isdir(shim):
+            os.makedirs(shim)
+            wrapper = os.path.join(shim, "python3")
+            pathlib.Path(wrapper).write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+            os.chmod(wrapper, 0o755)
+        env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
+        env.update({"PATH": shim + os.pathsep + env.get("PATH", ""), "SUBDOTS_STATE_DIR": self.state_dir,
+                    "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0"})
+        return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=HUB_START_CLI_TIMEOUT, env=env)
+
+    def test_held_hub_line_names_a_start_command_that_restores_its_gates(self):
+        self.start_hub(["--require-astra-ack", "--assign-after-s", "7"])
+        self.register_agent("w1")
+        self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+        held = cli_run(["send", "w1", "task", "T1", "--text", "x", "--state-dir", self.state_dir], self.state_dir)
+        self.assertIn("[HUB_HELD]", held.stderr)
+        started = self.run_printed_command(held.stderr.strip().split("to run it again: ", 1)[1])
+        self.assertEqual(started.returncode, 0, started.stderr)
+        # The hub came back as it was: the Astra ack gate still holds the agent's unacked profile against it.
+        self.assertTrue(sd.read_runtime(self.state_dir)["require_astra_ack"])
+        status = json.loads(cli_run(["hub", "status", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual(status["settings"]["assign_after_s"], 7.0)
+        step = cli_run(["agent", "step", "w1", "start", "--task", "T1", "--note", "ok", "--evidence", "ev:1", "--goal", "g",
+                        "--doing", "d", "--next", "n", "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(step.returncode, 2, step.stdout)
+        self.assertIn("[ASTRA_PROFILE_ACK_REQUIRED]", step.stderr)
+
+    def test_ask_ended_by_a_held_hub_names_its_queued_question_and_a_reask_that_is_the_same_question(self):
+        self.start_hub()
+        self.register_agent("w1")
+        with subprocess.Popen(
+            [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "ask", "w1", "--task", "Q1", "--text", "ok?",
+             "--timeout", "10", "--state-dir", self.state_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0"},
+        ) as ask_proc:
+            try:
+                qid = wait_until(lambda: next(
+                    (m["id"] for m in json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
+                     if m["task"] == "Q1" and m["direction"] == "to_agent"),
+                    None,
+                ))
+                self.assertIsNotNone(qid)
+                self.assertEqual(cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir).returncode, 0)
+                out, err = ask_proc.communicate(timeout=HUB_START_CLI_TIMEOUT)
+            finally:
+                if ask_proc.poll() is None:
+                    ask_proc.kill()
+                    ask_proc.communicate()
+        self.assertEqual(ask_proc.returncode, 2, err)
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertIn(f"question {qid} is still queued", err)
+        start_cmd, reask = err.strip().split("start it: ", 1)[1].split("; then wait for its reply (same question, not a new one): ")
+        self.assertEqual(self.run_printed_command(start_cmd).returncode, 0)
+        rep = cli_run(["agent", "reply", "w1", "answer", "Q1", "--re", qid, "--text", "yes", "--no-wait", "--state-dir", self.state_dir],
+                      self.state_dir)
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        again = self.run_printed_command(reask)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        lines = again.stdout.splitlines()
+        self.assertEqual((lines[0], lines[1].startswith("REPLY "), lines[1].endswith(f"kind=answer re={qid}"), lines[2]),
+                         (qid, True, True, "yes"), again.stdout)
+        recent = json.loads(cli_run(["status", "w1", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["recent_messages"]
+        self.assertEqual([m["id"] for m in recent if m["task"] == "Q1" and m["direction"] == "to_agent"], [qid])
+
     def test_hub_start_with_other_flags_on_a_running_hub_is_refused(self):
         self.start_hub(["--assign-after-s", "7"])
         other = cli_run(
