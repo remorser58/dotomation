@@ -3986,6 +3986,48 @@ class UnattendedLoopTests(Base):
         self.assertEqual(row["state"], "blocked")
         self.assertNotIn("NO-LIVE", row["flags"])
 
+    def test_a_changed_astra_profile_reaches_the_agent_at_its_next_command_and_acks_in_loop_state(self):
+        spath = self.seed_track("t")
+        claim = run(["loop", "claim", "DOT-A", "t", "--agent", "agent-1"], self.base)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        item = re.search(r"LOOP_CLAIMED (\S+)", claim.stdout).group(1)
+        current = json.loads(run(["loop", "status", "DOT-A", "--json"], self.base).stdout)["tracks"][0]["astra_profile_sha"]
+        old = "ab" * 32
+
+        def released():
+            """What a release or a new pin leaves behind: the state still records the old profile."""
+            st = d.load_json(spath)
+            st["agent_profile_seen"]["agent-1"] = old
+            st["agent_profile_acked"]["agent-1"] = old
+            d.write_atomic(spath, json.dumps(st) + "\n")
+
+        self.send(text="go")
+        cases = {
+            "tick": lambda: self.tick(state="step"),
+            "wait": lambda: run(["wait", "DOT-A", "agent-1", "--timeout", "30"], self.base),
+            "progress": lambda: run(["loop", "progress", "DOT-A", "t", "--agent", "agent-1", "--item", item,
+                                     "--note", "half way", "--evidence", "rev/x"], self.base),
+        }
+        for name, command in cases.items():
+            with self.subTest(command=name):
+                released()
+                res = command()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"ASTRA_PROFILE_CHANGED dot=DOT-A track=t agent=agent-1", res.stdout)
+                self.assertIn("[ASTRA_HARNESS_PROFILE", res.stdout)
+                self.assertIn(f"loop ack DOT-A t --agent agent-1 --profile-sha {current}", res.stdout)
+                st = d.load_json(spath)
+                self.assertEqual(st["agent_profile_seen"]["agent-1"], current)
+                self.assertEqual(st["agent_profile_acked"]["agent-1"], old)
+                again = self.tick(state="step")
+                self.assertNotIn("ASTRA_PROFILE_CHANGED", again.stdout)
+
+        ack = run(["loop", "ack", "DOT-A", "t", "--agent", "agent-1", "--profile-sha", current], self.base)
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        self.assertEqual(d.load_json(spath)["agent_profile_acked"]["agent-1"], current)
+        mem = d.load_json(os.path.join(self.base, "memory", "DOT-A", "agent-1.json"))
+        self.assertEqual(set(mem), MEMORY_KEYS)
+
 
 # An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
 # read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).

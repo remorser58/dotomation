@@ -150,6 +150,7 @@ they add new code to every run on the owner's side, so only the owner's command 
 ## Reading cadence and the doorbell
 
 - An agent reads its inbox whenever it appends a live record, which is at least every 15 minutes while working, and again before `done`; `dots.py tick` prints the unread and the read-but-unanswered messages in the same call, unread first. It answers every message it receives with a message carrying `re`, even if the answer is only an `ack`. Before sending a `task` or `review`, the main session reads the agent's session memory, so it does not ask what the memory already answers.
+- A changed Astra v2 profile (a new release or pin) reaches an agent at its next command, not its next `loop claim`: when a track in `loops/<DOT>/` already handed that agent a profile, `tick`, `wait`, `reply` and `loop progress|complete|block` print `ASTRA_PROFILE_CHANGED dot=… track=… sha=… was=…`, the new profile and the `loop ack … --profile-sha …` command once, and record it as seen in `<track>.state.json` (never in the memory file). The agent acks it with that `loop ack`.
 - `dots.py tick <DOT> <agentId> done` is refused with exit 2 and nothing written while a `task`,
   `question` or `review` in the inbox has no `out.jsonl` line answering it, and the refusal names
   each id and prints the exact `reply` command. An agent that has just submitted a review it never

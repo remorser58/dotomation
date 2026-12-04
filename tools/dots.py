@@ -1352,6 +1352,7 @@ def tick(a):
         die(f"no live/{dot} folder; check the DOT name")
     with dot_lock(live_dir):
         tick_locked(a, dot, agent, live_dir)
+    astra_profile_notices(dot, agent)
 
 def tick_locked(a, dot, agent, live_dir):
     live_path = os.path.join(live_dir, f"{agent}.jsonl")
@@ -2207,6 +2208,9 @@ def reply(a):
     print(msg["id"], flush=True)
     if new_box:
         print(f"MAILBOX {project}/{agent} (new folder)", flush=True)
+    notice_dot = dot or (token("DOT", a.dot) if a.dot else dot_for(agent))
+    if notice_dot:
+        astra_profile_notices(notice_dot, agent)
     if waits:
         print(f"REPLY waiting for the answer to {msg['id']} (dot={dot}); do not end the turn — this command "
               f"prints it. On exit 3 tick step and wait again: the result is already written.", flush=True)
@@ -2224,7 +2228,9 @@ def timeout_of(a):
 
 def wait(a):
     dot, agent = token("DOT", a.dot), token("agent", a.agent)
-    return wait_loop(dot, agent, timeout_of(a))
+    timeout = timeout_of(a)
+    astra_profile_notices(dot, agent)
+    return wait_loop(dot, agent, timeout)
 
 def wait_loop(dot, agent, timeout, expect=None):
     """Print unread mail at once, or block until it lands; the loop `reply` continues into after a
@@ -4101,6 +4107,53 @@ def _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, profile_sha,
     return bundle
 
 
+def _loop_profile_changed_locked(dot, track, agent, contract, st):
+    """Hand `agent` a profile this track has not handed it yet: the profile text, then the ack command
+    when it is not acked. A profile changes with a release or a new pin, and without this the agent
+    would work from the old one until its next claim. Only an agent this track already handed a
+    profile is told; a new one gets it at its first claim. Marks the profile seen in `st` (the caller
+    saves it) and prints the lines."""
+    bundle = _loop_contract_astra_bundle(contract)
+    seen = str(st["agent_profile_seen"].get(agent) or "").lower()
+    if not seen or seen == bundle["sha256"]:
+        return False
+    st["agent_profile_seen"][agent] = bundle["sha256"]
+    print(f"ASTRA_PROFILE_CHANGED dot={dot} track={track} agent={agent} role={bundle['role']} "
+          f"effort={bundle['effort']} sha={bundle['sha256']} was={seen[:12]}", flush=True)
+    print(bundle["full"], flush=True)
+    if str(st["agent_profile_acked"].get(agent) or "").lower() != bundle["sha256"]:
+        print(f"  ack it now: python3 {os.path.abspath(__file__)} loop ack {dot} {track} --agent {agent} "
+              f"--profile-sha {bundle['sha256']}", flush=True)
+    return True
+
+
+def astra_profile_notices(dot, agent):
+    """For tick, wait and reply, which name a dot and an agent but no track: hand the agent every
+    changed profile of a `dot` track that already handed it one, and record it in that track's state."""
+    loops_dir = _loop_dir(dot)
+    try:
+        tracks = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return
+    for track in tracks:
+        if not TOKEN.fullmatch(track):
+            continue
+        contract = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
+        if not isinstance(contract, dict) or contract.get("dot") != dot or contract.get("track") != track:
+            continue
+        peek, why = _loop_peek_state(dot, track)
+        seen = str(peek["agent_profile_seen"].get(agent) or "").lower()
+        if why is not None or seen in ("", _loop_contract_astra_bundle(contract)["sha256"]):
+            continue
+        with dot_lock(loops_dir):
+            doc, why = _loop_read_state(_loop_state_path(dot, track))
+            if why is not None or doc is None:
+                continue
+            st = _loop_normalize_state(doc)
+            if _loop_profile_changed_locked(dot, track, agent, contract, st):
+                _loop_save_state(dot, track, st)
+
+
 def _loop_read_state(path):
     """(doc, None) for a readable state file, (None, None) when there is none, (None, why) when one is
     there but cannot be read. A state grows with every done item, so it is read up to the live-log cap,
@@ -4617,6 +4670,7 @@ def loop_progress(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         active = st.get("active")
         if not isinstance(active, dict) or active.get("id") != item_id:
             die(f"{dot}/{track} has no active item {item_id}")
@@ -4677,6 +4731,7 @@ def loop_complete(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         if missing_gates:
             die(f"completion refused: missing required gate(s): {', '.join(missing_gates)}")
         active = st.get("active")
@@ -4784,6 +4839,7 @@ def loop_block(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         active = st.get("active")
         if not isinstance(active, dict) or active.get("id") != item_id:
             die(f"{dot}/{track} has no active item {item_id}")
