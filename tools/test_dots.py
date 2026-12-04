@@ -4133,6 +4133,39 @@ class UnattendedLoopTests(Base):
         self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t", watch())
         self.assertEqual(len(notices()), 2)
 
+    def test_one_tear_rings_once_when_a_writer_keeps_it_aside_after_watch_saw_it(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        target = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  target, "{why}", "{track}", "{task}"]
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(target).splitlines() if os.path.exists(target) else []
+
+        pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t notify=0", watch())
+        [first] = notices()
+        # the action holds after the writer below moves the file, not only while it is in place
+        self.assertIn("t.state.json.unreadable-", first)
+
+        self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", "x"], self.base).returncode, 2)
+        [kept] = glob.glob(spath + ".unreadable-*")
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        self.assertEqual(len(notices()), 1)
+
+        # a separate tear after the state read again is a new occurrence
+        os.unlink(kept)
+        pathlib.Path(spath).write_bytes(good)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        pathlib.Path(spath).write_bytes(good[: len(good) // 3])
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
     def test_a_handoff_into_a_kept_aside_target_names_the_target_and_the_action(self):
         tpath = self.seed_track("b")
         init = run(["loop", "init", "DOT-A", "a", "--project", "proj", "--objective", "feed b",

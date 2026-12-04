@@ -2907,6 +2907,24 @@ def loop_held_tracks(dot):
     return [t for t in names if TOKEN.fullmatch(t) and _loop_peek_state(dot, t)[1] is not None]
 
 
+def _loop_held_identity(path):
+    """The held file's identity: the state file itself while it is in place, else its newest kept copy.
+    A rename keeps device, inode and mtime, so a tear reads the same before and after a writer keeps
+    it aside; a new tear is a new file, written at another time."""
+    for candidate in (path, None):
+        if candidate is None:
+            kept = _loop_kept_states(path)
+            if not kept:
+                return "-"
+            candidate = kept[-1]
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
+    return "-"
+
+
 def watch_loop_circuits(dots, notify, st, st_path, warned):
     """Report each circuit-open loop track once, through the notify command when one is configured:
     the track stopped itself and nothing else says so. A track that closes again (resumed, or work
@@ -2934,12 +2952,13 @@ def watch_loop_circuits(dots, notify, st, st_path, warned):
                   f"{_clean_oneline(loop_circuit_line(dot, track, lst))}", flush=True)
         for track in loop_held_tracks(dot):
             # An unreadable or kept-aside state holds the track until a person repairs it: ring once per
-            # occurrence (a new kept copy is a new one), and again only after it reads cleanly once more.
+            # tear, and again only after it reads cleanly once more. The ring does not wait for a writer to
+            # keep the file aside: watch fills no held track, so no writer may ever run on it. A tear is
+            # known by its file, which keeps its identity when a writer renames it aside, so that move is
+            # not a second occurrence; the action named covers both places (_loop_state_fix).
             key = f"{dot}/{track}#state"
             open_keys.add(key)
-            path = _loop_state_path(dot, track)
-            kept = _loop_kept_states(path)
-            mark = f"unreadable@{os.path.basename(kept[-1]) if kept else '-'}"
+            mark = f"unreadable@{_loop_held_identity(_loop_state_path(dot, track))}"
             if (st["circuits"].get(key) or {}).get("mark") == mark:
                 continue
             fix = _loop_state_fix(dot, track)
@@ -4291,7 +4310,9 @@ def _loop_state_fix(dot, track):
     path = _loop_state_path(dot, track)
     kept = _loop_kept_states(path)
     if not kept:
-        return f"repair {path} (or delete it to restart the track empty)"
+        # the next loop writer keeps it aside before this is read, so name both places it can be in
+        return (f"repair {path} (if a loop writer has moved it to {os.path.basename(path)}.unreadable-<UTC> "
+                f"beside it, repair that and move it back) or delete it to restart the track empty")
     return f"repair {kept[-1]} and move it back to {path} (or delete it to restart the track empty)"
 
 
