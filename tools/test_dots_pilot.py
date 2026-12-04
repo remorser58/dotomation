@@ -1349,6 +1349,56 @@ class DotsPilotTests(unittest.TestCase):
         _write_json(meta_path, {"id": "s1", "activeTurnId": None, "lastToolCallAt": now_ms - 6 * 60000})
         self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, rt, now))
 
+    def test_daemon_build_without_terminal_command_is_idle_only_when_no_process_runs_under_it(self):
+        # osaka REM17: the daemon's own CLI answers INVALID_INPUT "unknown command: terminal", so the pilot called
+        # it busy for good and never restarted it to load new standing instructions.
+        _state, cfg_path = self._fake_wgpt_daemon(exited=0)
+        pathlib.Path(os.path.join(self.tmp, "fake_wgpt.py")).write_text(
+            "import json, sys\n"
+            "print(json.dumps({'error': {'code': 'INVALID_INPUT', 'message':\n"
+            "    \"unknown command: terminal \\u2014 expected 'host', 'daemon' or 'work'\"}}))\n"
+            "sys.exit(2)\n", encoding="utf-8")
+        daemon_py = os.path.join(self.tmp, "fake_daemon.py")
+        pathlib.Path(daemon_py).write_text(
+            "import subprocess, sys\n"
+            "procs = [subprocess.Popen(['sleep', '300'])]\n"
+            "if len(sys.argv) > 1:\n"
+            "    procs.append(subprocess.Popen(['cat'], stdin=subprocess.PIPE))\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.read()\n"
+            "for p in procs:\n"
+            "    p.kill()\n"
+            "    p.wait()\n", encoding="utf-8")
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        rt_path = os.path.join(data_dir, "runtime.json")
+
+        def start_daemon(*extra):
+            proc = subprocess.Popen([sys.executable, daemon_py, *extra], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            self.addCleanup(proc.stdout.close)
+            self.addCleanup(proc.wait, 10)
+            self.addCleanup(proc.stdin.close)
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            _write_json(rt_path, {"pid": proc.pid, "socket_path": os.path.join(data_dir, "s"),
+                                  "installation_id": "test-install", "version": "2.3.0"})
+            os.chmod(rt_path, 0o600)
+            return dp._wgpt_runtime(data_dir)
+
+        now = datetime.datetime(2026, 12, 5, 12, 0, tzinfo=datetime.timezone.utc)
+        # `sleep` stands in for the tunnel helper: a copied binary renamed tunnel-client is killed on macOS.
+        with mock.patch.object(dp, "WGPT_DAEMON_HELPERS", ("sleep",)):
+            self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, start_daemon(), now))
+            busy = dp._wgpt_busy_reason(cfg, data_dir, start_daemon("with-command"), now)
+        self.assertIsNotNone(busy)
+        self.assertIn("cat", busy)
+        self.assertNotIn("sleep", busy)
+        for heal in (False, True):
+            cfg["daemon_health"]["heal"] = heal
+            _write_json(cfg_path, cfg)
+            doc = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+            self.assertEqual({c["check"]: c["ok"] for c in doc["checks"]}["wgpt_terminal"], heal)
+
     # -- inventory 1 and 3: a changed dots.py stops the pilot ---------------------------------------------------
 
     def test_changed_dots_py_stops_ticks_with_one_notice_naming_the_re_pin_that_restores_them(self):

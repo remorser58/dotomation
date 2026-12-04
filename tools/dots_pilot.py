@@ -102,6 +102,11 @@ RESERVED_OPS_DIRS = ("live", "memory", "listen", "watch", "loops")
 # open, and no session made a tool call within this many minutes (an "Unattributed activity" session has no
 # turn record, only tool calls).
 WGPT_IDLE_QUIET_MIN = 5
+# A daemon build whose own CLI has no `wgpt terminal` (it answers INVALID_INPUT "unknown command: terminal") still
+# runs every exec_command as a process under the daemon; there, no such process besides these helpers is how
+# idle is proven.
+WGPT_TERMINAL_UNSUPPORTED = "this daemon build has no `wgpt terminal` command"
+WGPT_DAEMON_HELPERS = ("tunnel-client", "cloudflared")
 # works.status values that hold no running work (blocked waits on a person; dots_monitor reports it).
 WGPT_SETTLED_WORK_STATUSES = ("completed", "cancelled", "blocked", "failed", "paused")
 WGPT_RESTART_WAIT_SEC = 45
@@ -1540,8 +1545,36 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
     if not isinstance(doc, dict):
         return None, _clean_oneline(_redact_text(proc.stderr or proc.stdout or f"exit={proc.returncode}"))[:200]
     if isinstance(doc.get("error"), dict):
+        if doc["error"].get("code") == "INVALID_INPUT" \
+                and str(doc["error"].get("message") or "").startswith("unknown command: terminal"):
+            return None, WGPT_TERMINAL_UNSUPPORTED
         return None, _clean_oneline(_redact_text(doc["error"].get("message") or doc["error"].get("code")))[:200]
     return doc, None
+
+
+def _wgpt_command_processes(pid):
+    """(names, error): the processes under the daemon pid that still run, the subtree of its tunnel helper left out."""
+    try:
+        proc = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,comm="], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"ps {exc.__class__.__name__}"
+    if proc.returncode != 0:
+        return None, f"ps exit={proc.returncode}"
+    children = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and not parts[2].startswith("Z"):
+            children.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[3].strip())))
+    names, todo, seen = [], [pid], {pid}
+    while todo:
+        for child, name in children.get(todo.pop(), []):
+            if name in WGPT_DAEMON_HELPERS or child in seen:
+                continue
+            seen.add(child)
+            names.append(_clean_oneline(name))
+            todo.append(child)
+    return names, None
 
 
 def _exited_count(status):
@@ -1578,15 +1611,23 @@ _CONTEXT_DOT_RE = re.compile(r"^Context: Dot=([A-Za-z0-9][A-Za-z0-9._:-]*)", re.
 
 def _wgpt_busy_reason(cfg, data_dir, rt, current=None):
     """Why the daemon that owns data_dir may be working right now, or None once its own records prove it idle:
-    no terminal command running (`wgpt terminal status`), no work in work.sqlite that is active or starting,
-    and no session with an open turn or a tool call in the last WGPT_IDLE_QUIET_MIN minutes. A record that
-    cannot be read proves nothing, so it counts as busy."""
+    no terminal command running (`wgpt terminal status`; on a build without it, no process under the daemon
+    besides its tunnel helper), no work in work.sqlite that is active or starting, and no session with an open
+    turn or a tool call in the last WGPT_IDLE_QUIET_MIN minutes. A record that cannot be read proves nothing,
+    so it counts as busy."""
     status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
-    if status is None:
+    if err == WGPT_TERMINAL_UNSUPPORTED:
+        names, perr = _wgpt_command_processes(rt["pid"])
+        if names is None:
+            return f"daemon processes unreadable ({perr})"
+        if names:
+            return f"{len(names)} process(es) running under the daemon ({', '.join(sorted(set(names)))[:120]})"
+    elif status is None:
         return f"terminal status unavailable ({err})"
-    running = [s for s in status.get("sessions") or [] if isinstance(s, dict) and s.get("state") == "running"]
-    if running:
-        return f"{len(running)} terminal command(s) running"
+    else:
+        running = [s for s in status.get("sessions") or [] if isinstance(s, dict) and s.get("state") == "running"]
+        if running:
+            return f"{len(running)} terminal command(s) running"
     db = os.path.join(data_dir, "work.sqlite")
     if os.path.isfile(db):
         live = os.path.exists(db + "-wal") or os.path.exists(db + "-shm")
@@ -1895,9 +1936,15 @@ def _doctor_wgpt_daemon(cfg, add_check):
         return
     add_check("wgpt_daemon", True, f"pid={rt['pid']} data_dir={data_dir} version={rt.get('version')}")
     status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
-    add_check("wgpt_terminal", status is not None,
-              f"exited={_exited_count(status)} reserved={status.get('reserved')}/{status.get('limit')}" if status
-              else f"terminal status unavailable ({err}); exited sessions cannot be archived automatically")
+    if err == WGPT_TERMINAL_UNSUPPORTED:
+        heal = bool(_daemon_health_cfg(cfg).get("heal"))
+        add_check("wgpt_terminal", heal, f"{WGPT_TERMINAL_UNSUPPORTED}: idle is read from the processes under it, and "
+                  "only a restart frees its terminal slots" + ("" if heal else "; turn on daemon_health.heal so the "
+                  "pilot restarts it, or run a daemon build that has `wgpt terminal`"))
+    else:
+        add_check("wgpt_terminal", status is not None,
+                  f"exited={_exited_count(status)} reserved={status.get('reserved')}/{status.get('limit')}" if status
+                  else f"terminal status unavailable ({err}); exited sessions cannot be archived automatically")
     file_text, served = _wgpt_standing_state(data_dir, rt)
     m = _CONTEXT_DOT_RE.search(file_text)
     if not file_text:
