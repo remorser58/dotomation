@@ -2722,20 +2722,25 @@ def watch_loops_for_dot(dot, fill_argv, coordinator, delays, st, st_path, warned
             save_state(st_path, st, warned)
         return
     try:
-        names = sorted(f for f in os.listdir(loops_dir) if f.endswith(".state.json"))
+        names = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
     except OSError:
         return
     seen_tracks = set()
     dot_s = _clean_oneline(dot) or "-"
-    for fname in names:
-        track = fname[:-len(".state.json")]
+    for track in names:
         if not TOKEN.fullmatch(track):
             continue
-        state_doc = load_json(os.path.join(loops_dir, fname))
         contract_doc = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
-        if not isinstance(state_doc, dict) or not isinstance(contract_doc, dict):
+        if not isinstance(contract_doc, dict):
             continue
-        state_doc = _loop_normalize_state(state_doc)
+        state_doc, state_why = _loop_peek_state(dot, track)
+        if state_why is not None:
+            # an unreadable state stops the track: say so on every run instead of watching nothing
+            print(f"WATCH_ERROR loop {dot_s} {_clean_oneline(track) or '-'} state {state_why}; "
+                  f"{_loop_state_fix(dot, track)}", flush=True)
+            continue
+        if not os.path.lexists(_loop_state_path(dot, track)):
+            continue
         key = f"{dot}/{track}"
         track_s = _clean_oneline(track) or "-"
         seen_tracks.add(key)
@@ -4085,8 +4090,76 @@ def _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, profile_sha,
     return bundle
 
 
+def _loop_read_state(path):
+    """(doc, None) for a readable state file, (None, None) when there is none, (None, why) when one is
+    there but cannot be read. A state grows with every done item, so it is read up to the live-log cap,
+    not the 1 MiB cap of a config file: a long continuous track must not fall off a size cliff."""
+    if not os.path.lexists(path):
+        return None, None
+    if not regular(path):
+        return None, "not a regular file"
+    fd = open_raw(path)
+    if fd is None:
+        return (None, None) if not os.path.lexists(path) else (None, "cannot be opened")
+    try:
+        with os.fdopen(fd, "rb") as raw:
+            blob = raw.read(MAX_JSONL_BYTES + 1)
+    except OSError as exc:
+        return None, exc.__class__.__name__
+    if len(blob) > MAX_JSONL_BYTES:
+        return None, f"exceeds {MAX_JSONL_BYTES} bytes"
+    try:
+        doc = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, "not valid JSON"
+    if not isinstance(doc, dict):
+        return None, "not a JSON object"
+    return doc, None
+
+
+def _loop_kept_states(path):
+    return sorted(glob.glob(glob.escape(path) + ".unreadable-*"))
+
+
+def _loop_state_fix(dot, track):
+    """The one action that clears an unreadable state: repair the kept copy and put it back."""
+    path = _loop_state_path(dot, track)
+    kept = _loop_kept_states(path)
+    if not kept:
+        return f"repair {path} (or delete it to restart the track empty)"
+    return f"repair {kept[-1]} and move it back to {path} (or delete it to restart the track empty)"
+
+
+def _loop_refuse_state(dot, track, why):
+    die(f"LOOP_STATE_UNREADABLE {dot}/{track} ({why}); nothing was written and the track is held: "
+        f"{_loop_state_fix(dot, track)}")
+
+
 def _loop_load_state(dot, track):
-    return _loop_normalize_state(load_json(_loop_state_path(dot, track)))
+    """The track's state for a command that writes it. An unreadable state is never read as an empty
+    one, because the next save would replace its queue and history: the file is renamed aside, kept,
+    and every writer refuses until a person restores or deletes it. events.jsonl cannot stand in for
+    it: it records ids and keys, not the titles, briefs and summaries a rebuilt queue would need."""
+    path = _loop_state_path(dot, track)
+    doc, why = _loop_read_state(path)
+    if why is not None:
+        kept = f"{path}.unreadable-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+        with contextlib.suppress(OSError):
+            os.rename(path, kept)
+        _loop_refuse_state(dot, track, why)
+    if doc is None and _loop_kept_states(path):
+        _loop_refuse_state(dot, track, "kept aside earlier")
+    return _loop_normalize_state(doc)
+
+
+def _loop_peek_state(dot, track):
+    """(state, why) for a reader that never writes: an unreadable or kept-aside state reads as empty
+    with the reason, so a status, board or watch line can name it instead of showing a quiet track."""
+    path = _loop_state_path(dot, track)
+    doc, why = _loop_read_state(path)
+    if why is None and doc is None and _loop_kept_states(path):
+        why = "kept aside as unreadable"
+    return _loop_normalize_state(doc), why
 
 
 def _loop_save_state(dot, track, st):
@@ -4314,6 +4387,8 @@ def loop_init(a):
         spath = _loop_state_path(dot, track)
         if os.path.lexists(spath) and not regular(spath):
             die(f"{spath} is not a regular file")
+        if not os.path.lexists(spath) and not a.force and _loop_kept_states(spath):
+            _loop_refuse_state(dot, track, "kept aside earlier")
         if not os.path.lexists(spath) or a.force:
             init_st = _loop_normalize_state({"last_activity_at": ts})
             _loop_save_state(dot, track, init_st)
@@ -4633,7 +4708,12 @@ def loop_complete(a):
                 continue
             loaded_tgt_contract = load_json(tgt_contract_path)
             tgt_contract = loaded_tgt_contract if isinstance(loaded_tgt_contract, dict) else {"dot": dot, "track": tgt, "max_items": 0}
-            tgt_st = _loop_load_state(dot, tgt)
+            tgt_doc, tgt_why = _loop_read_state(tgt_state_path)
+            if tgt_why is not None:
+                # the source item is already done; its handoff must not overwrite a state no one can read
+                print(f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_state_unreadable", flush=True)
+                continue
+            tgt_st = _loop_normalize_state(tgt_doc)
             h_key = f"from:{track}:{item_id}"
             h_title = handoff_title or f"[{track}] {completed.get('title', item_id)}"
             h_brief = handoff_brief or summary
@@ -4792,7 +4872,7 @@ def loop_status(a):
         for track in tlist:
             cpath = os.path.join(ldir, f"{track}.contract.json")
             cdoc = load_json(cpath)
-            sdoc = _loop_load_state(dot, track)
+            sdoc, s_why = _loop_peek_state(dot, track)
             if not isinstance(cdoc, dict):
                 continue
             idle_m = age_min(sdoc.get("last_activity_at"))
@@ -4819,6 +4899,7 @@ def loop_status(a):
                 "consecutive_blocks": sdoc["consecutive_blocks"],
                 "last_agent": sdoc.get("last_agent"),
                 "idle_min": None if idle_m is None else round(idle_m),
+                "state_error": s_why,
             })
     if a.json:
         print(json.dumps(_redact_tree({"t": now(), "tracks": items}), ensure_ascii=False, indent=1))
@@ -4839,6 +4920,8 @@ def loop_status(a):
             flags.append("PAUSED")
         if it["goal_complete"]:
             flags.append("COMPLETE")
+        if it["state_error"]:
+            flags.append("STATE_UNREADABLE")
         flag_s = f" [{','.join(flags)}]" if flags else ""
         proj_s = _clean_oneline(_redact_text(str(it["project"] or "-"))) or "-"
         feeds_s = _clean_oneline(",".join(str(x) for x in (it["feeds_to"] or []))) or "-"

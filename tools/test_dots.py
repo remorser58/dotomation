@@ -3907,6 +3907,70 @@ class LoopTests(Base):
         self.assertIn("separate GO", pr_doc["text"])
 
 
+class UnattendedLoopTests(Base):
+    """A loop keeps running, or names the one action a person must take, through bad files, profile
+    changes and an open circuit (owner request #294)."""
+
+    def seed_track(self, track="t", *extra):
+        init = run(["loop", "init", "DOT-A", track, "--project", "proj", "--objective", "keep going", *extra], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        for title in ("first", "second"):
+            enq = run(["loop", "enqueue", "DOT-A", track, "--title", title, "--brief", f"brief of {title}"], self.base)
+            self.assertEqual(enq.returncode, 0, enq.stderr)
+        return os.path.join(self.base, "loops", "DOT-A", f"{track}.state.json")
+
+    def test_an_unreadable_loop_state_is_kept_aside_and_no_writer_replaces_it(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        bad = good[: len(good) // 2]   # a torn write: the queue is in there, the JSON is not whole
+        pathlib.Path(spath).write_bytes(bad)
+
+        enq = run(["loop", "enqueue", "DOT-A", "t", "--title", "third"], self.base)
+        self.assertEqual(enq.returncode, 2, enq.stdout)
+        self.assertIn("LOOP_STATE_UNREADABLE DOT-A/t", enq.stderr)
+        kept = glob.glob(spath + ".unreadable-*")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(pathlib.Path(kept[0]).read_bytes(), bad)
+        self.assertIn(kept[0], enq.stderr)
+        self.assertFalse(os.path.exists(spath))
+
+        # neither a later claim nor a re-run of loop init (the pilot re-seeds tracks) starts it empty
+        for args in (["loop", "claim", "DOT-A", "t", "--agent", "w1"],
+                     ["loop", "init", "DOT-A", "t", "--project", "proj", "--objective", "keep going"]):
+            res = run(args, self.base)
+            self.assertEqual(res.returncode, 2, res.stdout)
+            self.assertIn("LOOP_STATE_UNREADABLE DOT-A/t", res.stderr)
+            self.assertFalse(os.path.exists(spath))
+
+        status = json.loads(run(["loop", "status", "DOT-A", "--json"], self.base).stdout)
+        self.assertTrue(status["tracks"][0]["state_error"])
+        watch = run(["watch", "--dot", "DOT-A", "--keep-full", "DOT-A"], self.base)
+        self.assertIn("WATCH_ERROR loop DOT-A t state", watch.stdout)
+        self.assertIn(kept[0], watch.stdout)
+
+        # the action the line names restores the same queue
+        os.unlink(kept[0])
+        pathlib.Path(spath).write_bytes(good)
+        claim = run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        self.assertIn('title="first"', claim.stdout)
+        self.assertEqual(len(d.load_json(spath)["queue"]), 1)
+
+    def test_a_loop_state_past_one_mebibyte_keeps_its_history(self):
+        spath = self.seed_track("t", "--max-items", "0")
+        st = json.loads(pathlib.Path(spath).read_text(encoding="utf-8"))
+        st["done"] = [{"id": f"l-20260101T000000Z-{i:04x}", "key": f"k{i}", "title": f"done {i}",
+                       "summary": "x" * 2000} for i in range(600)]
+        pathlib.Path(spath).write_text(json.dumps(st), encoding="utf-8")
+        self.assertGreater(os.path.getsize(spath), d.MAX_JSON_BYTES)
+
+        enq = run(["loop", "enqueue", "DOT-A", "t", "--title", "third"], self.base)
+        self.assertEqual(enq.returncode, 0, enq.stderr)
+        after = json.loads(pathlib.Path(spath).read_text(encoding="utf-8"))
+        self.assertEqual(len(after["done"]), 600)
+        self.assertEqual([it["title"] for it in after["queue"]], ["first", "second", "third"])
+
+
 # An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
 # read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).
 FAKE_ASIDE = r'''
