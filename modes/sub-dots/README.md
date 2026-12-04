@@ -1,4 +1,4 @@
-# Mode 2: `sub-dots` (역방향 `web-gpt-agent` 직결 스티어링 + 강제 하네스 `v1.4`)
+# Mode 2: `sub-dots` (역방향 `web-gpt-agent` 직결 스티어링 + 강제 하네스 `v1.5`)
 
 **2번 모드 (`sub-dots`)** 는 원래 구조(`ChatGPT Web -> web-gpt-agent -> 내 로컬 맥 도구`)를 **정반대 방향**으로 뒤집어, **내 로컬 메인 세션 -> 로컬 역방향 브릿지 허브(`tools/subdots.py`) -> Dots 내부 서브에이전트**로 직접 연결합니다.
 
@@ -6,7 +6,7 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ---
 
-## 아키텍처 (Enforced & Immortal Reverse Bridge v1.4)
+## 아키텍처 (Enforced & Immortal Reverse Bridge v1.5)
 
 ```text
 +---------------------------+        Unix Socket (0600)         +----------------------------------+
@@ -35,7 +35,7 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ### 6계층 강제 · 역할 격리 · 장수 · 맥락 유지 메커니즘
 
-1. **Astra v2 서브에이전트 프롬프트 강제 하네스 (`omp-superkit@0159023e` 동기화, v1.4):**
+1. **Astra v2 서브에이전트 프롬프트 강제 하네스 (`omp-superkit@93982d9f` 동기화, v1.5):**
    - **역할별 컴파일 및 다중 경로 자동 주입:** `subdots.py`와 `dots.py`가 동일한 `astra_profile_bundle(role, mode)` (`worker` xhigh, `reviewer` xhigh read-only, `coordinator` ultra)를 내장합니다.
      - Reverse MCP `initialize.instructions` (스코프 토큰 `/a/<agent_token>/mcp`에서는 오너 계약/등록 역할에 맞춤 자동 바인딩)
      - `agent register` / `agent resume` / `provision --brief` 자동 첨부 및 매 `capsule_every_n`회마다 `[CONTEXT_CAPSULE]` 내 `ASTRA_PROFILE:` 콤팩트 앵커 재주입
@@ -129,11 +129,14 @@ python3 tools/subdots.py agent step worker-1 done --task T1 --note "verified" --
 ### 4. 로컬 세션에서 스티어링 / 자율 리액터
 ```bash
 # Read-Back 강제 방향 전환
-python3 tools/subdots.py steer worker-1 --interrupt --require-readback --text "src/other.py 건드리지 말고 src/core.py만 고쳐"
+python3 tools/subdots.py steer worker-1 --interrupt --require-readback --request-id steer-core-01 --text "src/other.py 건드리지 말고 src/core.py만 고쳐"
 
 # 전체 요약 브리프 / 토큰 0 이벤트 리액터 대기
 python3 tools/subdots.py brief
 python3 tools/subdots.py await-any --timeout 1800 --json
 ```
+
+- **재시도와 `--request-id`:** `send`/`steer`/`ask`(MCP `subdots_send`/`subdots_steer`의 `request_id`)의 응답을 잃어 같은 전송을 다시 보낼 때는 처음 쓴 `request_id`를 그대로 씁니다. 허브는 저장된 메시지를 돌려주고(`deduped: true`) 두 번째 작업을 만들지 않습니다. 새 작업에는 새 `request_id`를 씁니다. `request_id` 없이 보내면 같은 문구라도 매번 새 요청으로 처리됩니다.
+- **서브에이전트 결과 재전송:** 서브에이전트가 같은 작업(`--re`)에 같은 내용의 `result`/`answer`를 다시 보내면 결과는 1건으로 유지됩니다. 허브가 재시작돼도 `agent wait`와 `ask`는 재연결해 기다림을 이어 갑니다.
 
 세부 프로토콜 계약은 [PROTOCOL.md](PROTOCOL.md)를 참고하세요.

@@ -44,7 +44,7 @@ import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800
 
@@ -2266,7 +2266,7 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
     if not base_text:
         base_text = "\n".join([
             f"[DOTOMATION STANDBY HARNESS | astra-v2 | mode=dots-only | role={role}]",
-            "1. Model & Effort: Use GPT-6.2 Astra (ultra coordinator; xhigh workers/reviewers). NEVER invoke Codex.",
+            "1. Model & Effort: Name GPT-6.2 Astra and the effort in every subagent summon (ultra coordinator; xhigh workers/reviewers); once the summon succeeds, do not re-check model or effort with the runtime, a display, or a tester, and finish the work. No re-summon, model switch, or lower effort. NEVER invoke Codex.",
             "2. Delegated Autonomy: Work on owner-assigned dots/queues/contracts is pre-authorized. Execute implied reversible local reads/edits/tests/local rev/* commits directly without asking for separate GO while runnable work remains.",
             "3. Narrow Hard Stops Only: Stop only on remote push/PR/merge to main, destructive wipe, prod deploy/release, spending, missing credentials/host access, or explicit owner refusal ('Refusals are final').",
             "4. Loop & Isolation: `dots.py loop claim -> ack --profile-sha -> progress -> complete -> next claim`; isolate single blocked items via `loop block`.",

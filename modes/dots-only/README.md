@@ -1,4 +1,4 @@
-# Mode 1: `dots-only` (닷 자체 쿼터 전용 · `v1.4`)
+# Mode 1: `dots-only` (닷 자체 쿼터 전용 · `v1.5`)
 
 내 로컬 AI 세션(Antigravity, Claude Code, OMP 등)의 쿼터를 전혀 쓰지 않고 **Dots 자체 쿼터만으로** 작업을 수행할 때 선택하는 모드입니다.
 
@@ -27,8 +27,10 @@
 - **Critical Rules:**
   1. 작업 공간이 Dots VM인지 연결된 로컬 맥인지 먼저 확인합니다.
   2. 연결된 로컬 맥에서 작업할 때는 Web GPT Agents MCP를 절대 사용하지 말고 네이티브 CLI 도구를 사용합니다.
-- **Coding Philosophy & Safety (`omp-superkit@0159023e` 정렬):**
+  3. 서브 에이전트 모델 소환 시에 명시적으로 모델과 effort를 설정하되 재확인할 필요 없다. 작업을 끝까지 밀고 나가라. (재소환·모델 변경 권한이 아니며 권한·호스트·검증 규칙과 Codex 금지는 그대로입니다.)
+- **Coding Philosophy & Safety (`omp-superkit@93982d9f` 정렬):**
   - 불필요한 스캐폴딩 없이 즉시 최소 완전 수정을 수행하고, 근본 원인 추적 + 최소 판별 검사(discriminating check) + 최대 3회 서로 다른 접근 재평가를 따릅니다.
+  - 작업 요청은 그 범위 안에서 완료·검증까지의 단계를 승인한 것으로 보고, 같은 작업을 다시 확인받거나 "계속"을 기다리지 않습니다. 루트는 요청을 중계하고 진단·설계·구현·검증 판단은 소환한 워커에게 맡깁니다.
   - `Refusals are final`: 도구/호스트/사용자 거부를 우회하지 않으며, 프로젝트 규칙 수정은 오너 명시 요청 시에만 수행합니다.
   - 보고는 결론/고위험 `file:line` 우선, `EXECUTED` vs `TRACED` vs `Not verified` 구분, UI/시각 작업은 기능+시각 참조 오라클을 함께 확인합니다.
 
