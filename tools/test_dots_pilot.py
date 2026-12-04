@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import signal
@@ -1545,7 +1546,8 @@ class DotsPilotTests(unittest.TestCase):
             notify = json.loads(args[args.index("--notify-cmd") + 1])
             # the values dots.py watch gives a held-mail notify: every placeholder of the template must be among them
             _, missing = dots_tool.argv_for(notify, {"project": "p", "agent": "lead", "id": "m1", "dot": "DOT-A",
-                                                     "age": 9, "lanes": "lead", "track": "none"})
+                                                     "age": 9, "lanes": "lead", "track": "none",
+                                                     "why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"})
             self.assertIsNone(missing)
             env = dict(os.environ, **kw["env_extra"])
             for track in ("research", "authoring"):   # the values watch_loop_circuits rings with
@@ -1564,6 +1566,43 @@ class DotsPilotTests(unittest.TestCase):
         for line, track in zip(told, ("research", "authoring")):
             self.assertTrue(line.startswith(f"[LOOP_CIRCUIT_OPEN DOT-A/{track}] "), line)
             self.assertIn(f"loop resume DOT-A {track}", line)
+
+    def test_watch_rings_for_an_open_circuit_and_a_held_state_reach_a_person_each_with_its_action(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+
+        def dots(*args, code=0):
+            proc = subprocess.run([sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+            return proc.stdout
+
+        dots("loop", "init", "DOT-A", "c", "--project", "p", "--objective", "o", "--continuous",
+             "--max-consecutive-blocks", "1")
+        dots("loop", "enqueue", "DOT-A", "c", "--title", "x")
+        item = re.search(r"LOOP_CLAIMED (\S+)", dots("loop", "claim", "DOT-A", "c", "--agent", "w1")).group(1)
+        dots("loop", "block", "DOT-A", "c", "--agent", "w1", "--item", item, "--hard-stop", "--reason", "needs creds")
+        dots("loop", "init", "DOT-A", "h", "--project", "p", "--objective", "o")
+        dots("loop", "enqueue", "DOT-A", "h", "--title", "x")
+        spath = os.path.join(self.ops_base, "loops", "DOT-A", "h.state.json")
+        good = pathlib.Path(spath).read_bytes()
+        pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+        dots("loop", "enqueue", "DOT-A", "h", "--title", "y", code=2)   # keeps the torn state aside
+        [kept] = [os.path.join(os.path.dirname(spath), n) for n in os.listdir(os.path.dirname(spath))
+                  if n.startswith("h.state.json.unreadable-")]
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
+        out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        told = sorted(_lines(notes))
+        self.assertEqual(len(told), 2, told)
+        self.assertTrue(told[0].startswith("[LOOP_CIRCUIT_OPEN DOT-A/c] "), told[0])
+        self.assertIn("loop resume DOT-A c", told[0])
+        self.assertTrue(told[1].startswith("[LOOP_STATE_UNREADABLE DOT-A/h] "), told[1])
+        self.assertIn(f"repair {kept} and move it back to {spath}", told[1])
 
     def test_run_survives_a_crashed_tick_and_reads_a_re_pinned_config_on_the_next(self):
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],

@@ -25,6 +25,7 @@ import base64
 import contextlib
 import datetime
 import fcntl
+import glob
 import hashlib
 import hmac
 import ipaddress
@@ -1552,6 +1553,19 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
     return doc, None
 
 
+def _loop_state_repair(ops_base, ev):
+    """The repair dots.py names for a held loop state, built from the state path under ops_base; None when the
+    event's dot or track is not a plain token."""
+    dot, track = str(ev.get("dot") or ""), str(ev.get("track") or "")
+    if not TOKEN_RE.fullmatch(dot) or not TOKEN_RE.fullmatch(track):
+        return None
+    path = os.path.join(ops_base, "loops", dot, f"{track}.state.json")
+    kept = sorted(glob.glob(glob.escape(path) + ".unreadable-*"))
+    if not kept:
+        return f"repair {path} (or delete it to restart the track empty)"
+    return f"repair {kept[-1]} and move it back to {path} (or delete it to restart the track empty)"
+
+
 def _wgpt_command_processes(pid):
     """(names, error): the processes under the daemon pid that still run. Only a direct child of the daemon named
     as its tunnel helper is left out, with its subtree; a helper name deeper down is a command like any other.
@@ -2291,8 +2305,7 @@ def _run_once_locked(cfg, pilot_dir):
     wake_cmd = base_sentinel + ["--kind", "wake", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--age", "{age}"]
     fill_cmd = base_sentinel + ["--kind", "fill", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
     idle_cmd = base_sentinel + ["--kind", "idle", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
-    # {track} is "none" on a held-mail notify and the track on a circuit-open one; dots.py gives no {why} to mail.
-    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--track", "{track}", "--age", "{age}"]
+    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--why", "{why}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
 
     watch_state = os.path.join(pilot_dir, "watch-state.json")
     watch_out = ""
@@ -2439,20 +2452,27 @@ def _run_once_locked(cfg, pilot_dir):
 
     # Notify on circuit open / blocked tracks or WATCH_NOTIFY
     for ev in notify_events:
-        track = ev.get("track")
-        if track and track != "none" and ev.get("id") in (None, "none"):
+        why, track = ev.get("why"), ev.get("track")
+        if why == "LOOP_CIRCUIT_OPEN":
             # dots.py watch rings once per opening: the track stopped itself and waits for a person
             blocks = next((lt.get("consecutive_blocks") for lt in loop_tracks
                            if isinstance(lt, dict) and lt.get("track") == track), None)
-            nkey = f"notify:{ev.get('dot')}:circuit:{track}"
-            title = f"LOOP_CIRCUIT_OPEN {ev.get('dot')}/{track}"
+            nkey = f"notify:{ev.get('dot')}:{why}:{track}"
+            title = f"{why} {ev.get('dot')}/{track}"
             line = (f"loop track {track} stopped itself after {blocks if blocks is not None else 'repeated'} consecutive "
                     f"blocks; review its blocked items, then run: "
-                    + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume", str(ev.get("dot")), track]))
+                    + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume",
+                                                                             str(ev.get("dot")), str(track)]))
+        elif why == "LOOP_STATE_UNREADABLE":
+            # a held state stops the track until a person repairs it. {task} carries the repair, but dots.py cuts
+            # placeholders at 200 characters, so the paths are read from this pilot's own ops base when it can.
+            nkey = f"notify:{ev.get('dot')}:{why}:{track}"
+            title = f"{why} {ev.get('dot')}/{track}"
+            line = f"loop track {track} is held because its state cannot be read; {_loop_state_repair(ops_base, ev) or ev.get('task')}"
         else:
-            nkey = f"notify:{ev.get('dot')}:{ev.get('id') or ev.get('why')}"
+            nkey = f"notify:{ev.get('dot')}:{ev.get('id') or why}"
             title = f"WATCH_NOTIFY {ev.get('dot')}"
-            line = f"agent={ev.get('agent')} id={ev.get('id')} why={ev.get('why')}"
+            line = f"agent={ev.get('agent')} id={ev.get('id')} why={why}"
         if not _cooldown_active(ledger["notify_cooldowns"], nkey, cooldown_min, current=current):
             ok_n, _ = _send_notification(cfg, title, line)
             if ok_n:
