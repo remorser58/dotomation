@@ -31,6 +31,7 @@ from unittest import mock
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS_DIR)
 import dots_pilot as dp
+import dots as dots_tool  # argv_for: how dots.py watch fills the pilot's hook templates
 
 
 def run_pilot(args, pilot_dir, env_extra=None, stdin_text=None):
@@ -1305,6 +1306,40 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(_lines(restarts), ["restart"])
         self.assertEqual(_lines(notes), [])
 
+    def test_re_apply_keeps_the_role_and_context_the_owner_applied_and_leaves_owner_text_alone(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        wcfg = os.path.join(data_dir, "config.json")
+        coord = json.loads(run_pilot(["wgpt-instructions", "render", "--json", "--role", "coordinator"],
+                                     self.pilot_dir).stdout)["text"]
+        self.assertIn("| role=coordinator |", coord)
+        applied = coord.rsplit("\nContext: ", 1)[0] + "\nContext: Dot=DOT-A | OpsBase=/srv/ops"   # no Project
+        older = applied.replace("pin=93982d9f", "pin=0159023e")
+        self.assertNotEqual(older, applied)
+        for text in (older, applied.replace("Dot=DOT-A", "Dot=DOT-B"), "the owner's own rules"):
+            _write_json(wcfg, {"mcp": {"instructions": text}})
+            pathlib.Path(served).write_text(text, encoding="utf-8")
+            for _ in range(2):
+                out = run_pilot(["once"], self.pilot_dir)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            want = applied if text == older else text   # another dot's render and owner text stay as they are
+            self.assertEqual(_read_json(wcfg)["mcp"]["instructions"], want)
+            self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), want)
+        self.assertEqual(_lines(restarts), ["restart"])
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), told[0])
+        self.assertIn(f"wgpt-instructions apply --config {wcfg}", told[0])
+
+    def test_re_apply_fills_an_empty_config_with_this_pilots_render(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("", "", reapply=True)
+        render = json.loads(run_pilot(["wgpt-instructions", "render", "--json"], self.pilot_dir).stdout)["text"]
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(_read_json(os.path.join(data_dir, "config.json"))["mcp"]["instructions"], render)
+        self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), render)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(_lines(notes), [])
+
     def test_stale_instructions_that_cannot_be_rewritten_are_told_once(self):
         data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
         _render, before_bytes = self._older_render(data_dir, served)
@@ -1399,6 +1434,33 @@ class DotsPilotTests(unittest.TestCase):
             doc = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
             self.assertEqual({c["check"]: c["ok"] for c in doc["checks"]}["wgpt_terminal"], heal)
 
+    def test_daemon_process_tree_fails_closed_and_exempts_only_its_direct_helpers(self):
+        argvs = []
+
+        def ps_says(stdout):
+            done = subprocess.CompletedProcess(["ps"], 0, stdout, "")
+            with mock.patch.object(dp.subprocess, "run", return_value=done) as run:
+                result = dp._wgpt_command_processes(100)
+            argvs.append(run.call_args[0][0])
+            return result
+
+        # one column (the procps personality caveat), or rows without the daemon's own: unreadable, so busy
+        for out in ("100\n200\n300\n", "", "  200   100 S    /bin/cat\n"):
+            names, err = ps_says(out)
+            self.assertIsNone(names, out)
+            self.assertIn("no row for daemon pid 100", err)
+        tree = ("    1     0 Ss   /sbin/launchd\n"
+                "  100     1 S    /usr/bin/node\n"
+                "  200   100 S    /opt/wgpt/tc/tunnel-client\n"   # the daemon's helper: left out
+                "  201   200 S    /bin/sh\n"                      # the helper's own child: left out with it
+                "  300   100 S    /bin/bash\n"                    # a command shell
+                "  301   300 S    /usr/local/bin/cloudflared\n"   # helper-named, deeper down: a command
+                "  302   300 Z    (git)\n")                       # zombie: nothing runs
+        self.assertEqual(ps_says(tree), (["bash", "cloudflared"], None))
+        self.assertEqual(ps_says(tree.replace("  300   100 S    /bin/bash\n", "")), ([], None))
+        # one column each, so no ps personality can merge them into one header-less field
+        self.assertEqual({tuple(a) for a in argvs}, {("ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm=")})
+
     # -- inventory 1 and 3: a changed dots.py stops the pilot ---------------------------------------------------
 
     def test_changed_dots_py_stops_ticks_with_one_notice_naming_the_re_pin_that_restores_them(self):
@@ -1467,6 +1529,41 @@ class DotsPilotTests(unittest.TestCase):
         self.assertIn("PILOT_CHAT [PILOT_WAKE dot=DOT-A project=p] reasons=LOOP_IDLE", buf.getvalue())
         self.assertIn("PILOT_TICK dot=DOT-A wakes=1", buf.getvalue())
         self.assertEqual(pathlib.Path(qpath).read_text(encoding="utf-8"), "")
+
+    def test_each_circuit_open_track_reaches_a_person_with_its_track_and_resume_command(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg = dict(_read_json(os.path.join(self.pilot_dir, "config.json")), dots_monitor_py=None,
+                   notify={"mode": "command", "command": _append_cmd(notes)})
+        real_run_dots = dp._run_dots
+
+        def watch_rings_two_circuits(dots_py, ops_base, args, **kw):
+            if args[0] != "watch":
+                return real_run_dots(dots_py, ops_base, args, **kw)
+            notify = json.loads(args[args.index("--notify-cmd") + 1])
+            # the values dots.py watch gives a held-mail notify: every placeholder of the template must be among them
+            _, missing = dots_tool.argv_for(notify, {"project": "p", "agent": "lead", "id": "m1", "dot": "DOT-A",
+                                                     "age": 9, "lanes": "lead", "track": "none"})
+            self.assertIsNone(missing)
+            env = dict(os.environ, **kw["env_extra"])
+            for track in ("research", "authoring"):   # the values watch_loop_circuits rings with
+                argv, missing = dots_tool.argv_for(notify, {
+                    "project": "p", "agent": "none", "id": "none", "dot": "DOT-A", "age": 5, "task": f"loop:{track}",
+                    "state": "circuit_open", "why": "LOOP_CIRCUIT_OPEN", "lanes": track, "track": track})
+                self.assertIsNone(missing)
+                self.assertEqual(subprocess.run(argv, env=env, capture_output=True, timeout=60).returncode, 0)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(dp, "_run_dots", side_effect=watch_rings_two_circuits), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dp._run_once_locked(cfg, self.pilot_dir), 0)
+        told = _lines(notes)
+        self.assertEqual(len(told), 2, told)
+        for line, track in zip(told, ("research", "authoring")):
+            self.assertTrue(line.startswith(f"[LOOP_CIRCUIT_OPEN DOT-A/{track}] "), line)
+            self.assertIn(f"loop resume DOT-A {track}", line)
 
     def test_run_survives_a_crashed_tick_and_reads_a_re_pinned_config_on_the_next(self):
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],

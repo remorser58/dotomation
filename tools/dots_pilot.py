@@ -1553,23 +1553,34 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
 
 
 def _wgpt_command_processes(pid):
-    """(names, error): the processes under the daemon pid that still run, the subtree of its tunnel helper left out."""
+    """(names, error): the processes under the daemon pid that still run. Only a direct child of the daemon named
+    as its tunnel helper is left out, with its subtree; a helper name deeper down is a command like any other.
+    Output that does not show the daemon's own row is unreadable, never idle."""
     try:
-        proc = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,comm="], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
+        proc = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm="],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"ps {exc.__class__.__name__}"
     if proc.returncode != 0:
         return None, f"ps exit={proc.returncode}"
-    children = {}
+    children, own_row = {}, False
     for line in proc.stdout.splitlines():
         parts = line.split(None, 3)
-        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and not parts[2].startswith("Z"):
+        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        if int(parts[0]) == pid:
+            own_row = True
+        if not parts[2].startswith("Z"):
             children.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[3].strip())))
-    names, todo, seen = [], [pid], {pid}
+    if not own_row:
+        return None, f"ps output has no row for daemon pid {pid}"
+    direct = [(child, name) for child, name in children.get(pid, []) if name not in WGPT_DAEMON_HELPERS]
+    names = [_clean_oneline(name) for _, name in direct]
+    todo = [child for child, _ in direct]
+    seen = {pid, *todo}
     while todo:
         for child, name in children.get(todo.pop(), []):
-            if name in WGPT_DAEMON_HELPERS or child in seen:
+            if child in seen:
                 continue
             seen.add(child)
             names.append(_clean_oneline(name))
@@ -1696,7 +1707,7 @@ def _wgpt_sync_instructions(cfg, ledger, pilot_dir, dot, cooldown_min, current=N
         return
     dh = _daemon_health_cfg(cfg)
     if dh.get("data_dir") and dh.get("reapply_instructions", True) is not False:
-        _wgpt_reapply_instructions(cfg, ledger, data_dir, dot, cooldown_min, current)
+        _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_min, current)
     file_text, served = _wgpt_standing_state(data_dir, rt)
     if served is not None and served == file_text:
         ledger.pop("instructions_pending", None)
@@ -2280,7 +2291,8 @@ def _run_once_locked(cfg, pilot_dir):
     wake_cmd = base_sentinel + ["--kind", "wake", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--age", "{age}"]
     fill_cmd = base_sentinel + ["--kind", "fill", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
     idle_cmd = base_sentinel + ["--kind", "idle", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
-    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--age", "{age}"]
+    # {track} is "none" on a held-mail notify and the track on a circuit-open one; dots.py gives no {why} to mail.
+    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--track", "{track}", "--age", "{age}"]
 
     watch_state = os.path.join(pilot_dir, "watch-state.json")
     watch_out = ""
@@ -2427,9 +2439,22 @@ def _run_once_locked(cfg, pilot_dir):
 
     # Notify on circuit open / blocked tracks or WATCH_NOTIFY
     for ev in notify_events:
-        nkey = f"notify:{ev.get('dot')}:{ev.get('id') or ev.get('why')}"
+        track = ev.get("track")
+        if track and track != "none" and ev.get("id") in (None, "none"):
+            # dots.py watch rings once per opening: the track stopped itself and waits for a person
+            blocks = next((lt.get("consecutive_blocks") for lt in loop_tracks
+                           if isinstance(lt, dict) and lt.get("track") == track), None)
+            nkey = f"notify:{ev.get('dot')}:circuit:{track}"
+            title = f"LOOP_CIRCUIT_OPEN {ev.get('dot')}/{track}"
+            line = (f"loop track {track} stopped itself after {blocks if blocks is not None else 'repeated'} consecutive "
+                    f"blocks; review its blocked items, then run: "
+                    + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume", str(ev.get("dot")), track]))
+        else:
+            nkey = f"notify:{ev.get('dot')}:{ev.get('id') or ev.get('why')}"
+            title = f"WATCH_NOTIFY {ev.get('dot')}"
+            line = f"agent={ev.get('agent')} id={ev.get('id')} why={ev.get('why')}"
         if not _cooldown_active(ledger["notify_cooldowns"], nkey, cooldown_min, current=current):
-            ok_n, _ = _send_notification(cfg, f"WATCH_NOTIFY {ev.get('dot')}", f"agent={ev.get('agent')} id={ev.get('id')} why={ev.get('why')}")
+            ok_n, _ = _send_notification(cfg, title, line)
             if ok_n:
                 ledger["notify_cooldowns"][nkey] = _now_iso()
 
@@ -2991,25 +3016,66 @@ def _wgpt_instructions_payload(doc, text):
     return json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
 
 
-def _wgpt_reapply_instructions(cfg, ledger, data_dir, dot, cooldown_min, current=None):
-    """Put the standing instructions this pilot renders now (its dot, project, ops_base and pinned dots.py, as
-    `wgpt-instructions render`/`check` do) back into the daemon's config.json when they differ: the daemon's own
-    settings save writes old text back, and a dotomation update changes the rules or pin, and in both cases the
-    daemon serves exactly what the file holds. Written through the `apply` path (backup, other keys untouched),
-    at most once per expected sha per cooldown; the restart that loads it is _wgpt_sync_instructions'."""
+_HARNESS_HEADER_RE = re.compile(r"^\[DOTOMATION STANDBY HARNESS \|[^\]\n]*\| role=([A-Za-z0-9_-]+)[ |\]]")
+
+
+def _wgpt_applied_render(text):
+    """The render arguments the text in config.json was applied with: (role, {dot, project, ops_base}) from its
+    header and Context line, or None when it is not a dotomation render."""
+    m = _HARNESS_HEADER_RE.match(text)
+    if not m:
+        return None
+    ctx = {}
+    for line in text.splitlines():
+        if line.startswith("Context: "):
+            for part in line[len("Context: "):].split(" | "):
+                key, sep, val = part.partition("=")
+                if sep:
+                    ctx[key.strip()] = val.strip()
+    return m.group(1), {"dot": ctx.get("Dot"), "project": ctx.get("Project"), "ops_base": ctx.get("OpsBase")}
+
+
+def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_min, current=None):
+    """Put the standing instructions back into the daemon's config.json when the pinned dots.py now renders them
+    differently: the daemon's own settings save writes old text back, and a dotomation update changes the rules
+    or pin, and in both cases the daemon serves exactly what the file holds. A dotomation render is re-rendered
+    with the role, Dot, Project and OpsBase it was applied with (left alone when that Dot is another dot's); an
+    empty file gets this pilot's own render; other text is the owner's and is never overwritten unattended, a
+    person is told once which apply puts the rendered text there. Written through the `apply` path (backup,
+    other keys untouched), at most once per expected sha per cooldown; the restart that loads it is
+    _wgpt_sync_instructions'."""
     cfg_path = os.path.join(data_dir, "config.json")
-    try:
-        expected, sha = _build_wgpt_instructions(dot=dot, project=cfg.get("project"), ops_base=cfg.get("ops_base"),
-                                                 dots_py=cfg.get("dots_py"), expected_sha256=cfg.get("dots_sha256"),
-                                                 require_pinned=True)
-    except ValueError as exc:
-        print(f"PILOT_INSTRUCTIONS dot={dot} state=render_failed detail={_clean_oneline(_redact_text(str(exc)))}", flush=True)
-        return
     try:
         if os.path.islink(cfg_path):
             raise OSError(f"{cfg_path} is a symlink")
         doc = _wgpt_read_config(cfg_path)
-        if str((doc.get("mcp") or {}).get("instructions") or "") == expected:
+    except (OSError, ValueError, RecursionError) as exc:
+        doc, read_err = None, exc
+    current_text = str(((doc or {}).get("mcp") or {}).get("instructions") or "")
+    applied = _wgpt_applied_render(current_text.strip())
+    if doc is not None and current_text.strip() and applied is None:
+        print(f"PILOT_INSTRUCTIONS dot={dot} state=owner_text", flush=True)
+        _notify_once(cfg, ledger, f"instructions_owner:{dot}", f"INSTRUCTIONS_OWNER_TEXT {dot}",
+                     f"{cfg_path} holds standing instructions dotomation did not render, so they stay; to use "
+                     "dotomation's, run: " + shlex.join(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir,
+                                                         "wgpt-instructions", "apply", "--config", cfg_path]),
+                     cooldown_min, current)
+        return
+    role, ctx = applied if applied else ("worker", {"dot": dot, "project": cfg.get("project"),
+                                                    "ops_base": cfg.get("ops_base")})
+    if ctx["dot"] and ctx["dot"] != dot:
+        return  # another dot's text: doctor reports it, and it is not this pilot's to change
+    try:
+        expected, sha = _build_wgpt_instructions(dot=ctx["dot"], project=ctx["project"], ops_base=ctx["ops_base"],
+                                                 role=role, dots_py=cfg.get("dots_py"),
+                                                 expected_sha256=cfg.get("dots_sha256"), require_pinned=True)
+    except ValueError as exc:
+        print(f"PILOT_INSTRUCTIONS dot={dot} state=render_failed detail={_clean_oneline(_redact_text(str(exc)))}", flush=True)
+        return
+    try:
+        if doc is None:
+            raise read_err
+        if current_text == expected:
             return
         rec = ledger.get("instructions_applied") if isinstance(ledger.get("instructions_applied"), dict) else {}
         if rec.get("sha") == sha and _cooldown_active(rec, "t", cooldown_min, current=current):
