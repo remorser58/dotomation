@@ -6189,6 +6189,35 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
 
+    def test_step_3_acks_the_profile_step_1_received_when_the_role_changes_after_the_send(self):
+        # [r2-8] The owner pins the reviewer role after the doorbell went out: step 1 hands the root the reviewer
+        # profile, and step 3 as written acknowledges that profile, so the one result lands.
+        self.start_hub(["--require-astra-ack"])
+        sent = cli_run(["send", "probe-role", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                        "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        res = json.loads(sent.stdout)
+        mid = res["message"]["id"]
+        commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
+        pinned = cli_run(["contract", "set", "probe-role", "--astra-role", "reviewer", "--state-dir", self.state_dir],
+                         self.state_dir)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+
+        def run_step(cmd):
+            argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
+                    for a in shlex.split(cmd)]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+        reg = run_step(commands[1])
+        self.assertEqual(reg.returncode, 0, reg.stderr)
+        rep = run_step(commands[3])
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        inbox = cli_run(["inbox", "probe-role", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        replies = [m for m in json.loads(inbox.stdout)["messages"] if m["re_id"] == mid]
+        self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
+
     def test_the_read_only_mark_reaches_the_hub_from_the_cli_and_from_mcp(self):
         self.start_hub()
         cli = cli_run(["send", "probe-cli", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",

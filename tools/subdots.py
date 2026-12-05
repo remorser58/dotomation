@@ -2957,13 +2957,11 @@ class HubCore:
                 "--brief` and hands that brief to the session."
             )
         # Step 3 carries what the hub's gates ask of that reply, so it lands as written: a readback when the message
-        # needs one, and the profile sha when an Astra ack is required (callers hold the ledger lock).
+        # needs one, and, when an Astra ack is required, an ack of the profile step 1 handed this session (the role
+        # may change between this send and step 1). Callers hold the ledger lock.
         rb_arg = " --readback \"<one line: what you did>\"" if msg.get("require_readback") else ""
         contract = self._get_contract_locked(self.ledger._conn, agent)
-        sha_arg = ""
-        if self._astra_ack_required(contract):
-            ag_raw = self.ledger._conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent,)).fetchone()
-            sha_arg = f" --profile-sha {self._agent_astra_bundle(dict(ag_raw) if ag_raw else None, contract)['sha256']}"
+        sha_arg = " --ack-profile" if self._astra_ack_required(contract) else ""
         lines += [
             f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}` (its output "
             f"shows {mid} and the task; CLAIM_TAKEN means the item is taken: if your own earlier step 1 took it, go "
@@ -10980,14 +10978,7 @@ def session_cache_path(state_dir: str, agent_id: str, explicit_path: Optional[st
     return os.path.join(sess_dir, f"{agent_id}.json")
 
 
-def load_agent_session(
-    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: Optional[int], session_token: Optional[str]
-) -> Tuple[int, str]:
-    agent_id = validate_token("agent_id", agent_id)
-    if epoch is not None and session_token is not None:
-        if isinstance(epoch, bool):
-            raise ValueError("epoch must be an integer")
-        return int(epoch), session_token
+def _read_agent_session_doc(state_dir: str, agent_id: str, explicit_path: Optional[str]) -> Dict[str, Any]:
     path = session_cache_path(state_dir, agent_id, explicit_path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -11022,14 +11013,46 @@ def load_agent_session(
     doc = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("invalid session cache format")
+    return doc
+
+
+def load_agent_session(
+    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: Optional[int], session_token: Optional[str]
+) -> Tuple[int, str]:
+    agent_id = validate_token("agent_id", agent_id)
+    if epoch is not None and session_token is not None:
+        if isinstance(epoch, bool):
+            raise ValueError("epoch must be an integer")
+        return int(epoch), session_token
+    doc = _read_agent_session_doc(state_dir, agent_id, explicit_path)
     return int(doc["epoch"]), str(doc["session_token"])
 
 
-def save_agent_session(state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int, session_token: str) -> None:
+def load_agent_session_profile(state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int) -> str:
+    """The Astra profile sha this agent's session received when it registered or resumed at `epoch`."""
+    agent_id = validate_token("agent_id", agent_id)
+    doc = _read_agent_session_doc(state_dir, agent_id, explicit_path)
+    sha = doc.get("profile_sha")
+    if int(doc.get("epoch") or 0) != int(epoch) or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{8,64}", sha):
+        raise HubError(
+            "NO_SESSION_PROFILE",
+            f"no Astra profile recorded for {agent_id}'s session at epoch {epoch}; run `agent register` again or "
+            "pass --profile-sha",
+        )
+    return sha
+
+
+def save_agent_session(
+    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int, session_token: str,
+    profile_sha: Optional[str] = None,
+) -> None:
     path = session_cache_path(state_dir, agent_id, explicit_path)
+    doc: Dict[str, Any] = {"agent_id": agent_id, "epoch": epoch, "session_token": session_token}
+    if profile_sha:
+        doc["profile_sha"] = profile_sha
     write_private_atomic(
         path,
-        json.dumps({"agent_id": agent_id, "epoch": epoch, "session_token": session_token}) + "\n",
+        json.dumps(doc) + "\n",
         enforce_parent_dir=(explicit_path is None),
         allow_sticky_parent=(explicit_path is not None),
     )
@@ -11413,7 +11436,8 @@ def cmd_agent_register(a: argparse.Namespace) -> int:
             "claim": a.claim,
         },
     )
-    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"])
+    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"],
+                       profile_sha=(res.get("astra_profile") or {}).get("sha256"))
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11439,7 +11463,8 @@ def cmd_agent_resume(a: argparse.Namespace) -> int:
             "lease_ttl_s": a.lease_ttl,
         },
     )
-    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"])
+    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"],
+                       profile_sha=(res.get("astra_profile") or {}).get("sha256"))
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11530,6 +11555,9 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         reply_payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         reply_payload["profile_sha"] = a.profile_sha
+    elif getattr(a, "ack_profile", False):
+        # The profile this session received at register/resume: the one the hub asks it to acknowledge.
+        reply_payload["profile_sha"] = load_agent_session_profile(state_dir, a.agent, a.session_file, epoch)
     res, hub_url = agent_http_post(state_dir, hub_url, "/agent/reply", reply_payload)
     reply_id = res["reply"]["id"]
     waits = a.kind in REPLY_WAITS and not a.no_wait
@@ -14322,6 +14350,8 @@ def build_parser() -> argparse.ArgumentParser:
     arp.add_argument("--ack", action="append", default=[])
     arp.add_argument("--readback")
     arp.add_argument("--profile-sha")
+    arp.add_argument("--ack-profile", action="store_true",
+                     help="acknowledge the Astra profile this session received at register/resume")
     arp.add_argument("--no-wait", action="store_true")
     arp.add_argument("--timeout", type=float, default=3300.0)
     arp.add_argument("--chunk", type=float, default=20.0)
