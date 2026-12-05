@@ -5831,6 +5831,59 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         replies = [m for m in core.local_inbox("probe-p")["messages"] if m["re_id"] == mid]
         self.assertEqual(len(replies), 1)
 
+    def test_new_work_for_an_agent_whose_session_completed_is_taken_by_the_one_claimant(self):
+        # [r2-2] A send to a completed agent renews its lease for the new work. No session holds it, so the doorbell
+        # goes out, and the one session that runs step 1 takes the item and answers it once.
+        reg = self.register("done-a", lease_ttl_s=60.0)
+        self.core.agent_step({
+            "agent_id": "done-a", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "state": "done", "task": "T0", "note": "ok", "evidence": "ok",
+            "goal": "g", "doing": "d", "next_step": "n",
+        })
+        self.assertEqual(self.core.local_agent_status("done-a")["agent"]["state"], "completed")
+        self.now += 600.0
+        sent = self.send("done-a", "A-2", request_id="req-done-a")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertEqual(sent["session"], "lapsed")
+        self.assertTrue(sent["assignment"])
+        self.assertEqual([u["id"] for u in self.core.local_brief()["unassigned"]], [mid])
+        claimed = self.register("done-a", project=project, claim=mid)
+        self.assertEqual(claimed["claimed"], mid)
+        self.assertEqual([m["id"] for m in claimed["messages"] + self.poll("done-a", claimed)], [mid])
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+        self.core.agent_reply({
+            "agent_id": "done-a", "epoch": claimed["epoch"], "session_token": claimed["session_token"],
+            "kind": "result", "task": "A-2", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("done-a")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_new_work_right_after_a_session_completed_gets_a_doorbell_only_once_it_can_be_claimed(self):
+        # [r2-2] Right after `step done` the session's own contact still holds the agent id, so the send rings no
+        # doorbell (a claim would be refused now). Once that contact runs out, the watchdog's doorbell is claimed at
+        # once and answered once.
+        reg = self.register("done-b", lease_ttl_s=60.0)
+        self.core.agent_step({
+            "agent_id": "done-b", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "state": "done", "task": "T0", "note": "ok", "evidence": "ok",
+            "goal": "g", "doing": "d", "next_step": "n",
+        })
+        self.now += 1.0
+        sent = self.send("done-b", "B-2")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertEqual((sent["session"], sent["assignment"]), ("live", None))
+        self.now += 61.0
+        self.core.watchdog_tick()
+        self.assertEqual([u["id"] for u in self.core.local_brief()["unassigned"]], [mid])
+        claimed = self.register("done-b", project=project, claim=mid)
+        self.assertEqual([m["id"] for m in claimed["messages"] + self.poll("done-b", claimed)], [mid])
+        self.core.agent_reply({
+            "agent_id": "done-b", "epoch": claimed["epoch"], "session_token": claimed["session_token"],
+            "kind": "result", "task": "B-2", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("done-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
     def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
         self.register("owner-a")
         self.register("lapsed-b", lease_ttl_s=1.0)

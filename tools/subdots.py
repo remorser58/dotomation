@@ -2837,7 +2837,10 @@ class HubCore:
 
     def _session_state(self, row: Optional[Dict[str, Any]], now_ts: float) -> str:
         """What holds this agent id now: none (no hub session ever registered it), paused (the owner paused it),
-        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease)."""
+        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease).
+        Live needs the session's own contact: a send renews the lease of an ended or lapsed agent for its wake path
+        without touching last_seen_at, and that renewal alone holds nothing. Every session write leaves its lease
+        within max(lease_ttl_s, 15 s) of its last_seen_at outside a wait."""
         if row is None:
             return "none"
         if row["state"] == "paused":
@@ -2845,7 +2848,8 @@ class HubCore:
         if int(row["active_poll_count"] or 0) > 0:
             return "listening"
         if row["state"] in ("stalled", "dead", "disconnected", "completed", "hibernating", "rollover_ready") \
-                or float(row["lease_expires_at"]) < now_ts:
+                or float(row["lease_expires_at"]) < now_ts \
+                or float(row["last_seen_at"]) + max(float(row["lease_ttl_s"]), 15.0) < now_ts:
             return "lapsed"
         return "live"
 
@@ -7497,7 +7501,9 @@ class HubCore:
                 )
                 msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
 
-            session = self._session_state(wake_agent_row, now_ts)
+            # Read the session from the row as this send left it, the same row the claim check and the watchdog read.
+            now_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            session = self._session_state(dict(now_row) if now_row is not None else None, now_ts)
             idle_owners = self._assignable_locked(conn, dot, agent_id, now_ts)
             unassigned = (
                 kind in MAIN_WORK_KINDS
