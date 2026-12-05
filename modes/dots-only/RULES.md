@@ -1,4 +1,4 @@
-# Mode 1: `dots-only` Rules (`v1.5`)
+# Mode 1: `dots-only` Rules (`v1.6`)
 
 이 문서는 **1번 모드 (`dots-only`)** 전용 운영 규칙이다. 로컬 세션 쿼터를 전혀 쓰지 않고 **Dots 자체 쿼터만으로** 작업할 때 적용한다.
 

@@ -127,7 +127,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")

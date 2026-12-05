@@ -1,4 +1,4 @@
-# Mode 2: `sub-dots` (역방향 `web-gpt-agent` 직결 스티어링 + 강제 하네스 `v1.5`)
+# Mode 2: `sub-dots` (역방향 `web-gpt-agent` 직결 스티어링 + 강제 하네스 `v1.6`)
 
 **2번 모드 (`sub-dots`)** 는 원래 구조(`ChatGPT Web -> web-gpt-agent -> 내 로컬 맥 도구`)를 **정반대 방향**으로 뒤집어, **내 로컬 메인 세션 -> 로컬 역방향 브릿지 허브(`tools/subdots.py`) -> Dots 내부 서브에이전트**로 직접 연결합니다.
 
@@ -6,7 +6,7 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ---
 
-## 아키텍처 (Enforced & Immortal Reverse Bridge v1.5)
+## 아키텍처 (Enforced & Immortal Reverse Bridge v1.6)
 
 ```text
 +---------------------------+        Unix Socket (0600)         +----------------------------------+
@@ -35,7 +35,7 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ### 6계층 강제 · 역할 격리 · 장수 · 맥락 유지 메커니즘
 
-1. **Astra v2 서브에이전트 프롬프트 강제 하네스 (`omp-superkit@93982d9f` 동기화, v1.5):**
+1. **Astra v2 서브에이전트 프롬프트 강제 하네스 (`omp-superkit@93982d9f` 동기화, v1.6):**
    - **역할별 컴파일 및 다중 경로 자동 주입:** `subdots.py`와 `dots.py`가 동일한 `astra_profile_bundle(role, mode)` (`worker` xhigh, `reviewer` xhigh read-only, `coordinator` ultra)를 내장합니다.
      - Reverse MCP `initialize.instructions` (스코프 토큰 `/a/<agent_token>/mcp`에서는 오너 계약/등록 역할에 맞춤 자동 바인딩)
      - `agent register` / `agent resume` / `provision --brief` 자동 첨부 및 매 `capsule_every_n`회마다 `[CONTEXT_CAPSULE]` 내 `ASTRA_PROFILE:` 콤팩트 앵커 재주입
