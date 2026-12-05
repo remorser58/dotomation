@@ -87,6 +87,15 @@ Owner side (the dot root is not trusted):
 Self-driving multi-track loops (Mode 1 `dots-only`, zero external session):
   dots.py loop <init|enqueue|claim|progress|complete|block|pause|resume|status> ...
 
+Dot account usage (read only):
+  dots.py dot-usage [--dot ID]... [--json]
+      Reads each dot's https://chatgpt.com/settings/usage through the Aside profile signed in to its
+      account (the same profile check as dot-rules) and prints one line per dot: DOT_LIMIT when a
+      Codex/Work plan limit is at 0% with no credits, DOT_USAGE ok otherwise, or DOT_USAGE unreadable
+      with the one action when the page cannot be read. Whether a used-up limit keeps a dot from
+      summoning a subagent is not established. It never clicks anything: no credit purchase, reset or
+      account switch.
+
 Setup (once per machine; idempotent, adds only):
   dots.py init [--mode 1|dots-only|2|sub-dots] [--base DIR] [--dot ID]... [--project ID=MAIN]...
       [--host LABEL=PURPOSE]... [--wake-cmd ARGV-JSON] [--notify-cmd ARGV-JSON] [--yes]
@@ -109,7 +118,7 @@ import sys
 if __name__ == "__main__" and sys.path:
     del sys.path[0]
 
-import argparse, contextlib, datetime, fcntl, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, signal, socket, stat, subprocess, time, types
+import argparse, contextlib, datetime, fcntl, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, shutil, signal, socket, stat, subprocess, time, types
 import ast
 import tempfile
 import urllib.error
@@ -117,9 +126,9 @@ import urllib.parse
 import urllib.request
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -137,6 +146,576 @@ _ASTRA_REVIEWER_HINTS = (
 _ASTRA_COORDINATOR_HINTS = (
     "조율", "코디네이터", "오케스트레이터", "총괄",
 )
+
+# The owner's assignment rule, one source for every surface a Dots root reads: the dot's own custom
+# instructions (`dots.py dot-rules`), the Web GPT Agent standing instructions (rule 7) and the subdots
+# doorbell. Kept byte-identical in tools/subdots.py, like astra_profile_bundle.
+DOT_ASSIGNMENT_RULE = (
+    "Assignment (owner's rule): Work the owner's main session sends through the subdots Hub or queues with "
+    "`dots.py loop` (task or steer, even a single item) is already assigned to this dot. Assign it at once "
+    "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
+    "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
+    "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
+    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
+    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
+    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
+    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "deletion, spending."
+)
+DOT_RULES_BEGIN = "<!-- dotomation:assignment-rule BEGIN"
+DOT_RULES_END = "<!-- dotomation:assignment-rule END -->"
+
+
+def dot_rules_block() -> Dict[str, Any]:
+    """The marked block that goes into a dot's own custom instructions. Its sha covers the rule text and the
+    pin, so a changed rule or pin reads as out of date and is replaced in place."""
+    sha = hashlib.sha256(f"{ASTRA_SOURCE_PIN}\n{DOT_ASSIGNMENT_RULE}".encode("utf-8")).hexdigest()[:16]
+    text = "\n".join([
+        f"{DOT_RULES_BEGIN} pin={ASTRA_SOURCE_PIN} sha={sha} -->",
+        f"# Dotomation assignment rule (managed by dotomation; edits inside this block are replaced)",
+        DOT_ASSIGNMENT_RULE,
+        DOT_RULES_END,
+    ])
+    return {"pin": ASTRA_SOURCE_PIN, "sha256": sha, "text": text}
+
+
+def merge_dot_rules(current: str) -> Tuple[str, str]:
+    """Put the current rule block into a dot's instructions. Returns (new_text, action): `unchanged` when the
+    same block is already there, `updated` when an older block was replaced in place, `added` when none was
+    there. Everything outside the block is kept byte for byte. More than one block is a conflict (ValueError)."""
+    block = dot_rules_block()["text"]
+    begins = [m.start() for m in re.finditer(re.escape(DOT_RULES_BEGIN), current)]
+    ends = [m.start() for m in re.finditer(re.escape(DOT_RULES_END), current)]
+    if len(begins) > 1 or len(ends) > 1 or len(begins) != len(ends):
+        raise ValueError("the instructions hold more than one or an unterminated dotomation rule block")
+    if begins:
+        start, end = begins[0], ends[0] + len(DOT_RULES_END)
+        if end <= start:
+            raise ValueError("the dotomation rule block's end marker comes before its start")
+        if current[start:end] == block:
+            return current, "unchanged"
+        return current[:start] + block + current[end:], "updated"
+    sep = "" if not current else ("\n" if current.endswith("\n") else "\n\n")
+    return current + sep + block + "\n", "added"
+
+
+# The dot's own custom instructions have no API: ChatGPT edits them at Settings > Personalization (the dot custom
+# instructions field). The automatic route is a browser already signed in to the dot's account, driven through the
+# Aside CLI (`aside repl --profile`). dots.json gives each dot its chat link (`url`) and optionally the Aside profile
+# (`aside_profile`). A profile is read further or written only after its pages show it is signed in to that dot's
+# account (the dot's id is its account's id), so a profile signed in to another account is never touched; the block
+# text never comes from dots.json.
+DOT_URL = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+                     r"(?:~[0-9a-f]{8,64})?\Z")
+ASIDE_PROFILE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+DOT_HOME_URL = "https://chatgpt.com/"
+DOT_SETTINGS_URL = "https://chatgpt.com/settings/personalization?instructions=dot"
+DOT_USAGE_URL = "https://chatgpt.com/settings/usage"
+DOT_SAVE_LABELS = ("저장", "Save", "保存", "儲存", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva", "Сохранить")
+DOT_RULES_FINE = ("unchanged", "added", "updated")
+ASIDE_TIMEOUT = 150
+
+_DOT_JS_FIELD = r'''
+async function dotField(t) {
+  // The single instructions field, once the page is loaded and its value has stayed the same for 1.5 s (5 s
+  // when it is empty, so a field whose saved text arrives late is not taken for an empty one).
+  let last = null, same = 0;
+  for (let i = 0; i < 100; i++) {
+    const s = await t.evaluate(() => {
+      const ta = document.querySelectorAll("textarea");
+      return [ta.length, ta.length === 1 ? ta[0].value : null, ta.length === 1 ? ta[0].maxLength : -1, document.readyState];
+    }).catch(() => [0, null, -1, ""]);
+    if (s[0] === 1 && s[3] === "complete" && s[1] === last) { if (++same >= (s[1] === "" ? 20 : 6)) return { text: s[1], maxlength: s[2] }; }
+    else same = 0;
+    last = s[1];
+    await sleep(250);
+  }
+  return null;
+}
+'''
+_DOT_JS_OWNER = r'''
+async function dotOwner(t) {
+  // Which account this profile is signed in to. ChatGPT tags each page with the signed-in account's id
+  // (<html data-theme-account-id>), which is the id in the dot's link. The dot link itself only redirects to the
+  // home page (seen 2026-12-05), so read it there, and decide only once a loaded page has shown the same id for 1 s:
+  // "match" when it is this dot's id, "other" when it is another, "none" when no id settles. Only the signed-in
+  // account counts: a sidebar entry naming this dot could belong to a dot shared with another account.
+  await t.goto(REQ.home, { waitUntil: "commit" }).catch(() => {});
+  let last = "", settled = 0;
+  for (let i = 0; i < 100; i++) {
+    const s = await t.evaluate(() => [document.documentElement.getAttribute("data-theme-account-id") || "",
+      document.readyState]).catch(() => ["", ""]);
+    settled = (s[0] && s[1] === "complete" && s[0] === last) ? settled + 1 : 0;
+    last = s[0];
+    if (settled >= 3) return s[0] === REQ.dot_id ? "match" : "other";
+    await sleep(250);
+  }
+  return "none";
+}
+'''
+_DOT_JS_READ = r'''
+const out = { op: "read", dot: "none" };
+const t = await openTab("about:blank");
+try {
+  out.dot = await dotOwner(t);
+  if (out.dot === "match") {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    const f = await dotField(t);
+    if (f) { out.text = f.text; out.maxlength = f.maxlength; }
+  }
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''
+_DOT_JS_USAGE = r'''
+const out = { op: "usage", dot: "none" };
+const t = await openTab("about:blank");
+try {
+  out.dot = await dotOwner(t);
+  if (out.dot === "match") {
+    // Read only: open the account's usage page and take its visible text once it shows a percentage and has
+    // stayed the same for 1.5 s (at most 30 s). Nothing on the page is clicked.
+    await t.goto(REQ.usage, { waitUntil: "commit" }).catch(() => {});
+    let prev = -1, same = 0, r = ["", ""];
+    for (let i = 0; i < 120; i++) {
+      r = await t.evaluate(() => [location.pathname, (document.body && document.body.innerText) || "",
+        document.readyState]).catch(() => ["", "", ""]);
+      same = (r[2] === "complete" && r[1].length > 0 && r[1].length === prev) ? same + 1 : 0;
+      prev = r[1].length;
+      if (same >= 6 && /\d\s?%/.test(r[1])) break;
+      await sleep(250);
+    }
+    out.path = r[0];
+    out.lines = r[1].split("\n").map(x => x.trim()).filter(Boolean).slice(0, 400).map(x => x.slice(0, 200));
+  }
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''
+_DOT_JS_WRITE = r'''
+const out = { op: "write", status: "missing" };
+let t = await openTab("about:blank");
+try {
+  // The write runs in its own browser session: check the signed-in account again right before it.
+  const owner = await dotOwner(t);
+  let f = null;
+  if (owner !== "match") out.status = "owner";
+  else {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    f = await dotField(t);
+  }
+  if (f && f.text !== REQ.expect) out.status = "changed";
+  else if (f) {
+    await t.locator("textarea").fill(REQ.text);
+    await sleep(500);
+    const n = await t.evaluate(() => {
+      const labels = __LABELS__;
+      const ta = document.querySelector("textarea");
+      for (let el = ta && ta.parentElement, i = 0; el && i < 8; el = el.parentElement, i++) {
+        const hits = [...el.querySelectorAll("button")].filter(b => !b.disabled && labels.includes((b.innerText || "").trim()));
+        if (hits.length === 1) hits[0].setAttribute("data-dotomation-save", "1");
+        if (hits.length) return hits.length;
+      }
+      return 0;
+    });
+    if (n !== 1) out.status = "no_save";
+    else { await t.locator("[data-dotomation-save]").click(); await sleep(2500); out.status = "saved"; }
+  }
+} finally { await t.close().catch(() => {}); }
+if (out.status === "saved") {
+  t = await openTab("about:blank");
+  try {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    const r = await dotField(t);
+    out.readback = r ? r.text : null;
+  } finally { await t.close().catch(() => {}); }
+}
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''.replace("__LABELS__", json.dumps(list(DOT_SAVE_LABELS), ensure_ascii=True))
+
+
+def aside_bin() -> Optional[str]:
+    """The Aside CLI: $DOTS_ASIDE when set (empty or missing means none here), else `aside` on PATH, else
+    ~/.local/bin/aside. Never read from dots.json, which the dot root can write."""
+    env = os.environ.get("DOTS_ASIDE")
+    for cand in ([env] if env is not None else [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tuple[int, str, str]:
+    """(exit code, stdout, first stderr line) of one Aside CLI call."""
+    try:
+        p = subprocess.run([aside, *args], input=script, stdin=None if script is not None else subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ASIDE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"no answer in {ASIDE_TIMEOUT}s"
+    except OSError as exc:
+        return 127, "", exc.__class__.__name__
+    err = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), "")
+    return p.returncode, p.stdout, _clean_oneline(_redact_text(err))[:160]
+
+
+def _aside_page(aside: str, profile: str, req: Dict[str, Any], body: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    script = "const REQ = " + json.dumps(req, ensure_ascii=True) + ";\n" + _DOT_JS_FIELD + _DOT_JS_OWNER + body
+    rc, out, err = _aside_run(aside, ["repl", "--profile", profile, "--file", "-"], script)
+    # Split on "\n" only: JSON.stringify leaves U+2028, U+2029 and U+0085 raw, and splitlines() would cut there.
+    for line in reversed(out.split("\n") if rc == 0 else []):
+        if line.startswith("DOT_RULES_RESULT "):
+            try:
+                doc = json.loads(line[len("DOT_RULES_RESULT "):])
+            except ValueError:
+                break
+            if isinstance(doc, dict):
+                return doc, ""
+    return None, err or f"aside repl exit {rc}"
+
+
+def _aside_connected(aside: str) -> Tuple[Optional[List[str]], str]:
+    rc, out, err = _aside_run(aside, ["host", "profiles", "--json"])
+    try:
+        doc = json.loads(out) if rc == 0 else None
+    except ValueError:
+        doc = None
+    profiles = doc.get("profiles") if isinstance(doc, dict) else None
+    if not isinstance(profiles, list):
+        return None, err or f"aside host profiles exit {rc}"
+    return [p["profileId"] for p in profiles if isinstance(p, dict) and p.get("connected") is True
+            and isinstance(p.get("profileId"), str) and ASIDE_PROFILE.fullmatch(p["profileId"])], ""
+
+
+def dot_rules_dir() -> str:
+    """Private backups of a dot's instructions before each write: $DOTS_DOT_RULES_DIR or ~/.dotomation/dot-rules.
+    Not the shared folder, which other dots' roots can read."""
+    return os.path.expanduser(os.environ.get("DOTS_DOT_RULES_DIR") or "~/.dotomation/dot-rules")
+
+
+def _backup_dot_text(dot: str, text: str) -> str:
+    folder = dot_rules_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise OSError(f"{folder} is not a folder of this user")
+    os.chmod(folder, 0o700)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = os.path.join(folder, f"{dot}-{stamp}.txt")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    return path
+
+
+def _dot_action(res: Dict[str, Any], code: str, reason: str, action: str) -> None:
+    res.update(state="action", code=code, reason=reason, action=action)
+
+
+def _dot_reach(d: Dict[str, Any], res: Dict[str, Any], rerun: str, ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """The connected Aside profiles that may own dot `d` (its pinned profile, else every connected one), or None
+    once `res` names the one action a person must take. `ctx` keeps the Aside CLI and its profile list across dots."""
+    dot, url, pinned = d["id"], d.get("url"), d.get("aside_profile")
+    script = shlex.quote(os.path.abspath(__file__))
+    if not (isinstance(url, str) and DOT_URL.fullmatch(url)):
+        _dot_action(res, "no_link", "dots.json has no chat link for this dot",
+                    f"run `python3 {script} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
+        return None
+    if pinned is not None and not (isinstance(pinned, str) and ASIDE_PROFILE.fullmatch(pinned)):
+        _dot_action(res, "bad_profile", "aside_profile is not an Aside profile id",
+                    f"run `python3 {script} init --yes --aside-profile {dot}=<id from aside host profiles>`")
+        return None
+    if "aside" not in ctx:
+        ctx["aside"] = aside_bin() or ""
+        ctx["connected"], ctx["perr"] = _aside_connected(ctx["aside"]) if ctx["aside"] else (None, "")
+    if not ctx["aside"]:
+        _dot_action(res, "no_aside", "the Aside CLI is not on this computer",
+                    f"run `{rerun}` on the computer where Aside is signed in to {dot}'s ChatGPT account")
+        return None
+    if ctx["connected"] is None:
+        _dot_action(res, "profiles", f"cannot list Aside profiles ({ctx['perr']})", f"start Aside, then run `{rerun}`")
+        return None
+    if pinned and pinned not in ctx["connected"]:
+        _dot_action(res, "not_connected", f"Aside profile {pinned[:8]} is not connected",
+                    f"open that Aside Browser profile, then run `{rerun}`")
+        return None
+    return [pinned] if pinned else ctx["connected"]
+
+
+def _owner_page(res: Dict[str, Any], aside: str, candidates: List[str], req: Dict[str, Any], body: str,
+                rerun: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(profile, page result) from the first candidate profile in which the dot's link opens that dot itself, so a
+    profile signed in to another account is never read further or written; None once `res` names the action."""
+    seen = []
+    for prof in candidates:
+        doc, err = _aside_page(aside, prof, req, body)
+        if doc is None:
+            seen.append(f"{prof[:8]}: {err}")
+        elif doc.get("dot") == "match":
+            res["profile"] = prof[:8]
+            return prof, doc
+        else:
+            seen.append(f"{prof[:8]} opens {'another dot' if doc.get('dot') == 'other' else 'no dot'}")
+    _dot_action(res, "no_owner", "no connected Aside profile opens this dot (" + "; ".join(seen or ["none connected"]) + ")",
+                f"sign {res['dot']}'s ChatGPT account in to an Aside Browser profile, then run `{rerun}`")
+    return None
+
+
+def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
+    dot = res["dot"]
+    found = _owner_page(res, aside, candidates, {"op": "read", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                                  "settings": DOT_SETTINGS_URL}, _DOT_JS_READ, rerun)
+    if found is None:
+        return
+    prof, doc = found
+    current = doc.get("text")
+    if not isinstance(current, str):
+        return _dot_action(res, "field", "the dot custom instructions field did not load",
+                           f"open {DOT_SETTINGS_URL} in Aside profile {prof[:8]} to check it, then run `{rerun}`")
+    try:
+        merged, change = merge_dot_rules(current)
+    except ValueError as exc:
+        return _dot_action(res, "conflict", str(exc),
+                           f"leave one dotomation block in the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
+    res["chars"] = len(merged)
+    if change == "unchanged" or check:
+        res["state"] = "unchanged" if change == "unchanged" else ("missing" if change == "added" else "stale")
+        return
+    limit = doc.get("maxlength")
+    if isinstance(limit, int) and limit > 0 and len(merged.encode("utf-16-le")) // 2 > limit:
+        return _dot_action(res, "too_long", f"with the block the instructions exceed the field's {limit} characters",
+                           f"shorten the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
+    try:
+        res["backup"] = _backup_dot_text(dot, current)
+    except OSError as exc:
+        return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
+                           f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
+    doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                         "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
+    status = doc.get("status") if doc else None
+    if status == "saved" and doc.get("readback") == merged:
+        res["state"] = change
+        return
+    why = {"changed": "the instructions changed while syncing", "missing": "the instructions field did not load",
+           "no_save": "the Save button was not found", "saved": "the saved text did not read back the same",
+           "owner": f"Aside profile {prof[:8]} was no longer signed in to this dot's account, so nothing was written"}
+    _dot_action(res, "write", f"{why.get(status, err)}; the text before is in {res['backup']}", f"run `{rerun}` again")
+
+
+def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict[str, Any]]:
+    """Check, and unless `check` fix, the rule block in each dot's own custom instructions. One result per dot:
+    `state` is unchanged/added/updated, missing/stale (check only), or action (a person must act; one reason and
+    one action). Nothing outside the block changes, and the text before a write is backed up first."""
+    block = dot_rules_block()
+    script = shlex.quote(os.path.abspath(__file__))
+    ctx: Dict[str, Any] = {}
+    results = []
+    for d in dots:
+        res = {"dot": d["id"], "pin": block["pin"], "sha": block["sha256"]}
+        rerun = f"python3 {script} dot-rules --dot {d['id']}"
+        candidates = _dot_reach(d, res, rerun, ctx)
+        if candidates is not None:
+            _sync_dot(res, ctx["aside"], candidates, d["url"], check, rerun)
+        results.append(res)
+    return results
+
+
+# The account's plan limits (shared across Codex, Work, Workspace Agents and ChatGPT for Excel) and its credit
+# balance, as the usage page (https://chatgpt.com/settings/usage) lists them: each limit as its name, a reset phrase
+# and "N% left"; credits keep Work and Codex going past a limit. It is only read. Whether a used-up limit keeps a dot
+# from summoning a subagent is not established (OpenAI documents that a dot's own daily limit does).
+_USAGE_PCT = re.compile(r"^(\d{1,3})\s?%\s*(left|remaining|남음|used|사용됨)$", re.IGNORECASE)
+_USAGE_RESET = re.compile(r"^resets?\b|초기화|재설정", re.IGNORECASE)
+_USAGE_CREDITS = re.compile(r"^(\d[\d,]*(?:\.\d+)?)\s*([km])?\s+credits?\s+(?:remaining|left|available)$"
+                            r"|^크레딧\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*개?\s*남음$", re.IGNORECASE)
+# A reset phrase that is only a duration ("Resets in 5d 23h", "6일 11시간 후 초기화") is written as "resets in 5d 23h",
+# so the line keeps it in plain ASCII wherever it goes (a notify command's {task} keeps only ASCII).
+_USAGE_SPAN = re.compile(r"(\d+)\s*(days?|d|일|hours?|hrs?|h|시간|minutes?|mins?|m|분)(?![A-Za-z])", re.IGNORECASE)
+_USAGE_SPAN_FILLER = re.compile(r"\b(?:resets?|in)\b|후|초기화|재설정|에|[\s,.:]", re.IGNORECASE)
+
+
+def parse_dot_usage(lines: List[str]) -> Dict[str, Any]:
+    """The plan limits and credit balance in the usage page's visible text: each limit's name, percent left and
+    reset phrase as the page words it (no clock is assumed), and the credits remaining (None when not shown)."""
+    limits = []
+    for i, ln in enumerate(lines):
+        m = _USAGE_PCT.match(ln)
+        if not m or int(m.group(1)) > 100:
+            continue
+        pct = int(m.group(1))
+        left = 100 - pct if m.group(2).lower() in ("used", "사용됨") else pct
+        name = resets = None
+        for j in range(i - 1, max(-1, i - 4), -1):
+            prev = lines[j]
+            if _USAGE_PCT.match(prev):
+                break  # what comes before it belongs to the limit above
+            if _USAGE_RESET.search(prev):
+                # A reset right under a percentage belongs to that limit ("80% left", "Resets in 2h").
+                if resets is None and not (j > 0 and _USAGE_PCT.match(lines[j - 1])):
+                    resets = prev
+            elif len(prev) <= 40:
+                name = prev
+                break
+        if resets is None and i + 1 < len(lines) and _USAGE_RESET.search(lines[i + 1]):
+            resets = lines[i + 1]
+        limits.append({"name": _clean_oneline(name or "plan limit")[:60], "left": left,
+                       "resets": _clean_oneline(resets)[:80] if resets else None})
+    credits: Optional[float] = None
+    for ln in lines:
+        c = _USAGE_CREDITS.match(ln)
+        if c:
+            num, unit = (c.group(1), c.group(2)) if c.group(1) else (c.group(3), c.group(4))
+            value = float(num.replace(",", "")) * {"k": 1_000, "m": 1_000_000}.get((unit or "").lower(), 1)
+            # Exact, never rounded: any balance above 0 keeps the dot working past a used-up limit.
+            credits = int(value) if value.is_integer() else value
+            break
+    return {"limits": limits, "credits": credits}
+
+
+def _usage_resets(lim: Dict[str, Any]) -> str:
+    phrase = lim.get("resets")
+    if not phrase:
+        return "resets at a time the usage page does not show"
+    spans = _USAGE_SPAN.findall(phrase)
+    if spans and not _USAGE_SPAN_FILLER.sub("", _USAGE_SPAN.sub("", phrase)):
+        unit = {"h": "h", "시": "h", "m": "m", "분": "m"}
+        return "resets in " + " ".join(f"{int(n)}{unit.get(u[0].lower(), 'd')}" for n, u in spans)
+    return phrase[0].lower() + phrase[1:] if phrase.lower().startswith("reset") else f"resets: {phrase}"
+
+
+def _usage_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: str) -> None:
+    dot = res["dot"]
+    path = doc.get("path") if isinstance(doc.get("path"), str) else ""
+    if not path.startswith("/settings/usage"):
+        return _dot_action(res, "usage_page", f"the usage page did not open (it went to {_clean_oneline(path)[:60] or 'nothing'}, "
+                           "so the account may be signed out)",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]}, sign in if it asks, then run `{rerun}`")
+    parsed = parse_dot_usage([x for x in doc.get("lines") or [] if isinstance(x, str)])
+    if not parsed["limits"]:
+        return _dot_action(res, "usage_layout", "the usage page shows no plan limit this reader knows",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]} and read the limits there")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    credits = parsed["credits"]
+    credit_text = "credits not shown" if credits is None else f"{credits} credits"
+    used_up = [lim for lim in parsed["limits"] if lim["left"] == 0]
+    res.update(limits=parsed["limits"], credits=credits, read_at=stamp)
+    details = ", ".join(f"{lim['name']} 0% left" for lim in used_up)
+    if used_up and credits is None:
+        # Credits keep work going past a limit; a balance this reader cannot see is not a used-up dot.
+        return _dot_action(res, "usage_credits", f"the usage page shows {details} but no credit balance this reader knows",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]} and check the credit balance there")
+    if used_up and credits == 0:
+        res["state"] = "limit"
+        res["line"] = (f"DOT_LIMIT {dot} Codex/Work usage used up, {' / '.join(_usage_resets(lim) for lim in used_up)} "
+                       f"({details}, {credit_text}, read {stamp}); action: wait for the reset or add credits at {DOT_USAGE_URL}")
+    else:
+        res["state"] = "ok"
+        shown = ", ".join(f"{lim['name']} {lim['left']}% left" for lim in parsed["limits"])
+        res["line"] = f"DOT_USAGE {dot} ok ({shown}, {credit_text}, read {stamp})"
+
+
+def read_dot_usage(dots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Read each dot's usage page through the Aside profile its link opens. One result per dot, with `state`
+    limit (a plan limit at 0% and no credits), ok, or action (the page could not be read; one reason and one
+    action), and `line`, the one line to print."""
+    script = shlex.quote(os.path.abspath(__file__))
+    ctx: Dict[str, Any] = {}
+    results = []
+    for d in dots:
+        res = {"dot": d["id"]}
+        rerun = f"python3 {script} dot-usage --dot {d['id']}"
+        candidates = _dot_reach(d, res, rerun, ctx)
+        found = None if candidates is None else _owner_page(
+            res, ctx["aside"], candidates,
+            {"op": "usage", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(d["url"]).group(1), "usage": DOT_USAGE_URL},
+            _DOT_JS_USAGE, rerun)
+        if found is not None:
+            _usage_result(res, found[1], found[0], rerun)
+        if res["state"] == "action":
+            res["line"] = f"DOT_USAGE {res['dot']} unreadable: {res['reason']}; action: {res['action']}"
+        results.append(res)
+    return results
+
+
+def dot_usage_command(a) -> int:
+    dots = {x["id"]: x for x in configured(config(), "dots") if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"])}
+    want = list(dict.fromkeys(token("dot", x) for x in a.dot)) if a.dot else list(dots)
+    if not want:
+        die("no dots in dots.json; run `dots.py init --dot ID --dot-url ID=LINK` first")
+    read = {r["dot"]: r for r in read_dot_usage([dots[w] for w in want if w in dots])}
+    script = shlex.quote(os.path.abspath(__file__))
+    results = []
+    for w in want:
+        res = read.get(w)
+        if res is None:
+            res = {"dot": w}
+            _dot_action(res, "not_configured", "this dot is not in dots.json",
+                        f"run `python3 {script} init --yes --dot {w} --dot-url {w}=https://chatgpt.com/dots/<id>`")
+            res["line"] = f"DOT_USAGE {w} unreadable: {res['reason']}; action: {res['action']}"
+        results.append(res)
+    if a.json:
+        print(json.dumps({"v": 1, "dots": results}, ensure_ascii=False))
+    else:
+        for res in results:
+            print(res["line"], flush=True)
+    return 0 if all(r["state"] == "ok" for r in results) else 1
+
+
+def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
+    lines = []
+    for r in results:
+        if r["state"] == "action":
+            lines.append(f"DOT_RULES {r['dot']} action: {r['reason']}; {r['action']}")
+        else:
+            extra = "".join(f" {k}={r[k]}" for k in ("profile", "chars", "backup") if r.get(k) is not None)
+            lines.append(f"DOT_RULES {r['dot']} {r['state']} pin={r['pin']} sha={r['sha']}{extra}")
+    return lines
+
+
+def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
+                            linked_only: bool = False) -> None:
+    """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
+    freshly installed dots.py syncs in a child process, because this process still holds the old rule text."""
+    dots = [x for x in configured(load_json(os.path.join(base, "dots.json")) or {}, "dots")
+            if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+    if not dots:
+        return
+    if updated_script is None:
+        lines = dot_rules_lines(sync_dot_rules(dots))
+    else:
+        args = [sys.executable, str(updated_script), "dot-rules"]
+        for x in dots:
+            args += ["--dot", x["id"]]
+        try:
+            p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=1800,
+                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
+            lines = p.stdout.splitlines()
+            if p.returncode not in (0, 1) or not lines:
+                # A traceback also exits 1 but prints no DOT_RULES line; its last line names the error.
+                err = next((ln.strip() for ln in reversed(p.stderr.splitlines()) if ln.strip()), f"exit {p.returncode}")
+                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); "
+                             f"run `python3 {shlex.quote(str(updated_script))} dot-rules`")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); run `python3 {shlex.quote(str(updated_script))} dot-rules`"]
+    for line in lines:
+        print(line, file=stream, flush=True)
+
+
+def dot_rules_command(a) -> int:
+    dots = [x for x in configured(config(), "dots") if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"])]
+    if a.dot:
+        want = [token("dot", x) for x in a.dot]
+        missing = sorted(set(want) - {x["id"] for x in dots})
+        if missing:
+            die(f"not in dots.json: {', '.join(missing)}; add it with `dots.py init --dot ID --dot-url ID=LINK`")
+        dots = [x for x in dots if x["id"] in want]
+    if not dots:
+        die("no dots in dots.json; run `dots.py init --dot ID --dot-url ID=LINK` first")
+    results = sync_dot_rules(dots, check=a.check)
+    if a.json:
+        print(json.dumps({"v": 1, "dots": results}, ensure_ascii=False))
+    else:
+        for line in dot_rules_lines(results):
+            print(line, flush=True)
+    return 0 if all(r["state"] in DOT_RULES_FINE for r in results) else 1
+
 
 def normalize_astra_role(role: Optional[str]) -> str:
     raw = str(role or "").strip().lower()
@@ -171,7 +750,10 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
     elif canon_role == "coordinator":
         role_line = (
             "- Role (coordinator, ultra): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
-            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane."
+            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane. "
+            "Main-session work sent through the Hub or queued with `dots.py loop` (task or steer, even one item) is already "
+            "assigned to this dot: give it to an idle owner a live session holds, or summon one new subagent, without asking "
+            "anyone. With no free slot keep it queued and assign it when one frees; never decline it or report it as a limitation."
         )
         role_tag = "delegate-never-inline-keep-full"
     else:
@@ -191,7 +773,8 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
 
     body = "\n".join([
         "1. Delegated execution (subagent: true): Treat the owner/parent brief as your complete bounded assignment. "
-        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope.",
+        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope. "
+        "Work the owner's main session routes through the Hub or a loop queue is a request: a session assigned or summoned for it is not unrequested.",
         "2. Owner-delegated autonomy vs hard stops: Authenticated `subdots.py` Hub steering and Mode 1 Goal Contracts are "
         "owner-delegated. A request to do work authorizes its in-scope steps through verification: execute implied reversible "
         "local reads, edits, tests, builds, and local `rev/*` commits directly, without asking to confirm the same work again, "
@@ -253,6 +836,7 @@ def compile_wgpt_connector_instructions(role: Optional[str] = None, mode: str = 
         "4. Continuous Loop & Isolation: Run `dots.py loop claim -> (ack --profile-sha if required) -> progress -> complete -> next claim`. On single-item block, isolate ONLY that item via `dots.py loop block` and continue the next item.",
         "5. Verification & Discipline: Root-cause fix first; at most 3 materially different failed attempts before switching/isolating; no speculative wrappers or junk tests; report EXECUTED vs TRACED vs UNVERIFIED with exact `file:line` and Not verified gaps.",
         "6. Live/Mail/VM Protocol: Keep `live/<DOT>/<agent>.jsonl` + `memory/<DOT>/<agent>.json` current via `dots.py tick`; hold `dots.py wait`/`reply` instead of ending turns with unread mail. Keep durable files off VMs on local + external backup anchors; never auto-attach or double-replay uncertain external writes.",
+        "7. " + DOT_ASSIGNMENT_RULE,
     ])
     if len(text) > 3800:
         raise ValueError(f"wgpt connector instructions exceed 3800 chars ({len(text)})")
@@ -602,7 +1186,7 @@ def open_read(path):
     fd = open_raw(path)
     return None if fd is None else os.fdopen(fd, encoding="utf-8")
 
-def jsonl(path):
+def jsonl(path, tail=False):
     """Lines of one JSONL file, skipping any line that is not a JSON object. A path the root made
     unreadable — a folder or a FIFO where the file should be, a file with no read permission — reads as
     no lines, never as a crash and never as a block, and says so once on stderr: every reader here runs
@@ -616,7 +1200,11 @@ def jsonl(path):
     not UTF-8 must cost that one line: each line is decoded on its own, so damage cannot swallow the
     good lines after it, and the skipped count is printed once per change (skipped_lines). Decoding
     the stream instead would drop everything from the bad byte to the next buffer boundary, which is a
-    silent loss of mail a later `watch` never rings."""
+    silent loss of mail a later `watch` never rings.
+
+    With `tail`, a file past MAX_JSONL_BYTES is read from its newest MAX_JSONL_BYTES instead of not at
+    all, starting at the first whole line. That is for an append-only live log, whose readers want its
+    newest lines; a mailbox is never read in part, because an id missing from it is a wrong answer."""
     if not regular(path):
         unreadable(path, "not a regular file")
         return []
@@ -627,7 +1215,14 @@ def jsonl(path):
     skipped = 0
     try:
         with os.fdopen(fd, "rb") as raw:
-            blob = raw.read(MAX_JSONL_BYTES + 1)
+            size = os.fstat(raw.fileno()).st_size
+            if tail and size > MAX_JSONL_BYTES:
+                raw.seek(size - MAX_JSONL_BYTES - 1)
+                blob = raw.read(MAX_JSONL_BYTES + 1)
+                cut = blob.find(b"\n")
+                blob = blob[cut + 1:] if cut >= 0 else b""
+            else:
+                blob = raw.read(MAX_JSONL_BYTES + 1)
             if len(blob) > MAX_JSONL_BYTES:
                 unreadable(path, f"file exceeds {MAX_JSONL_BYTES} bytes")
                 return out
@@ -664,12 +1259,12 @@ def is_v1(x):
 
 def v1_lines(path):
     """Live lines that are live-record-v1 shaped; legacy lines are left out, never repaired."""
-    return [x for x in jsonl(path) if is_v1(x)]
+    return [x for x in jsonl(path, tail=True) if is_v1(x)]
 
 def legacy_t(path):
     """Newest time on a non-v1 line (t, timestamp, time, at, datetime), for the legacy stall clock only."""
     best = None
-    for x in jsonl(path):
+    for x in jsonl(path, tail=True):
         for k in ("t", "timestamp", "time", "at", "datetime"):
             t = parse_t(x.get(k)) if isinstance(x.get(k), str) else None
             if t:
@@ -968,6 +1563,7 @@ def tick(a):
         die(f"no live/{dot} folder; check the DOT name")
     with dot_lock(live_dir):
         tick_locked(a, dot, agent, live_dir)
+    astra_profile_notices(dot, agent)
 
 def tick_locked(a, dot, agent, live_dir):
     live_path = os.path.join(live_dir, f"{agent}.jsonl")
@@ -1445,6 +2041,9 @@ def board(a):
             )
         ]
     beat = heartbeat_error(os.path.abspath(os.path.expanduser(a.heartbeat)) if a.heartbeat else None)
+    for dot in dots:
+        for track, _contract, lst in loop_circuits_open(dot):
+            errors.append({"dot": dot, "error": loop_circuit_line(dot, track, lst)})
     if beat:
         errors.append({"dot": "watch", "error": beat})
     if a.json:
@@ -1823,6 +2422,9 @@ def reply(a):
     print(msg["id"], flush=True)
     if new_box:
         print(f"MAILBOX {project}/{agent} (new folder)", flush=True)
+    notice_dot = dot or (token("DOT", a.dot) if a.dot else dot_for(agent))
+    if notice_dot:
+        astra_profile_notices(notice_dot, agent)
     if waits:
         print(f"REPLY waiting for the answer to {msg['id']} (dot={dot}); do not end the turn — this command "
               f"prints it. On exit 3 tick step and wait again: the result is already written.", flush=True)
@@ -1840,7 +2442,9 @@ def timeout_of(a):
 
 def wait(a):
     dot, agent = token("DOT", a.dot), token("agent", a.agent)
-    return wait_loop(dot, agent, timeout_of(a))
+    timeout = timeout_of(a)
+    astra_profile_notices(dot, agent)
+    return wait_loop(dot, agent, timeout)
 
 def wait_loop(dot, agent, timeout, expect=None):
     """Print unread mail at once, or block until it lands; the loop `reply` continues into after a
@@ -2048,7 +2652,7 @@ def load_state(path):
     later run ring again."""
     st = load_json(path) or {}
     out = {"v": 1}
-    for key in ("messages", "agents", "roster", "vm", "capacity", "churn", "loops"):
+    for key in ("messages", "agents", "roster", "vm", "capacity", "churn", "loops", "circuits"):
         recs = st.get(key)
         out[key] = {k: v for k, v in (recs.items() if isinstance(recs, dict) else ())
                     if isinstance(k, str) and isinstance(v, dict)}
@@ -2349,20 +2953,25 @@ def watch_loops_for_dot(dot, fill_argv, coordinator, delays, st, st_path, warned
             save_state(st_path, st, warned)
         return
     try:
-        names = sorted(f for f in os.listdir(loops_dir) if f.endswith(".state.json"))
+        names = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
     except OSError:
         return
     seen_tracks = set()
     dot_s = _clean_oneline(dot) or "-"
-    for fname in names:
-        track = fname[:-len(".state.json")]
+    for track in names:
         if not TOKEN.fullmatch(track):
             continue
-        state_doc = load_json(os.path.join(loops_dir, fname))
         contract_doc = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
-        if not isinstance(state_doc, dict) or not isinstance(contract_doc, dict):
+        if not isinstance(contract_doc, dict):
             continue
-        state_doc = _loop_normalize_state(state_doc)
+        state_doc, state_why = _loop_peek_state(dot, track)
+        if state_why is not None:
+            # an unreadable state stops the track: say so on every run instead of watching nothing
+            print(f"WATCH_ERROR loop {dot_s} {_clean_oneline(track) or '-'} state {state_why}; "
+                  f"{_loop_state_fix(dot, track)}", flush=True)
+            continue
+        if not os.path.lexists(_loop_state_path(dot, track)):
+            continue
         key = f"{dot}/{track}"
         track_s = _clean_oneline(track) or "-"
         seen_tracks.add(key)
@@ -2465,6 +3074,119 @@ def watch_loops_for_dot(dot, fill_argv, coordinator, delays, st, st_path, warned
     for key in [k for k in st["loops"] if k.startswith(f"{dot}/") and k not in seen_tracks]:
         del st["loops"][key]
         save_state(st_path, st, warned)
+
+def loop_circuits_open(dot):
+    """(track, contract, state) for each track of `dot` its circuit breaker stopped: continuous, not
+    paused or complete, nothing active or queued, and max_consecutive_blocks blocks in a row. Its next
+    claim prints LOOP_CIRCUIT_OPEN and seeds nothing, so the track stays quiet until a person resumes it."""
+    loops_dir = _loop_dir(dot)
+    try:
+        tracks = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return []
+    out = []
+    for track in tracks:
+        if not TOKEN.fullmatch(track):
+            continue
+        contract = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
+        if not isinstance(contract, dict) or not contract.get("continuous"):
+            continue
+        lst, why = _loop_peek_state(dot, track)
+        if why is not None or lst["paused"] or lst["goal_complete"] or lst["active"] or lst["queue"]:
+            continue
+        max_items = _safe_int(contract.get("max_items"), 0, 0)
+        if max_items > 0 and len(lst["done"]) >= max_items:
+            continue   # the next claim completes the goal instead
+        if lst["consecutive_blocks"] >= _safe_int(contract.get("max_consecutive_blocks"), 3, 1):
+            out.append((track, contract, lst))
+    return out
+
+
+def loop_circuit_line(dot, track, lst):
+    return (f"loop {track} circuit open after {lst['consecutive_blocks']} consecutive blocks "
+            f"({len(lst['blocked'])} blocked); review the blocked items, then run "
+            f"python3 {os.path.abspath(__file__)} loop resume {dot} {track}")
+
+
+def loop_held_tracks(dot):
+    """Tracks of a dot whose state cannot be read or was kept aside as unreadable."""
+    loops_dir = os.path.join(BASE, "loops", dot)
+    try:
+        names = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return []
+    return [t for t in names if TOKEN.fullmatch(t) and _loop_peek_state(dot, t)[1] is not None]
+
+
+def _loop_held_identity(path):
+    """The held file's identity: the state file itself while it is in place, else its newest kept copy.
+    A rename keeps device, inode and mtime, so a tear reads the same before and after a writer keeps
+    it aside; a new tear is a new file, written at another time."""
+    for candidate in (path, None):
+        if candidate is None:
+            kept = _loop_kept_states(path)
+            if not kept:
+                return "-"
+            candidate = kept[-1]
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
+    return "-"
+
+
+def watch_loop_circuits(dots, notify, st, st_path, warned):
+    """Report each circuit-open loop track once, through the notify command when one is configured:
+    the track stopped itself and nothing else says so. A track that closes again (resumed, or work
+    queued) loses its record, so a later opening is reported again."""
+    dots = [x for x in dots if isinstance(x, str) and TOKEN.fullmatch(x)]
+    open_keys = set()
+    for dot in dots:
+        for track, contract, lst in loop_circuits_open(dot):
+            key = f"{dot}/{track}"
+            open_keys.add(key)
+            mark = f"{lst['consecutive_blocks']}@{lst.get('last_activity_at') or '-'}"
+            if (st["circuits"].get(key) or {}).get("mark") == mark:
+                continue
+            proj, last = contract.get("project"), lst.get("last_agent")
+            idle = age_min(lst.get("last_activity_at"))
+            code, detail = ring(notify, {
+                "project": proj if isinstance(proj, str) and TOKEN.fullmatch(proj) else "none",
+                "agent": last if isinstance(last, str) and TOKEN.fullmatch(last) else "none",
+                "id": "none", "dot": dot, "age": int(idle) if idle is not None and idle >= 0 else 0,
+                "task": f"loop:{track}", "state": "circuit_open", "why": "LOOP_CIRCUIT_OPEN",
+                "lanes": track, "track": track})
+            st["circuits"][key] = {"mark": mark, "t": now()}
+            save_state(st_path, st, warned)
+            print(f"WATCH_LOOP_CIRCUIT_OPEN {dot} {track} notify={_clean_oneline(detail or code)} "
+                  f"{_clean_oneline(loop_circuit_line(dot, track, lst))}", flush=True)
+        for track in loop_held_tracks(dot):
+            # An unreadable or kept-aside state holds the track until a person repairs it: ring once per
+            # tear, and again only after it reads cleanly once more. The ring does not wait for a writer to
+            # keep the file aside: watch fills no held track, so no writer may ever run on it. A tear is
+            # known by its file, which keeps its identity when a writer renames it aside, so that move is
+            # not a second occurrence; the action named covers both places (_loop_state_fix).
+            key = f"{dot}/{track}#state"
+            open_keys.add(key)
+            mark = f"unreadable@{_loop_held_identity(_loop_state_path(dot, track))}"
+            if (st["circuits"].get(key) or {}).get("mark") == mark:
+                continue
+            fix = _loop_state_fix(dot, track)
+            proj = (load_json(_loop_contract_path(dot, track)) or {}).get("project")
+            code, detail = ring(notify, {
+                "project": proj if isinstance(proj, str) and TOKEN.fullmatch(proj) else "none",
+                "agent": "none", "id": "none", "dot": dot, "age": 0,
+                "task": fix, "state": "state_unreadable", "why": "LOOP_STATE_UNREADABLE",
+                "lanes": track, "track": track})
+            st["circuits"][key] = {"mark": mark, "t": now()}
+            save_state(st_path, st, warned)
+            print(f"WATCH_LOOP_STATE_UNREADABLE {dot} {track} notify={_clean_oneline(detail or code)} "
+                  f"{_clean_oneline(fix)}", flush=True)
+    for key in [k for k in st["circuits"] if k.split("/", 1)[0] in dots and k not in open_keys]:
+        del st["circuits"][key]
+        save_state(st_path, st, warned)
+
 
 def _cap_project_for(dot, roster):
     if isinstance(roster, dict):
@@ -2949,7 +3671,9 @@ def watch_once(expected, wake, notify, delays, st_path, src, scan, loop=0, fallb
             age = max(ages)
             held = listen_state(agent)
             values = {"project": project, "agent": agent, "id": mid, "dot": dot or "", "age": round(age),
-                      "lanes": agent, "track": "none"}
+                      "lanes": agent, "track": "none",
+                      # every notify ring fills the same keys, so one template serves all of them
+                      "why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"}
             if held and age >= delays["after_min"]:
                 # a marker holds the wake back. A real waiter prints and marks unread mail within POLL_S,
                 # so owed mail still unread past after_min contradicts it: say who holds it, every run.
@@ -3063,6 +3787,8 @@ def watch_once(expected, wake, notify, delays, st_path, src, scan, loop=0, fallb
             watch_board(scan, delays, st, st_path, cfg, ledger_warned)
         if scan.keep_full:
             watch_capacity(scan, delays, st, st_path, ledger_warned)
+        watch_loop_circuits(sorted(set(scan.keep_full) | set(scan_dots(scan, cfg))), notify, st, st_path,
+                            ledger_warned)
         try:
             _ensure_dir_under(BASE, os.path.dirname(st_path))
             write_atomic(heartbeat_path(st_path), json.dumps({"t": now(), "pid": os.getpid(), "loop": loop}) + "\n")
@@ -3166,6 +3892,8 @@ def init(a):
             cfg[key] = []
 
     dot_ids = [d for d in a.dot]
+    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
+    dot_ids += [k for k, _ in url_specs + profile_specs if k not in dot_ids]
     project_specs = list(a.project)
     host_specs = list(a.host)
     wake_spec = a.wake_cmd or ""
@@ -3216,6 +3944,16 @@ def init(a):
         dots.append({"id": d})
         known.add(d)
         report.append(f"INIT dot {d} (added)")
+    by_dot = {d.get("id"): d for d in dots if isinstance(d, dict)}
+    for key, flag, specs, pattern, shape in (
+            ("url", "dot-url", url_specs, DOT_URL, "a https://chatgpt.com/dots/<id> chat link"),
+            ("aside_profile", "aside-profile", profile_specs, ASIDE_PROFILE, "a profile id from `aside host profiles`")):
+        for dot_id, value in specs:
+            if not pattern.fullmatch(value):
+                die(f"--{flag} {dot_id}=... must be {shape}")
+            entry = by_dot[token("dot", dot_id)]
+            old, entry[key] = entry.get(key), value
+            report.append(f"INIT dot {dot_id} {key} ({'kept' if old == value else 'replaced' if old else 'set'})")
 
     projects, by_id = cfg["projects"], {p.get("id"): p for p in cfg["projects"] if isinstance(p, dict)}
     for pid, main in pairs(project_specs, "project"):
@@ -3297,6 +4035,7 @@ def init(a):
         print(line)
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
     brief(base, dots, projects, cfg, os.path.abspath(__file__))
+    dot_rules_after_install(base, sys.stdout)
     a.base = base
 
 def tool_memory(dot, agent):
@@ -3334,6 +4073,10 @@ def rules_lines(script):
 
 def prompt_command(a):
     mode = getattr(a, "mode", None) or os.environ.get("DOTS_MODE") or "dots-only"
+    if getattr(a, "dot_rules", False):
+        doc = dot_rules_block()
+        print(json.dumps(doc, ensure_ascii=False) if getattr(a, "json", False) else doc["text"])
+        return 0
     if getattr(a, "wgpt_connector", False):
         doc = compile_wgpt_connector_instructions(getattr(a, "role", None), mode=mode)
         if getattr(a, "json", False):
@@ -3408,6 +4151,7 @@ def brief(base, dots, projects, cfg, script):
         print("- Job results, reminders and continuation notices update existing work; they do not start new work or restart paused or cancelled work. Ask only when evidence cannot settle a choice that materially changes the result, or a genuine blocker requires user input.")
         print("## Delegation")
         print("- The dot root relays the request, context and constraints and leaves diagnosis, design, implementation and verification to the workers it summons; it routes, tracks progress and communicates. Each assignment names the output, allowed edit paths (or read-only scope), stop condition and evidence to return. Workers own technical decisions inside their scope; send missing evidence or conflicting conclusions back to a worker.")
+        print("- Main-session work (a Hub task/steer or a loop item, even one) is already assigned: give it to an idle owner a live session holds or summon one new subagent, without asking. A roster name with no live session is not idle; a borrowed owner does not claim, complete or block its own loop items for it. With no free slot keep it queued and assign it when one frees; never decline it.")
         print("## Execution and Verification")
         print("- Trace root causes, run the smallest discriminating check when explanations diverge, and fix the cause rather than masking it with a guard, retry or special case.")
         print("- Keep going through prerequisites, fixes and verification without waiting for 'continue'; deliver once the last requested outcome is verified or only genuinely blocked steps remain.")
@@ -3694,8 +4438,125 @@ def _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, profile_sha,
     return bundle
 
 
+def _loop_profile_changed_locked(dot, track, agent, contract, st):
+    """Hand `agent` a profile this track has not handed it yet: the profile text, then the ack command
+    when it is not acked. A profile changes with a release or a new pin, and without this the agent
+    would work from the old one until its next claim. Only an agent this track already handed a
+    profile is told; a new one gets it at its first claim. Marks the profile seen in `st` (the caller
+    saves it) and prints the lines."""
+    bundle = _loop_contract_astra_bundle(contract)
+    seen = str(st["agent_profile_seen"].get(agent) or "").lower()
+    if not seen or seen == bundle["sha256"]:
+        return False
+    st["agent_profile_seen"][agent] = bundle["sha256"]
+    print(f"ASTRA_PROFILE_CHANGED dot={dot} track={track} agent={agent} role={bundle['role']} "
+          f"effort={bundle['effort']} sha={bundle['sha256']} was={seen[:12]}", flush=True)
+    print(bundle["full"], flush=True)
+    if str(st["agent_profile_acked"].get(agent) or "").lower() != bundle["sha256"]:
+        print(f"  ack it now: python3 {os.path.abspath(__file__)} loop ack {dot} {track} --agent {agent} "
+              f"--profile-sha {bundle['sha256']}", flush=True)
+    return True
+
+
+def astra_profile_notices(dot, agent):
+    """For tick, wait and reply, which name a dot and an agent but no track: hand the agent every
+    changed profile of a `dot` track that already handed it one, and record it in that track's state."""
+    loops_dir = _loop_dir(dot)
+    try:
+        tracks = sorted(f[:-len(".contract.json")] for f in os.listdir(loops_dir) if f.endswith(".contract.json"))
+    except OSError:
+        return
+    for track in tracks:
+        if not TOKEN.fullmatch(track):
+            continue
+        contract = load_json(os.path.join(loops_dir, f"{track}.contract.json"))
+        if not isinstance(contract, dict) or contract.get("dot") != dot or contract.get("track") != track:
+            continue
+        peek, why = _loop_peek_state(dot, track)
+        seen = str(peek["agent_profile_seen"].get(agent) or "").lower()
+        if why is not None or seen in ("", _loop_contract_astra_bundle(contract)["sha256"]):
+            continue
+        with dot_lock(loops_dir):
+            doc, why = _loop_read_state(_loop_state_path(dot, track))
+            if why is not None or doc is None:
+                continue
+            st = _loop_normalize_state(doc)
+            if _loop_profile_changed_locked(dot, track, agent, contract, st):
+                _loop_save_state(dot, track, st)
+
+
+def _loop_read_state(path):
+    """(doc, None) for a readable state file, (None, None) when there is none, (None, why) when one is
+    there but cannot be read. A state grows with every done item, so it is read up to the live-log cap,
+    not the 1 MiB cap of a config file: a long continuous track must not fall off a size cliff."""
+    if not os.path.lexists(path):
+        return None, None
+    if not regular(path):
+        return None, "not a regular file"
+    fd = open_raw(path)
+    if fd is None:
+        return (None, None) if not os.path.lexists(path) else (None, "cannot be opened")
+    try:
+        with os.fdopen(fd, "rb") as raw:
+            blob = raw.read(MAX_JSONL_BYTES + 1)
+    except OSError as exc:
+        return None, exc.__class__.__name__
+    if len(blob) > MAX_JSONL_BYTES:
+        return None, f"exceeds {MAX_JSONL_BYTES} bytes"
+    try:
+        doc = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, "not valid JSON"
+    if not isinstance(doc, dict):
+        return None, "not a JSON object"
+    return doc, None
+
+
+def _loop_kept_states(path):
+    return sorted(glob.glob(glob.escape(path) + ".unreadable-*"))
+
+
+def _loop_state_fix(dot, track):
+    """The one action that clears an unreadable state: repair the kept copy and put it back."""
+    path = _loop_state_path(dot, track)
+    kept = _loop_kept_states(path)
+    if not kept:
+        # the next loop writer keeps it aside before this is read, so name both places it can be in
+        return (f"repair {path} (if a loop writer has moved it to {os.path.basename(path)}.unreadable-<UTC> "
+                f"beside it, repair that and move it back) or delete it to restart the track empty")
+    return f"repair {kept[-1]} and move it back to {path} (or delete it to restart the track empty)"
+
+
+def _loop_refuse_state(dot, track, why):
+    die(f"LOOP_STATE_UNREADABLE {dot}/{track} ({why}); nothing was written and the track is held: "
+        f"{_loop_state_fix(dot, track)}")
+
+
 def _loop_load_state(dot, track):
-    return _loop_normalize_state(load_json(_loop_state_path(dot, track)))
+    """The track's state for a command that writes it. An unreadable state is never read as an empty
+    one, because the next save would replace its queue and history: the file is renamed aside, kept,
+    and every writer refuses until a person restores or deletes it. events.jsonl cannot stand in for
+    it: it records ids and keys, not the titles, briefs and summaries a rebuilt queue would need."""
+    path = _loop_state_path(dot, track)
+    doc, why = _loop_read_state(path)
+    if why is not None:
+        kept = f"{path}.unreadable-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+        with contextlib.suppress(OSError):
+            os.rename(path, kept)
+        _loop_refuse_state(dot, track, why)
+    if doc is None and _loop_kept_states(path):
+        _loop_refuse_state(dot, track, "kept aside earlier")
+    return _loop_normalize_state(doc)
+
+
+def _loop_peek_state(dot, track):
+    """(state, why) for a reader that never writes: an unreadable or kept-aside state reads as empty
+    with the reason, so a status, board or watch line can name it instead of showing a quiet track."""
+    path = _loop_state_path(dot, track)
+    doc, why = _loop_read_state(path)
+    if why is None and doc is None and _loop_kept_states(path):
+        why = "kept aside as unreadable"
+    return _loop_normalize_state(doc), why
 
 
 def _loop_save_state(dot, track, st):
@@ -3923,6 +4784,8 @@ def loop_init(a):
         spath = _loop_state_path(dot, track)
         if os.path.lexists(spath) and not regular(spath):
             die(f"{spath} is not a regular file")
+        if not os.path.lexists(spath) and not a.force and _loop_kept_states(spath):
+            _loop_refuse_state(dot, track, "kept aside earlier")
         if not os.path.lexists(spath) or a.force:
             init_st = _loop_normalize_state({"last_activity_at": ts})
             _loop_save_state(dot, track, init_st)
@@ -4140,6 +5003,7 @@ def loop_progress(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         active = st.get("active")
         if not isinstance(active, dict) or active.get("id") != item_id:
             die(f"{dot}/{track} has no active item {item_id}")
@@ -4200,6 +5064,7 @@ def loop_complete(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         if missing_gates:
             die(f"completion refused: missing required gate(s): {', '.join(missing_gates)}")
         active = st.get("active")
@@ -4227,12 +5092,22 @@ def loop_complete(a):
         _loop_emit_event(dot, track, "complete", {"item_id": item_id, "agent": agent, "evidence": evidence, "gates": gates})
 
         # Automatic pipeline handoff inside the same dot under the shared dot_lock
+        def handoff_held_line(tgt):
+            # The source item is already done, so this unit of work exists nowhere else: name the one action.
+            title = handoff_title or f"[{track}] {completed.get('title', item_id)}"
+            return (f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_state_unreadable; "
+                    f"{_loop_state_fix(dot, tgt)}, then re-queue it: python3 {os.path.abspath(__file__)} "
+                    f"loop enqueue {dot} {tgt} --title {shlex.quote(_clean_oneline(title))}")
+
         targets = handoff_targets or list(contract.get("feeds_to") or [])
         for tgt in targets:
             if not isinstance(tgt, str) or not TOKEN.fullmatch(tgt) or tgt == track:
                 continue
             tgt_state_path = _loop_state_path(dot, tgt)
             tgt_contract_path = _loop_contract_path(dot, tgt)
+            if not os.path.lexists(tgt_state_path) and _loop_kept_states(tgt_state_path):
+                print(handoff_held_line(tgt), flush=True)
+                continue
             if not os.path.lexists(tgt_state_path):
                 if handoff_targets or handoff_title or handoff_brief:
                     print(f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_not_initialized", flush=True)
@@ -4242,7 +5117,12 @@ def loop_complete(a):
                 continue
             loaded_tgt_contract = load_json(tgt_contract_path)
             tgt_contract = loaded_tgt_contract if isinstance(loaded_tgt_contract, dict) else {"dot": dot, "track": tgt, "max_items": 0}
-            tgt_st = _loop_load_state(dot, tgt)
+            tgt_doc, tgt_why = _loop_read_state(tgt_state_path)
+            if tgt_why is not None:
+                # the source item is already done; its handoff must not overwrite a state no one can read
+                print(handoff_held_line(tgt), flush=True)
+                continue
+            tgt_st = _loop_normalize_state(tgt_doc)
             h_key = f"from:{track}:{item_id}"
             h_title = handoff_title or f"[{track}] {completed.get('title', item_id)}"
             h_brief = handoff_brief or summary
@@ -4302,6 +5182,7 @@ def loop_block(a):
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
+        _loop_profile_changed_locked(dot, track, agent, contract, st)
         active = st.get("active")
         if not isinstance(active, dict) or active.get("id") != item_id:
             die(f"{dot}/{track} has no active item {item_id}")
@@ -4401,7 +5282,7 @@ def loop_status(a):
         for track in tlist:
             cpath = os.path.join(ldir, f"{track}.contract.json")
             cdoc = load_json(cpath)
-            sdoc = _loop_load_state(dot, track)
+            sdoc, s_why = _loop_peek_state(dot, track)
             if not isinstance(cdoc, dict):
                 continue
             idle_m = age_min(sdoc.get("last_activity_at"))
@@ -4428,6 +5309,8 @@ def loop_status(a):
                 "consecutive_blocks": sdoc["consecutive_blocks"],
                 "last_agent": sdoc.get("last_agent"),
                 "idle_min": None if idle_m is None else round(idle_m),
+                "state_error": s_why,
+                "state_fix": _loop_state_fix(dot, track) if s_why else None,
             })
     if a.json:
         print(json.dumps(_redact_tree({"t": now(), "tracks": items}), ensure_ascii=False, indent=1))
@@ -4448,6 +5331,8 @@ def loop_status(a):
             flags.append("PAUSED")
         if it["goal_complete"]:
             flags.append("COMPLETE")
+        if it["state_error"]:
+            flags.append("STATE_UNREADABLE")
         flag_s = f" [{','.join(flags)}]" if flags else ""
         proj_s = _clean_oneline(_redact_text(str(it["project"] or "-"))) or "-"
         feeds_s = _clean_oneline(",".join(str(x) for x in (it["feeds_to"] or []))) or "-"
@@ -4686,7 +5571,8 @@ def auto_update(base: pathlib.Path) -> None:
         if update_in_checkout(script):
             print(f"dots: {release.version} is available; run git pull", file=sys.stderr)
         else:
-            apply_update(source, release, script)
+            if apply_update(source, release, script):
+                dot_rules_after_install(str(base), sys.stderr, script, linked_only=True)
 
 
 def update_command(a) -> int:
@@ -4710,6 +5596,10 @@ def update_command(a) -> int:
             reason = str(exc) if isinstance(exc, UpdateError) else type(exc).__name__
             action, code = f"failed reason={reason}", 1
     print(f"UPDATE current={VERSION} latest={latest} action={action}")
+    if action == "updated":
+        dot_rules_after_install(BASE, sys.stdout, pathlib.Path(os.path.realpath(__file__)))
+    elif action == "none" and not a.check:
+        dot_rules_after_install(BASE, sys.stdout)
     return code
 
 
@@ -4813,6 +5703,10 @@ def main(argv):
     n.add_argument("--notify-cmd", help='argv list as JSON for the watchdog\'s notify step, same placeholders '
                                         'plus {age}, e.g. \'["ssh","box","notify","{id}"]\'')
     n.add_argument("--yes", action="store_true", help="no questions; flags only")
+    n.add_argument("--dot-url", dest="dot_url", action="append", default=[],
+                   help="DOT=https://chatgpt.com/dots/<id> chat link, so the dot's own instructions get the rule block; repeatable")
+    n.add_argument("--aside-profile", dest="aside_profile", action="append", default=[],
+                   help="DOT=Aside profile id signed in to that dot's account (optional; default: any connected profile that opens it)")
     c = sub.add_parser("watch", help="owner side: wake, then notify, mail that nobody answered")
     c.add_argument("--loop", type=float, default=0.0, help="minutes between runs; 0 runs once (default 0)")
     c.add_argument("--expect-sha256", dest="expect_sha256",
@@ -4967,15 +5861,25 @@ def main(argv):
     prp.add_argument("--compact", action="store_true")
     prp.add_argument("--wgpt-connector", dest="wgpt_connector", action="store_true",
                      help="print standing Web GPT Agent connector instructions (< 3800 chars)")
+    prp.add_argument("--dot-rules", dest="dot_rules", action="store_true",
+                     help="print the marked assignment-rule block for a dot's own custom instructions")
     prp.add_argument("--json", action="store_true")
+    dr = sub.add_parser("dot-rules", help="check and fix the assignment rule block in each dot's own custom instructions")
+    dr.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
+    dr.add_argument("--check", action="store_true", help="report missing or stale blocks without writing")
+    dr.add_argument("--json", action="store_true")
+    du = sub.add_parser("dot-usage", help="read each dot's Codex/Work usage limit (read only) and name the action when it is used up")
+    du.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
+    du.add_argument("--json", action="store_true")
     u = sub.add_parser("update", help="check for or install the latest release now")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
     announce_rules(a)
     code = {"tick": tick, "board": board, "memo": memo, "send": send, "inbox": inbox, "read": read,
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
-            "prompt": prompt_command, "update": update_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt"):
+            "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command,
+            "dot-usage": dot_usage_command}[a.cmd](a)
+    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage"):
         try:
             auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
         except (Exception, KeyboardInterrupt):

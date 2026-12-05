@@ -1,4 +1,4 @@
-# Mode 1: `dots-only` Rules (`v1.5`)
+# Mode 1: `dots-only` Rules (`v1.6`)
 
 이 문서는 **1번 모드 (`dots-only`)** 전용 운영 규칙이다. 로컬 세션 쿼터를 전혀 쓰지 않고 **Dots 자체 쿼터만으로** 작업할 때 적용한다.
 
@@ -47,6 +47,7 @@
 - The dot root relays the user's request, context and constraints, and leaves the substantive judgment — diagnosis, design, implementation and how to verify — to the workers it summons. The root routes, tracks progress and communicates, and does only mechanical work whose steps are already settled.
 - Give one worker a tightly coupled task end to end, and dispatch independent assignments together. Each assignment names the expected output, the allowed edit paths (or the read-only scope), the stop condition and the evidence to return, without prescribing the technical conclusion. Summon through a route that can set GPT-6.2 Astra at the required effort, as the Critical Rules above describe.
 - A worker owns the investigation, technical decisions, implementation and verification inside its scope, and returns the result, evidence, blockers and any choice that needs the user. When evidence is missing or two workers disagree, send the gap back to a worker instead of substituting the root's own judgment.
+- Work the owner's main session sends (a `subdots.py` Hub task or steer, or a `dots.py loop` item) is already assigned to the dot, even a single item. The root or coordinator gives it to an idle owner that a live session holds (in `wait`, nothing pending) or summons one new subagent, without asking anyone. A roster name with no live session is not idle. A borrowed owner leaves its own loop items alone: it does not claim, complete or block them for this work. With no free slot the item stays queued and is assigned when a slot frees; it is never declined or reported as a limitation. Only the hard stops need a person.
 - Run independent reads and lookups in parallel; sequence edits, side effects and calls that depend on an earlier result. Parallel edits need separately owned, non-overlapping files.
 
 ## Execution and Engineering

@@ -33,10 +33,13 @@ import pathlib
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
+import tempfile
 import time
 import types
 import urllib.error
@@ -44,7 +47,7 @@ import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800
 
@@ -89,8 +92,31 @@ DEFAULT_OPS_BASE = os.environ.get("DOTS_OPS_BASE") or os.path.expanduser("~/.dot
 MAX_JSON_BYTES = 1024 * 1024
 MAX_CMD_TIMEOUT = 25
 MIN_HEAL_COOLDOWN_MIN = 10
+# Web GPT Agent 2.3.0: a terminal keeps its slot until its output is read, even after it exits, and
+# the daemon refuses every new command at 64 retained slots. Archive well before that.
+WGPT_ARCHIVE_EXITED_AT = 32
+WGPT_STANDING_MARKER = "The user's own standing instructions for this connector:"
 DEFAULT_WAIT_SECONDS = 180
 RESERVED_OPS_DIRS = ("live", "memory", "listen", "watch", "loops")
+# A daemon is idle only when no terminal command runs, no work is active or starting, no session has a turn
+# open, and no session made a tool call within this many minutes (an "Unattributed activity" session has no
+# turn record, only tool calls).
+WGPT_IDLE_QUIET_MIN = 5
+# A daemon build whose own CLI has no `wgpt terminal` (it answers INVALID_INPUT "unknown command: terminal") still
+# runs every exec_command as a process under the daemon; there, no such process besides these helpers is how
+# idle is proven.
+WGPT_TERMINAL_UNSUPPORTED = "this daemon build has no `wgpt terminal` command"
+WGPT_DAEMON_HELPERS = ("tunnel-client", "cloudflared")
+# works.status values that hold no running work (blocked waits on a person; dots_monitor reports it).
+WGPT_SETTLED_WORK_STATUSES = ("completed", "cancelled", "blocked", "failed", "paused")
+WGPT_RESTART_WAIT_SEC = 45
+# Standing instructions waiting on a busy daemon are worth a person's attention only after this long.
+WGPT_BUSY_NOTIFY_MIN = 60
+WGPT_LOG_MAX_READ = 1024 * 1024
+_WGPT_LOG_LINE_RE = re.compile(r"^(\d{4}-\d\d-\d\dT[0-9:.]+Z)\s+\w+\s+(.*)$")
+_WGPT_LOG_STOP_RE = re.compile(r"^daemon [0-9A-Za-z-]+ stopping\b")
+_WGPT_LOG_TUNNEL_LOST_RE = re.compile(r"^daemon tunnel: (?:WARN poll failed|the connection timed out)")
+_WGPT_LOG_UNATTRIBUTED_RE = re.compile(r"^request attribution: .* under Unattributed activity")
 
 PRESETS = {
     "generic": [
@@ -623,7 +649,7 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
     parent = os.path.dirname(abs_path)
     base_name = os.path.basename(abs_path)
     if os.path.islink(parent):
-        _die(f"parent directory must not be a symlink: {parent}")
+        raise OSError(f"parent directory must not be a symlink: {parent}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nb = getattr(os, "O_NONBLOCK", 0)
@@ -1078,6 +1104,8 @@ def _build_monitor_cfg(cfg):
         "gh_timeout_seconds": 25,
     }
     sess_dir = os.path.expanduser(str(dh["sessions_dir"]).rstrip("/")) if dh.get("sessions_dir") else None
+    # the data dir whose work.sqlite the monitor reads for stuck daemon works (dots.<DOT>.stuck)
+    data_dir = os.path.abspath(os.path.expanduser(str(dh["data_dir"]))) if dh.get("data_dir") else None
     mpath = cfg.get("monitor_config")
     if mpath:
         raw_mon, _ = _safe_read_regular_bytes(mpath, max_bytes=MAX_JSON_BYTES)
@@ -1099,6 +1127,8 @@ def _build_monitor_cfg(cfg):
                 loaded["daemon_health"].setdefault("window_minutes", 30)
                 if sess_dir and not loaded["daemon_health"].get("sessions_dir"):
                     loaded["daemon_health"]["sessions_dir"] = sess_dir
+                if data_dir and not loaded["daemon_health"].get("data_dir"):
+                    loaded["daemon_health"]["data_dir"] = data_dir
             return loaded
     act_entries = []
     for i, p in enumerate(dh.get("activity_paths") or []):
@@ -1120,6 +1150,8 @@ def _build_monitor_cfg(cfg):
     }
     if sess_dir:
         dh_cfg["sessions_dir"] = sess_dir
+    if data_dir:
+        dh_cfg["data_dir"] = data_dir
     return {
         "ledger": {
             "host": "local",
@@ -1136,7 +1168,7 @@ def _build_monitor_cfg(cfg):
 
 
 def _decode_monitor_state(doc):
-    st = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}}
+    st = {"agents": {}, "activity": {}, "errors": set(), "daemon_health": {}, "stuck": {}}
     if not isinstance(doc, dict):
         return st
     for raw_k, val in (doc.get("agents") or {}).items():
@@ -1151,6 +1183,9 @@ def _decode_monitor_state(doc):
     for raw_k, val in (doc.get("daemon_health") or {}).items():
         if isinstance(raw_k, str) and "\t" in raw_k and isinstance(val, dict):
             st["daemon_health"][tuple(raw_k.split("\t", 1))] = val
+    for raw_k, val in (doc.get("stuck") or {}).items():
+        if isinstance(raw_k, str) and isinstance(val, dict):
+            st["stuck"][raw_k] = val
     return st
 
 
@@ -1160,6 +1195,7 @@ def _encode_monitor_state(st):
         "activity": {str(k): bool(v) for k, v in (st.get("activity") or {}).items()},
         "errors": sorted([list(x) for x in (st.get("errors") or set()) if isinstance(x, tuple) and len(x) == 2]),
         "daemon_health": {f"{k[0]}\t{k[1]}": v for k, v in (st.get("daemon_health") or {}).items() if isinstance(k, tuple) and len(k) == 2},
+        "stuck": {str(k): v for k, v in (st.get("stuck") or {}).items() if isinstance(v, dict)},
     }
 
 
@@ -1169,6 +1205,31 @@ def _cooldown_active(ledger_bucket, key, cooldown_min, current=None):
     if age is None or age < 0:
         return False
     return age < cooldown_min
+
+
+def _notify_once(cfg, ledger, key, title, body_text, cooldown_min, current=None):
+    """Send one notification unless the same key was sent within cooldown_min; True when sent."""
+    bucket = ledger.setdefault("notify_cooldowns", {})
+    if _cooldown_active(bucket, key, cooldown_min, current=current):
+        print(f"PILOT_NOTIFY_COOLDOWN {_clean_oneline(key)}", flush=True)
+        return False
+    ok_n, detail = _send_notification(cfg, title, body_text)
+    if ok_n:
+        bucket[key] = _now_iso()
+    else:
+        print(f"PILOT_NOTIFY_ERROR {_clean_oneline(key)} {_clean_oneline(detail)}", flush=True)
+    return ok_n
+
+
+def _repin_action(cfg, pilot_dir, path):
+    """The one action that clears a pin mismatch: the owner checks the changed file, then re-pins with the
+    config this pilot already has (init --force without --config would reset chat, notify and heal)."""
+    cmd = ["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir, "init", "--force",
+           "--config", os.path.join(pilot_dir, "config.json"), "--no-apply-tracks"]
+    for flag, key in (("--dots-py", "dots_py"), ("--dots-monitor-py", "dots_monitor_py")):
+        if isinstance(cfg.get(key), str) and cfg[key]:
+            cmd += [flag, cfg[key]]
+    return f"check that {path} is a release you trust, then re-pin: {shlex.join(cmd)}"
 
 
 def _verify_dots_pin(cfg):
@@ -1207,7 +1268,7 @@ def _verify_monitor_pin(cfg):
     return True, mon_abs, actual, None
 
 
-def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None):
+def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None, timeout=120):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DOTS_AUTO_UPDATE"] = "0"
@@ -1264,14 +1325,14 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
         cmd = [sys.executable, "-I", "-B", "-c", runner, str(fd), apath, expected_sha256] + list(args)
         try:
             proc = subprocess.run(
-                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, pass_fds=(fd,)
+                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, pass_fds=(fd,)
             )
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
     else:
         cmd = [sys.executable, dots_py] + list(args)
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     if check and proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
     return proc
@@ -1389,6 +1450,551 @@ def _perform_daemon_heal(cfg, ledger, pilot_dir):
     except OSError as exc:
         return False, f"os_error:{exc.errno}"
 
+
+def _daemon_health_cfg(cfg):
+    dh = cfg.get("daemon_health")
+    return dh if isinstance(dh, dict) else {}
+
+
+def _wgpt_data_dir(cfg):
+    """The Web GPT Agent daemon data dir this pilot looks after: daemon_health.data_dir, or the parent of the
+    daemon_health.sessions_dir it already scans. None when neither is set; one pilot never picks another
+    dot's daemon on its own."""
+    dh = _daemon_health_cfg(cfg)
+    raw = dh.get("data_dir")
+    if not raw and dh.get("sessions_dir"):
+        raw = os.path.dirname(os.path.expanduser(str(dh["sessions_dir"]).rstrip("/")))
+    return os.path.abspath(os.path.expanduser(str(raw))) if raw else None
+
+
+def _wgpt_runtime(data_dir):
+    """The running daemon's own descriptor (owner-only runtime.json), or None when no live daemon owns data_dir."""
+    try:
+        raw, _ = _safe_read_regular_bytes(os.path.join(data_dir, "runtime.json"), max_bytes=MAX_JSON_BYTES)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("pid"), int) or not isinstance(doc.get("socket_path"), str) \
+            or not isinstance(doc.get("installation_id"), str):
+        return None
+    try:
+        os.kill(doc["pid"], 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    return doc
+
+
+def _wgpt_cli_argv(cfg, rt):
+    """argv for the daemon's own `wgpt` CLI: daemon_health.wgpt_cli, `wgpt` on PATH, or the cli/ next to the
+    running daemon build (read from /proc/<pid>/cmdline on Linux)."""
+    configured = _daemon_health_cfg(cfg).get("wgpt_cli")
+    if configured:
+        return _parse_argv_json(configured, "daemon_health.wgpt_cli")
+    on_path = shutil.which("wgpt")
+    if on_path:
+        return [on_path]
+    try:
+        with open(f"/proc/{rt['pid']}/cmdline", "rb") as fh:
+            argv = [part.decode("utf-8", "replace") for part in fh.read().split(b"\0") if part]
+    except OSError:
+        return None
+    if len(argv) >= 2 and argv[1].endswith(os.path.join("daemon", "index.js")):
+        cli = os.path.join(os.path.dirname(os.path.dirname(argv[1])), "cli", "index.js")
+        if os.path.isfile(cli):
+            return [argv[0], cli]
+    return None
+
+
+def _wgpt_terminal(cfg, data_dir, rt, action):
+    """Run `wgpt terminal <status|archive> --json` against the daemon that owns data_dir; returns (doc, error).
+
+    `archive` is the daemon's own operator recovery: it saves the unread output of exited sessions under
+    <data_dir>/terminal-archives/ and frees exactly those slots. Running commands keep theirs, and an
+    archived session's output can still be read back with write_stdin."""
+    cli = _wgpt_cli_argv(cfg, rt)
+    if not cli:
+        return None, "wgpt CLI not found (set daemon_health.wgpt_cli)"
+    with contextlib.ExitStack() as stack:
+        target_dir = data_dir
+        sock = rt["socket_path"]
+        if not os.path.exists(os.path.dirname(sock)):
+            # A systemd unit with PrivateTmp=true keeps its socket in the unit's own /tmp. Reach it through the
+            # daemon's mount namespace: the CLI reads only runtime.json from --data-dir, so give it a private
+            # copy that names the same socket by its /proc/<pid>/root path.
+            ns_sock = f"/proc/{rt['pid']}/root{sock}"
+            if not os.path.exists(ns_sock):
+                return None, "control socket unreachable"
+            target_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="wgpt-ns-"))
+            fd = os.open(os.path.join(target_dir, "runtime.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({**rt, "socket_path": ns_sock}, fh)
+        try:
+            proc = subprocess.run(
+                cli + ["terminal", action, "--data-dir", target_dir, "--json"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"wgpt CLI {exc.__class__.__name__}"
+    first = (proc.stdout or "").strip().splitlines()[:1]
+    try:
+        doc = json.loads(first[0]) if first else None
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict):
+        return None, _clean_oneline(_redact_text(proc.stderr or proc.stdout or f"exit={proc.returncode}"))[:200]
+    if isinstance(doc.get("error"), dict):
+        if doc["error"].get("code") == "INVALID_INPUT" \
+                and str(doc["error"].get("message") or "").startswith("unknown command: terminal"):
+            return None, WGPT_TERMINAL_UNSUPPORTED
+        return None, _clean_oneline(_redact_text(doc["error"].get("message") or doc["error"].get("code")))[:200]
+    return doc, None
+
+
+def _wgpt_command_processes(pid):
+    """(names, error): the processes under the daemon pid that still run. Only a direct child of the daemon named
+    as its tunnel helper is left out, with its subtree; a helper name deeper down is a command like any other.
+    Output that does not show the daemon's own row is unreadable, never idle."""
+    try:
+        proc = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm="],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"ps {exc.__class__.__name__}"
+    if proc.returncode != 0:
+        return None, f"ps exit={proc.returncode}"
+    children, own_row = {}, False
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        if int(parts[0]) == pid:
+            own_row = True
+        if not parts[2].startswith("Z"):
+            children.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[3].strip())))
+    if not own_row:
+        return None, f"ps output has no row for daemon pid {pid}"
+    direct = [(child, name) for child, name in children.get(pid, []) if name not in WGPT_DAEMON_HELPERS]
+    names = [_clean_oneline(name) for _, name in direct]
+    todo = [child for child, _ in direct]
+    seen = {pid, *todo}
+    while todo:
+        for child, name in children.get(todo.pop(), []):
+            if child in seen:
+                continue
+            seen.add(child)
+            names.append(_clean_oneline(name))
+            todo.append(child)
+    return names, None
+
+
+def _exited_count(status):
+    sessions = status.get("sessions") if isinstance(status.get("sessions"), list) else []
+    return sum(1 for s in sessions if isinstance(s, dict) and s.get("state") == "exited")
+
+
+def _wgpt_reclaim_terminals(cfg, retained_hits):
+    """Archive exited terminal sessions before they reach the daemon's cap. Returns (ok, detail): ok=None when
+    there is nothing to do, True after an archive, False when one was needed and could not run."""
+    dh = _daemon_health_cfg(cfg)
+    data_dir = _wgpt_data_dir(cfg)
+    if dh.get("archive_exited") is False or not data_dir:
+        return None, "not_configured"
+    rt = _wgpt_runtime(data_dir)
+    if rt is None:
+        return (False, f"no running daemon owns {data_dir}") if retained_hits else (None, "daemon_not_running")
+    status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
+    if status is None:
+        return (False, f"terminal status unavailable:{err}") if retained_hits else (None, "status_unavailable")
+    exited = _exited_count(status)
+    summary = f"exited={exited} reserved={status.get('reserved')}/{status.get('limit')}"
+    if exited == 0 or (exited < _safe_int(dh.get("archive_exited_at"), WGPT_ARCHIVE_EXITED_AT, 1) and not retained_hits):
+        return None, summary
+    report, err = _wgpt_terminal(cfg, data_dir, rt, "archive")
+    if report is None:
+        return False, f"{summary} archive_failed:{err}"
+    return True, (f"{summary} archived={report.get('archived')} reclaimed={report.get('reclaimed')} "
+                  f"reserved_after={report.get('reserved')}")
+
+
+_CONTEXT_DOT_RE = re.compile(r"^Context: Dot=([A-Za-z0-9][A-Za-z0-9._:-]*)", re.MULTILINE)
+
+
+def _wgpt_busy_reason(cfg, data_dir, rt, current=None):
+    """Why the daemon that owns data_dir may be working right now, or None once its own records prove it idle:
+    no terminal command running (`wgpt terminal status`; on a build without it, no process under the daemon
+    besides its tunnel helper), no work in work.sqlite that is active or starting, and no session with an open
+    turn or a tool call in the last WGPT_IDLE_QUIET_MIN minutes. A record that cannot be read proves nothing,
+    so it counts as busy."""
+    status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
+    if err == WGPT_TERMINAL_UNSUPPORTED:
+        names, perr = _wgpt_command_processes(rt["pid"])
+        if names is None:
+            return f"daemon processes unreadable ({perr})"
+        if names:
+            return f"{len(names)} process(es) running under the daemon ({', '.join(sorted(set(names)))[:120]})"
+    elif status is None:
+        return f"terminal status unavailable ({err})"
+    else:
+        running = [s for s in status.get("sessions") or [] if isinstance(s, dict) and s.get("state") == "running"]
+        if running:
+            return f"{len(running)} terminal command(s) running"
+    db = os.path.join(data_dir, "work.sqlite")
+    if os.path.isfile(db):
+        live = os.path.exists(db + "-wal") or os.path.exists(db + "-shm")
+        uri = f"file:{urllib.parse.quote(db)}?mode=ro{'' if live else '&immutable=1'}"
+        marks = ",".join("?" for _ in WGPT_SETTLED_WORK_STATUSES)
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                row = con.execute(f"SELECT work_id, status FROM works WHERE status NOT IN ({marks}) LIMIT 1",
+                                  WGPT_SETTLED_WORK_STATUSES).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            return f"work.sqlite unreadable ({exc.__class__.__name__})"
+        if row:
+            return f"work {_clean_oneline(row[0])} is {_clean_oneline(row[1])}"
+    sess_root = os.path.join(data_dir, "sessions")
+    try:
+        metas = [os.path.join(sess_root, d, "meta.json") for d in os.listdir(sess_root)]
+    except FileNotFoundError:
+        metas = []
+    except OSError as exc:
+        return f"sessions unreadable ({exc.__class__.__name__})"
+    metas = [m for m in metas if os.path.isfile(m)]
+    metas.sort(key=lambda m: os.stat(m).st_mtime, reverse=True)
+    now_ms = (current or _now_utc()).timestamp() * 1000
+    for meta_path in metas[:20]:
+        try:
+            meta = json.loads(_safe_read_regular_bytes(meta_path, max_bytes=MAX_JSON_BYTES)[0].decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return f"session record unreadable: {meta_path}"
+        if not isinstance(meta, dict):
+            continue
+        sid = _clean_oneline(meta.get("id") or os.path.basename(os.path.dirname(meta_path)))
+        if meta.get("activeTurnId"):
+            return f"session {sid} has a turn in progress"
+        last_call = meta.get("lastToolCallAt")
+        if isinstance(last_call, (int, float)) and not isinstance(last_call, bool) \
+                and now_ms - last_call < WGPT_IDLE_QUIET_MIN * 60000:
+            return f"session {sid} made a tool call {max(0, int((now_ms - last_call) / 1000))}s ago"
+    return None
+
+
+def _wgpt_wait_served(data_dir, file_text, wait_sec):
+    """After a restart: True once the daemon now running at data_dir serves file_text, within wait_sec."""
+    deadline = time.monotonic() + wait_sec
+    while True:
+        rt = _wgpt_runtime(data_dir)
+        if rt is not None and _wgpt_standing_state(data_dir, rt)[1] == file_text:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def _wgpt_sync_instructions(cfg, ledger, pilot_dir, dot, cooldown_min, current=None):
+    """The daemon reads config.json only when it starts, and its own settings save writes what it serves back
+    over the file. When config.json holds standing instructions it does not serve yet, restart it once through
+    the opt-in heal (with the heal cooldown) as soon as it is idle, then check that it serves them. A person is
+    told only when heal is off, the daemon stays busy, or the restart did not take. Before that, when this pilot
+    manages the daemon (daemon_health.data_dir set, reapply_instructions not false), config.json is first brought
+    back to the text this pilot renders now."""
+    data_dir = _wgpt_data_dir(cfg)
+    rt = _wgpt_runtime(data_dir) if data_dir else None
+    if rt is None:
+        return
+    dh = _daemon_health_cfg(cfg)
+    if dh.get("data_dir") and dh.get("reapply_instructions", True) is not False:
+        _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_min, current)
+    file_text, served = _wgpt_standing_state(data_dir, rt)
+    if served is not None and served == file_text:
+        ledger.pop("instructions_pending", None)
+        return
+    m = _CONTEXT_DOT_RE.search(file_text)
+    if served is None or not file_text or (m and m.group(1) != dot):
+        return  # nothing to load, or text for another dot: doctor reports both, a restart fixes neither
+    sha = hashlib.sha256(file_text.encode("utf-8")).hexdigest()[:16]
+    pend = ledger.get("instructions_pending")
+    if not isinstance(pend, dict) or pend.get("sha") != sha:
+        pend = ledger["instructions_pending"] = {"sha": sha, "since": _now_iso()}
+    key = f"instructions:{dot}:{sha}"
+    title = f"INSTRUCTIONS_PENDING {dot}"
+    if pend.get("restarted_at"):
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=not_served_after_restart", flush=True)
+        _notify_once(cfg, ledger, key, title, f"the daemon at {data_dir} was restarted but still serves other standing "
+                     "instructions than its config.json; restart it by hand", cooldown_min, current)
+        return
+    if not dh.get("heal"):
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=pending heal=off", flush=True)
+        _notify_once(cfg, ledger, key, title, f"the daemon at {data_dir} serves its old standing instructions until it "
+                     "restarts; restart it when no command is running", cooldown_min, current)
+        return
+    busy = _wgpt_busy_reason(cfg, data_dir, rt, current)
+    if busy:
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=pending busy={_clean_oneline(busy)}", flush=True)
+        waited = _age_min(pend.get("since"), current=current)
+        if waited is not None and waited >= WGPT_BUSY_NOTIFY_MIN:
+            _notify_once(cfg, ledger, key, title, f"the daemon at {data_dir} has served its old standing instructions "
+                         f"for {int(waited)}m because it stays busy ({busy}); restart it when that ends",
+                         cooldown_min, current)
+        return
+    healed, detail = _perform_daemon_heal(cfg, ledger, pilot_dir)
+    if not healed:
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=pending heal={_clean_oneline(detail)}", flush=True)
+        if not detail.startswith("cooldown_active"):
+            _notify_once(cfg, ledger, key, title, f"restarting the daemon at {data_dir} to load its new standing "
+                         f"instructions failed ({detail}); restart it by hand", cooldown_min, current)
+        return
+    pend["restarted_at"] = _now_iso()
+    served_now = _wgpt_wait_served(data_dir, file_text, _safe_int(dh.get("restart_wait_sec"), WGPT_RESTART_WAIT_SEC, 0))
+    print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=restarted served={str(served_now).lower()}", flush=True)
+    if served_now:
+        ledger.pop("instructions_pending", None)
+    else:
+        _notify_once(cfg, ledger, key, title, f"the daemon at {data_dir} was restarted but still serves other standing "
+                     "instructions than its config.json; restart it by hand", cooldown_min, current)
+
+
+def _read_log_range(path, start, end):
+    """Complete lines of path between byte offsets start and end (at most WGPT_LOG_MAX_READ of the newest), and
+    the offset after the last complete line."""
+    skipped = end - start > WGPT_LOG_MAX_READ
+    begin = end - WGPT_LOG_MAX_READ if skipped else start
+    with open(path, "rb") as fh:
+        fh.seek(begin)
+        raw = fh.read(end - begin)
+    cut = raw.rfind(b"\n") + 1
+    lines = raw[:cut].decode("utf-8", "replace").splitlines()
+    return (lines[1:] if skipped else lines), begin + cut
+
+
+def _wgpt_new_log_lines(data_dir, pos):
+    """app.log lines the daemon wrote since pos ({ino, pos}), including the rest of a file it rotated to
+    app.log.1 meanwhile, and the new position. A first look starts at the end: history is not news."""
+    path = os.path.join(data_dir, "app.log")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return [], pos
+    if not isinstance(pos, dict) or not isinstance(pos.get("ino"), int) or not isinstance(pos.get("pos"), int):
+        return [], {"ino": st.st_ino, "pos": st.st_size}
+    lines = []
+    start = pos["pos"]
+    if pos["ino"] != st.st_ino:
+        with contextlib.suppress(OSError):
+            old = os.stat(path + ".1")
+            if old.st_ino == pos["ino"] and old.st_size >= start:
+                lines += _read_log_range(path + ".1", start, old.st_size)[0]
+        start = 0
+    elif st.st_size < start:
+        start = 0
+    try:
+        more, end = _read_log_range(path, start, st.st_size)
+    except OSError:
+        return lines, pos
+    return lines + more, {"ino": st.st_ino, "pos": end}
+
+
+def _wgpt_daemon_events(cfg, ledger, dot):
+    """What the daemon Dots reaches this host through did since the last tick that a person should hear about,
+    as (kind, title, one line naming the action): a restart this pilot did not ask for (an unclean one is a
+    kill, such as the out-of-memory kill systemd restarts without a word), tunnel loss, and tool calls filed
+    under "Unattributed activity"."""
+    data_dir = _wgpt_data_dir(cfg)
+    if not data_dir:
+        return []
+    prev = ledger.get("daemon_watch") if isinstance(ledger.get("daemon_watch"), dict) else {}
+    lines, log_pos = _wgpt_new_log_lines(data_dir, prev.get("log"))
+    watch = dict(prev, log=log_pos)
+    parsed = [(m.group(1), m.group(2)) for m in (_WGPT_LOG_LINE_RE.match(ln) for ln in lines) if m]
+    out = []
+    rt = _wgpt_runtime(data_dir)
+    if rt is not None:
+        instance = str(rt.get("instance_id") or rt.get("started_at") or rt["pid"])
+        if prev.get("instance") and instance != prev["instance"]:
+            heal_at, seen_at = _parse_iso(ledger.get("last_heal_at")), _parse_iso(prev.get("seen_at"))
+            if heal_at is not None and seen_at is not None and heal_at >= seen_at:
+                print(f"PILOT_DAEMON_RESTART dot={dot} by=pilot pid={rt['pid']}", flush=True)
+            else:
+                clean = any(_WGPT_LOG_STOP_RE.match(msg) for _, msg in parsed)
+                how = "after a clean stop" if clean else "without a clean stop (it was killed, for example out of memory)"
+                out.append(("restart", f"DAEMON_RESTARTED {dot}",
+                            f"the daemon at {data_dir} restarted {how} at {_clean_oneline(rt.get('started_at') or '-')} "
+                            f"(pid {prev.get('pid')} -> {rt['pid']}); if it repeats, check its service log for the cause"))
+        watch.update(instance=instance, pid=rt["pid"], seen_at=_now_iso())
+    lost = [(t, msg) for t, msg in parsed if _WGPT_LOG_TUNNEL_LOST_RE.match(msg)]
+    if lost:
+        out.append(("tunnel", f"DAEMON_TUNNEL {dot}",
+                    f"the daemon at {data_dir} lost its tunnel {len(lost)} time(s), last at {lost[-1][0]} "
+                    f"({_clean_oneline(lost[-1][1])[:160]}); if Dots cannot reach this host, pick the tunnel again in ChatGPT"))
+    unattributed = [t for t, msg in parsed if _WGPT_LOG_UNATTRIBUTED_RE.match(msg)]
+    if unattributed:
+        out.append(("unattributed", f"DAEMON_UNATTRIBUTED {dot}",
+                    f"the daemon at {data_dir} filed {len(unattributed)} tool call(s) since {unattributed[0]} under "
+                    "Unattributed activity (no page evidence); keep the dot's ChatGPT page open in the daemon's browser"))
+    ledger["daemon_watch"] = watch
+    return out
+
+
+def _program_problem(argv):
+    """None when argv's program exists and this user may run it, else what is wrong with it."""
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or not argv[0]:
+        return "no command configured"
+    prog = argv[0]
+    path = os.path.expanduser(prog) if os.sep in prog else shutil.which(prog)
+    if not path or not os.path.exists(path):
+        return f"{prog} not found"
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return f"{prog} is not executable"
+    return None
+
+
+def _cdp_unreachable(cdp_url, timeout=3):
+    """None when a browser answers the loopback DevTools endpoint's /json/version, else why not."""
+    scheme, host, port = _validate_cdp_url(cdp_url)
+    url_host = f"[{host}]" if ":" in host else host
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    try:
+        with opener.open(urllib.request.Request(f"{scheme}://{url_host}:{port}/json/version", method="GET"),
+                         timeout=timeout) as resp:
+            doc = json.loads(resp.read(MAX_JSON_BYTES).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return _clean_oneline(f"{exc.__class__.__name__}: {exc}")[:160]
+    if not isinstance(doc, dict) or not doc.get("Browser"):
+        return "the answer is not a DevTools version document"
+    return None
+
+
+def _doctor_host_commands(cfg, add_check):
+    """Each external command this config would run: present, or missing with what needs it."""
+    dh = _daemon_health_cfg(cfg)
+    mon = {}
+    if cfg.get("monitor_config"):
+        with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
+            mon = json.loads(_safe_read_regular_bytes(cfg["monitor_config"], max_bytes=MAX_JSON_BYTES)[0].decode("utf-8"))
+    mon = mon if isinstance(mon, dict) else {}
+    hosts = {str(s.get("host") or "local") for s in (mon.get("activity") or []) if isinstance(s, dict)}
+    hosts.add(str((mon.get("ledger") or {}).get("host") or "local") if isinstance(mon.get("ledger"), dict) else "local")
+    remote = sorted(h for h in hosts if h not in ("local", "localhost", ""))
+    heal_launchctl = bool(dh.get("heal")) and not dh.get("heal_cmd")
+    wants = {
+        "git": (True, "subdots contracts and git hooks read `git status`; install git"),
+        "ssh": (bool(remote), f"monitor_config reads remote hosts {remote}; install OpenSSH and set up key login"),
+        "gh": (bool((mon.get("github") or {}).get("enabled")) if isinstance(mon.get("github"), dict) else False,
+               "monitor_config github.enabled needs the GitHub CLI; install gh and run `gh auth login`"),
+        "launchctl": (heal_launchctl and sys.platform == "darwin",
+                      "daemon_health.heal without heal_cmd restarts a launchd unit; on Linux set heal_cmd instead"),
+    }
+    for name, (needed, guidance) in wants.items():
+        found = shutil.which(name)
+        if found:
+            add_check(f"cmd_{name}", True, found)
+        elif needed:
+            add_check(f"cmd_{name}", False, f"missing: {guidance}")
+        else:
+            add_check(f"cmd_{name}", True, "not installed; this config does not use it")
+    if heal_launchctl and sys.platform != "darwin":
+        add_check("daemon_heal_cmd", False, "heal is on without heal_cmd and launchctl exists only on macOS; set daemon_health.heal_cmd")
+
+
+def _doctor_dot_rules(cfg, dots_py, ops_base, add_check):
+    """The pinned dots.py checks, and fixes, the assignment rule block in this pilot's dot's own custom
+    instructions. Checked only when dots.json gives the dot a chat link: like the other checks, doctor looks at
+    what the config uses."""
+    dot = cfg.get("dot")
+    if not isinstance(dot, str):
+        return
+    try:
+        proc = _run_dots(dots_py, ops_base, ["dot-rules", "--dot", dot, "--json"],
+                         expected_sha256=cfg.get("dots_sha256"), timeout=900)
+    except subprocess.TimeoutExpired:
+        add_check("dot_rules", False, f"{dot}: dots.py dot-rules gave no answer in 900s")
+        return
+    if proc.returncode == 2:  # the dot is not in dots.json
+        return
+    try:
+        res = json.loads(proc.stdout)["dots"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        add_check("dot_rules", False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300])
+        return
+    if res.get("code") == "no_link":
+        return
+    if res.get("state") in ("unchanged", "added", "updated"):
+        add_check("dot_rules", True, f"{dot} {res['state']} pin={res.get('pin')} sha={res.get('sha')}"
+                  + (f" backup={res['backup']}" if res.get("backup") else ""))
+    else:
+        add_check("dot_rules", False, f"{dot}: {res.get('reason')}; {res.get('action')}")
+
+
+def _doctor_wgpt_daemon(cfg, add_check):
+    """The Web GPT Agent daemon Dots reaches this host through: running, terminal slots reachable, and the
+    standing instructions it actually serves (non-empty, equal to config.json, naming this pilot's dot).
+    daemon_health.data_dir requires that daemon to run; a data dir only derived from sessions_dir is checked
+    while a daemon runs there. Skipped when neither is configured."""
+    data_dir = _wgpt_data_dir(cfg)
+    if not data_dir:
+        add_check("wgpt_daemon", True, "not configured (set daemon_health.data_dir to check the daemon Dots uses)")
+        return
+    rt = _wgpt_runtime(data_dir)
+    if rt is None:
+        if _daemon_health_cfg(cfg).get("data_dir"):
+            add_check("wgpt_daemon", False, f"no running Web GPT Agent daemon owns {data_dir}; Dots cannot reach this host until its service runs")
+        else:
+            add_check("wgpt_daemon", True, f"no daemon runs at {data_dir} (derived from daemon_health.sessions_dir); "
+                                           "set daemon_health.data_dir to require one")
+        return
+    add_check("wgpt_daemon", True, f"pid={rt['pid']} data_dir={data_dir} version={rt.get('version')}")
+    status, err = _wgpt_terminal(cfg, data_dir, rt, "status")
+    if err == WGPT_TERMINAL_UNSUPPORTED:
+        heal = bool(_daemon_health_cfg(cfg).get("heal"))
+        add_check("wgpt_terminal", heal, f"{WGPT_TERMINAL_UNSUPPORTED}: idle is read from the processes under it, and "
+                  "only a restart frees its terminal slots" + ("" if heal else "; turn on daemon_health.heal so the "
+                  "pilot restarts it, or run a daemon build that has `wgpt terminal`"))
+    else:
+        add_check("wgpt_terminal", status is not None,
+                  f"exited={_exited_count(status)} reserved={status.get('reserved')}/{status.get('limit')}" if status
+                  else f"terminal status unavailable ({err}); exited sessions cannot be archived automatically")
+    file_text, served = _wgpt_standing_state(data_dir, rt)
+    m = _CONTEXT_DOT_RE.search(file_text)
+    if not file_text:
+        add_check("wgpt_instructions", False, "config.json mcp.instructions is empty; run `wgpt-instructions apply`, then restart the daemon")
+    elif m and cfg.get("dot") and m.group(1) != cfg["dot"]:
+        add_check("wgpt_instructions", False, f"instructions name Dot={m.group(1)} but this pilot's dot is {cfg['dot']}; re-render with --dot {cfg['dot']}")
+    elif served is None:
+        add_check("wgpt_instructions", False, "could not read the running daemon's initialize instructions")
+    elif served != file_text:
+        add_check("wgpt_instructions", False, "the running daemon serves other instructions than config.json; run `check`, then restart the daemon")
+    else:
+        add_check("wgpt_instructions", True, f"served sha256={hashlib.sha256(served.encode('utf-8')).hexdigest()[:16]}")
+
+
+def _wgpt_standing_state(data_dir, rt):
+    """(file_text, served_text) of the daemon's standing mcp.instructions. served_text is what a fresh MCP
+    initialize returns now ('' when the daemon serves none), or None when the probe cannot run."""
+    try:
+        raw, _ = _safe_read_regular_bytes(os.path.join(data_dir, "config.json"), max_bytes=MAX_JSON_BYTES)
+        mcp = (json.loads(raw.decode("utf-8")) or {}).get("mcp") or {}
+        file_text = str(mcp.get("instructions") or "").strip()
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        file_text = ""
+    url = ((rt.get("mcp") or {}) if isinstance(rt.get("mcp"), dict) else {}).get("core")
+    parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if not parsed or parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return file_text, None
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "dots_pilot-doctor", "version": VERSION}}}).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read(1024 * 1024).decode("utf-8", "replace")
+        data_lines = [ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:")]
+        served = json.loads(data_lines[-1] if data_lines else text)["result"].get("instructions") or ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return file_text, None
+    return file_text, served.split(WGPT_STANDING_MARKER, 1)[1].strip() if WGPT_STANDING_MARKER in served else ""
 
 def cmd_init(args):
     pilot_dir = _ensure_private_dir(args.pilot_dir)
@@ -1633,12 +2239,13 @@ def cmd_sentinel(args):
     return 0
 
 
-def _drain_sentinel_queue(pilot_dir):
+def _read_sentinel_queue(pilot_dir):
+    """Events the sentinel queued, left in place: the tick empties the queue only after it has dispatched
+    them and saved its ledger, so a tick that crashes on the way hands them to the next one."""
     qpath = os.path.join(pilot_dir, "sentinel_queue.jsonl")
     if not os.path.lexists(qpath):
         return []
     raw = _read_private_bytes(qpath, pilot_dir, require_strict_mode=True).decode("utf-8", errors="replace")
-    _write_private_atomic(qpath, "", pilot_dir)
     out = []
     for ln in raw.splitlines():
         if not ln.strip():
@@ -1652,16 +2259,31 @@ def _drain_sentinel_queue(pilot_dir):
     return out
 
 
-def _run_once_locked(cfg, pilot_dir):
-    ok, dots_py, actual_sha, err = _verify_dots_pin(cfg)
-    if not ok:
-        print(f"PILOT_ERROR {err}", flush=True)
-        return 2
-    ops_base = os.path.abspath(os.path.expanduser(cfg.get("ops_base") or DEFAULT_OPS_BASE))
-    dot = _validate_token("dot", cfg["dot"])
-    project = _validate_token("project", cfg["project"])
-    cooldown_min = _safe_int(cfg.get("cooldown_min"), 10, 1)
+# A notify ring the pinned dots.py could not fill: it names the placeholder it has no value for.
+_NOTIFY_UNFILLED_RE = re.compile(
+    r"^WATCH_(?:NOTIFY|LOOP_CIRCUIT_OPEN|LOOP_STATE_UNREADABLE) .*?\b(?:exit|notify)=missing=([a-z]+)")
 
+
+def _tell_notify_unfilled(cfg, ledger, pilot_dir, dot, dots_py, pin_sha, key):
+    """The pinned dots.py has no value for a placeholder of this pilot's notify command, so watch never runs it
+    and no notice reaches a person: say so once per pin, naming the release mismatch and the re-pin."""
+    print(f"PILOT_NOTIFY_UNFILLED dot={dot} missing={key}", flush=True)
+    told = ledger.get("notify_unfilled") if isinstance(ledger.get("notify_unfilled"), dict) else {}
+    if told.get("dots_sha256") == pin_sha:
+        return
+    ok_n, detail = _send_notification(
+        cfg, f"NOTIFY_TEMPLATE_MISMATCH {dot}",
+        f"the pinned {dots_py} cannot fill this pilot's notify command (no {{{key}}}), so watch notices never reach "
+        f"you; install the dots.py from the same release as {os.path.abspath(__file__)}, then "
+        + _repin_action(cfg, pilot_dir, dots_py))
+    if ok_n:
+        ledger["notify_unfilled"] = {"dots_sha256": pin_sha, "missing": key, "t": _now_iso()}
+    else:
+        print(f"PILOT_NOTIFY_ERROR notify_unfilled:{dot} {_clean_oneline(detail)}", flush=True)
+
+
+def _run_once_locked(cfg, pilot_dir):
+    cooldown_min = _safe_int(cfg.get("cooldown_min"), 10, 1)
     ledger_path = os.path.join(pilot_dir, "ledger.json")
     ledger = _load_private_json(ledger_path, pilot_dir, default={})
     if not isinstance(ledger, dict):
@@ -1669,10 +2291,22 @@ def _run_once_locked(cfg, pilot_dir):
     ledger.setdefault("wake_cooldowns", {})
     ledger.setdefault("notify_cooldowns", {})
 
+    ok, dots_py, actual_sha, err = _verify_dots_pin(cfg)
+    if not ok:
+        # A changed dots.py (a self-update, an edit) stops every tick until the owner re-pins: the pin is the
+        # check that the code this pilot runs unattended is the code the owner chose, so it is never re-pinned
+        # automatically. Say so once per cooldown instead of stopping in silence.
+        print(f"PILOT_ERROR {err}", flush=True)
+        _notify_once(cfg, ledger, "pin:dots_py", f"PILOT_STOPPED {_clean_oneline(cfg.get('dot') or '-')}",
+                     f"dots.py pin check failed ({err}); {_repin_action(cfg, pilot_dir, dots_py)}", cooldown_min)
+        _write_private_atomic(ledger_path, json.dumps(ledger, ensure_ascii=False, indent=1) + "\n", pilot_dir)
+        return 2
+    ops_base = os.path.abspath(os.path.expanduser(cfg.get("ops_base") or DEFAULT_OPS_BASE))
+    dot = _validate_token("dot", cfg["dot"])
+    project = _validate_token("project", cfg["project"])
+
     nonce = secrets.token_hex(16)
     nonce_path = os.path.join(pilot_dir, "active_nonce.json")
-    qpath = os.path.join(pilot_dir, "sentinel_queue.jsonl")
-    _write_private_atomic(qpath, "", pilot_dir)
     _write_private_atomic(nonce_path, json.dumps({"nonce": nonce, "t": _now_iso(), "pid": os.getpid()}) + "\n", pilot_dir)
 
     script_self = os.path.abspath(__file__)
@@ -1680,7 +2314,7 @@ def _run_once_locked(cfg, pilot_dir):
     wake_cmd = base_sentinel + ["--kind", "wake", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--age", "{age}"]
     fill_cmd = base_sentinel + ["--kind", "fill", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
     idle_cmd = base_sentinel + ["--kind", "idle", "--dot", "{dot}", "--agent", "{agent}", "--project", project, "--id", "{id}", "--why", "{why}", "--lanes", "{lanes}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
-    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--age", "{age}"]
+    notify_cmd = base_sentinel + ["--kind", "notify", "--dot", dot, "--agent", "{agent}", "--project", "{project}", "--id", "{id}", "--why", "{why}", "--track", "{track}", "--task", "{task}", "--age", "{age}"]
 
     watch_state = os.path.join(pilot_dir, "watch-state.json")
     watch_out = ""
@@ -1714,7 +2348,10 @@ def _run_once_locked(cfg, pilot_dir):
             print(f"PILOT_WATCH_WARN exit={proc.returncode} detail={_clean_oneline(_redact_text(watch_out))}", flush=True)
         else:
             for wline in watch_out.splitlines():
-                if "WATCH_ERROR" in wline or "WATCH_TOOL_CHANGED" in wline:
+                unfilled = _NOTIFY_UNFILLED_RE.match(wline)
+                if unfilled:
+                    _tell_notify_unfilled(cfg, ledger, pilot_dir, dot, dots_py, actual_sha, unfilled.group(1))
+                elif "WATCH_ERROR" in wline or "WATCH_TOOL_CHANGED" in wline:
                     print(f"PILOT_WATCH_WARN {_clean_oneline(_redact_text(wline))}", flush=True)
                 elif wline.startswith(("WATCH_VM_UNREGISTERED", "WATCH_VM_ANCHOR_MISSING", "WATCH_VM_ANCHOR_DRIFT")):
                     clean_vm = _clean_oneline(_redact_text(wline))
@@ -1724,7 +2361,7 @@ def _run_once_locked(cfg, pilot_dir):
         with contextlib.suppress(OSError):
             os.unlink(nonce_path)
 
-    events = _drain_sentinel_queue(pilot_dir)
+    events = _read_sentinel_queue(pilot_dir)
 
     # Check monitor / daemon health cleanly (read-only, pinned & TOCTOU-safe)
     daemon_events = []
@@ -1733,6 +2370,9 @@ def _run_once_locked(cfg, pilot_dir):
         ok_mon, mon_abs, _, mon_err = _verify_monitor_pin(cfg)
         if not ok_mon:
             print(f"PILOT_MONITOR_WARN {_clean_oneline(_redact_text(mon_err))}", flush=True)
+            _notify_once(cfg, ledger, "pin:dots_monitor_py", f"PILOT_MONITOR_OFF {dot}",
+                         f"dots_monitor.py pin check failed ({mon_err}); daemon and stuck-work checks are off until "
+                         f"re-pinned; {_repin_action(cfg, pilot_dir, mon_abs)}", cooldown_min)
         else:
             try:
                 mon_mod = _load_pinned_module("dots_monitor", mon_abs, expected_sha256=cfg.get("monitor_sha256"))
@@ -1795,11 +2435,18 @@ def _run_once_locked(cfg, pilot_dir):
             print(f"PILOT_CHAT_ERROR {detail_chat}", flush=True)
             notify_events.append({"dot": dot, "agent": "-", "why": f"chat_error:{detail_chat}"})
 
-    # Process daemon_health limits & opt-in self-heal
+    # Daemon terminal slots: archive exited sessions through the daemon's own CLI before they fill the cap,
+    # and restart the unit only if the opt-in heal is configured and the cap is still being hit.
     dh_map = ((mon_snap or {}).get("dots") or {}).get(dot, {}).get("daemon_health") or {}
     retained_hits = sum(_safe_int((v or {}).get("retained_limit_hits"), 0, 0) for v in dh_map.values() if isinstance(v, dict))
+    archived, archive_detail = _wgpt_reclaim_terminals(cfg, retained_hits)
+    if archived is not None:
+        print(f"PILOT_TERMINAL_ARCHIVE dot={dot} ok={str(archived).lower()} {archive_detail}", flush=True)
     if retained_hits > 0:
-        healed, heal_detail = _perform_daemon_heal(cfg, ledger, pilot_dir)
+        if archived:
+            healed, heal_detail = True, f"terminal_archive {archive_detail}"
+        else:
+            healed, heal_detail = _perform_daemon_heal(cfg, ledger, pilot_dir)
         print(f"PILOT_DAEMON_LIMIT dot={dot} healed={str(healed).lower()} detail={heal_detail}", flush=True)
         nkey = f"daemon_limit:{dot}"
         if not _cooldown_active(ledger["notify_cooldowns"], nkey, cooldown_min, current=current):
@@ -1807,11 +2454,41 @@ def _run_once_locked(cfg, pilot_dir):
             if ok_n:
                 ledger["notify_cooldowns"][nkey] = _now_iso()
 
+    # Standing instructions config.json holds but the running daemon does not serve yet: restart it once it is idle.
+    _wgpt_sync_instructions(cfg, ledger, pilot_dir, dot, cooldown_min, current=current)
+    # Daemon restarts, tunnel loss and unattributed calls since the last tick, told once per cooldown each.
+    wgpt_events = _wgpt_daemon_events(cfg, ledger, dot)
+    for kind, title, line in wgpt_events:
+        print(f"PILOT_DAEMON_EVENT dot={dot} kind={kind}", flush=True)
+        _notify_once(cfg, ledger, f"daemon_event:{dot}:{kind}", title, line, cooldown_min, current)
+
     # Notify on circuit open / blocked tracks or WATCH_NOTIFY
     for ev in notify_events:
-        nkey = f"notify:{ev.get('dot')}:{ev.get('id') or ev.get('why')}"
+        why, track = ev.get("why"), ev.get("track")
+        if why == "LOOP_CIRCUIT_OPEN":
+            # dots.py watch rings once per opening: the track stopped itself and waits for a person
+            blocks = next((lt.get("consecutive_blocks") for lt in loop_tracks
+                           if isinstance(lt, dict) and lt.get("track") == track), None)
+            nkey = f"notify:{ev.get('dot')}:{why}:{track}"
+            title = f"{why} {ev.get('dot')}/{track}"
+            line = (f"loop track {track} stopped itself after {blocks if blocks is not None else 'repeated'} consecutive "
+                    f"blocks; review its blocked items, then run: "
+                    + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume",
+                                                                             str(ev.get("dot")), str(track)]))
+        elif why == "LOOP_STATE_UNREADABLE":
+            # a held state stops the track until a person repairs it. dots.py names the repair in `loop status`
+            # (state_fix); {task} carries it too, but cut at 200 characters, so it is only the fallback.
+            nkey = f"notify:{ev.get('dot')}:{why}:{track}"
+            title = f"{why} {ev.get('dot')}/{track}"
+            fix = next((lt.get("state_fix") for lt in loop_tracks
+                        if isinstance(lt, dict) and lt.get("track") == track and lt.get("state_fix")), None)
+            line = f"loop track {track} is held because its state cannot be read; {fix or ev.get('task')}"
+        else:
+            nkey = f"notify:{ev.get('dot')}:{ev.get('id') or why}"
+            title = f"WATCH_NOTIFY {ev.get('dot')}"
+            line = f"agent={ev.get('agent')} id={ev.get('id')} why={why}"
         if not _cooldown_active(ledger["notify_cooldowns"], nkey, cooldown_min, current=current):
-            ok_n, _ = _send_notification(cfg, f"WATCH_NOTIFY {ev.get('dot')}", f"agent={ev.get('agent')} id={ev.get('id')} why={ev.get('why')}")
+            ok_n, _ = _send_notification(cfg, title, line)
             if ok_n:
                 ledger["notify_cooldowns"][nkey] = _now_iso()
 
@@ -1833,6 +2510,33 @@ def _run_once_locked(cfg, pilot_dir):
                 if ok_n:
                     ledger["notify_cooldowns"][nkey] = _now_iso()
 
+    # Stuck work the pinned monitor reports under dots.<DOT>.stuck: one notification per finding, naming the
+    # action that clears it. A finding is forgotten once a successful read no longer shows it, and told again
+    # if it comes back after the cooldown.
+    if mon_snap is not None:
+        dot_snap = (mon_snap.get("dots") or {}).get(dot) or {}
+        told = ledger.setdefault("stuck_told", {})
+        present = set()
+        for finding in dot_snap.get("stuck") or []:
+            if not isinstance(finding, dict):
+                continue
+            skey = f"{finding.get('kind')}:{finding.get('id')}"
+            present.add(skey)
+            rec = told.get(skey) if isinstance(told.get(skey), dict) else {}
+            if rec.get("open") or _cooldown_active(rec, "t", cooldown_min, current=current):
+                continue
+            ok_n, _ = _send_notification(cfg, f"STUCK {dot}", finding.get("line") or f"{skey}: {finding.get('action')}")
+            if ok_n:
+                told[skey] = {"t": _now_iso(), "open": True}
+        checked = dot_snap.get("stuck_checked") or {}
+        for skey, rec in list(told.items()):
+            if skey in present or not isinstance(rec, dict) or not checked.get(skey.split(":", 1)[0]):
+                continue
+            if _cooldown_active(rec, "t", cooldown_min, current=current):
+                rec["open"] = False
+            else:
+                del told[skey]
+
     # Optional concise board heartbeat chat post (disabled when 0)
     hb_min = _safe_int((cfg.get("chat") or {}).get("board_heartbeat_min"), 30, 0)
     if hb_min > 0 and not eligible_wakes:
@@ -1847,9 +2551,11 @@ def _run_once_locked(cfg, pilot_dir):
                     ledger["last_chat_heartbeat_at"] = _now_iso()
 
     _write_private_atomic(ledger_path, json.dumps(ledger, ensure_ascii=False, indent=1) + "\n", pilot_dir)
+    # every queued event is dispatched and the ledger that remembers it is saved: only now empty the queue
+    _write_private_atomic(os.path.join(pilot_dir, "sentinel_queue.jsonl"), "", pilot_dir)
     _write_private_atomic(
         os.path.join(pilot_dir, "heartbeat.json"),
-        json.dumps({"v": 1, "t": _now_iso(), "pid": os.getpid(), "dot": dot, "wakes": len(eligible_wakes), "notifies": len(notify_events), "daemon_events": len(daemon_events)}, indent=1) + "\n",
+        json.dumps({"v": 1, "t": _now_iso(), "pid": os.getpid(), "dot": dot, "wakes": len(eligible_wakes), "notifies": len(notify_events), "daemon_events": len(daemon_events) + len(wgpt_events)}, indent=1) + "\n",
         pilot_dir,
     )
     print(f"PILOT_TICK dot={dot} wakes={len(eligible_wakes)} notifies={len(notify_events)} tracks={len(loop_tracks)}", flush=True)
@@ -1879,7 +2585,8 @@ def _stop_quiet(signum, frame):
 
 def cmd_run(args):
     pilot_dir = _ensure_private_dir(args.pilot_dir)
-    cfg = _load_private_json(os.path.join(pilot_dir, "config.json"), pilot_dir)
+    cfg_path = os.path.join(pilot_dir, "config.json")
+    cfg = _load_private_json(cfg_path, pilot_dir)
     if not isinstance(cfg, dict):
         _die("pilot config.json missing; run dots_pilot.py init first")
     interval = _safe_int(args.interval, _safe_int(cfg.get("interval_sec"), 180, 15), 15)
@@ -1893,7 +2600,15 @@ def cmd_run(args):
             if not locked:
                 print("PILOT_SKIP reason=pilot_locked", flush=True)
             else:
-                _run_once_locked(cfg, pilot_dir)
+                # A tick that crashes leaves its queued events for the next one; the loop itself keeps running.
+                # config.json is read again each tick, so a re-pin (`init --force`) applies without a restart.
+                try:
+                    cfg = _load_private_json(cfg_path, pilot_dir)
+                    if not isinstance(cfg, dict):
+                        raise ValueError("config.json is not a JSON object")
+                    _run_once_locked(cfg, pilot_dir)
+                except Exception as exc:
+                    print(f"PILOT_TICK_ERROR {exc.__class__.__name__}: {_clean_oneline(_redact_text(str(exc)))}", flush=True)
         tick += 1
         if max_ticks > 0 and tick >= max_ticks:
             return 0
@@ -2025,23 +2740,32 @@ def cmd_doctor(args):
 
     if isinstance(cfg, dict):
         ok_pin, dots_py, _, pin_err = _verify_dots_pin(cfg)
-        add_check("dots_py_pin", ok_pin, dots_py if ok_pin else pin_err)
+        add_check("dots_py_pin", ok_pin, dots_py if ok_pin else f"{pin_err}; `once`/`run` stop until then; "
+                  f"{_repin_action(cfg, pilot_dir, dots_py)}")
         ok_mon_pin, mon_abs, _, mon_pin_err = _verify_monitor_pin(cfg)
-        add_check("dots_monitor_py_pin", ok_mon_pin, mon_abs if ok_mon_pin else mon_pin_err)
+        add_check("dots_monitor_py_pin", ok_mon_pin, mon_abs if ok_mon_pin else (
+            f"{mon_pin_err}; {_repin_action(cfg, pilot_dir, mon_abs)}" if mon_abs else mon_pin_err))
         ops_base = os.path.abspath(os.path.expanduser(cfg.get("ops_base") or DEFAULT_OPS_BASE))
         add_check("ops_base", os.path.isdir(ops_base), ops_base)
         chat = cfg.get("chat") or {}
         tr = chat.get("transport") or "stdout"
         if tr == "aside":
+            cdp_url = chat.get("cdp_url") or "http://127.0.0.1:9222"
             try:
                 _validate_aside_target(chat.get("target_url"))
-                _validate_cdp_url(chat.get("cdp_url") or "http://127.0.0.1:9222")
-                add_check("chat_transport", True, f"aside:{chat.get('target_url')}")
+                _validate_cdp_url(cdp_url)
             except ValueError as exc:
                 add_check("chat_transport", False, str(exc))
+            else:
+                why = _cdp_unreachable(cdp_url)
+                add_check("chat_transport", why is None, f"aside:{chat.get('target_url')} browser answers {cdp_url}" if why is None
+                          else f"aside: no browser answers {cdp_url}/json/version ({why}); start the browser that holds "
+                               f"the dot's chat with --remote-debugging-port={urllib.parse.urlparse(cdp_url).port or 80}")
         elif tr == "command":
             cmd_v = chat.get("command")
-            add_check("chat_transport", isinstance(cmd_v, list) and bool(cmd_v), f"command:{cmd_v[0] if isinstance(cmd_v, list) and cmd_v else 'missing'}")
+            why = _program_problem(cmd_v)
+            add_check("chat_transport", why is None, f"command:{cmd_v[0]}" if why is None
+                      else f"chat.command cannot run: {why}; install it or fix chat.command in {cfg_path}")
         else:
             add_check("chat_transport", tr == "stdout", tr)
         notify = cfg.get("notify") or {}
@@ -2051,8 +2775,12 @@ def cmd_doctor(args):
             raw_u = os.environ.get(env_name, "").strip()
             valid_u, u_detail = _validate_webhook_url(raw_u) if raw_u else (False, "not set")
             add_check("notify_webhook", valid_u, f"env={env_name} {'ok' if valid_u else u_detail}")
+        elif nm == "command":
+            why = _program_problem(notify.get("command"))
+            add_check("notify_mode", why is None, "command:" + notify["command"][0] if why is None
+                      else f"notify.command cannot run: {why}; install it or fix notify.command in {cfg_path}")
         else:
-            add_check("notify_mode", nm in ("stdout", "command"), nm)
+            add_check("notify_mode", nm == "stdout", nm)
         rec = cfg.get("recovery")
         if isinstance(rec, dict):
             r_script = rec.get("script")
@@ -2080,6 +2808,11 @@ def cmd_doctor(args):
                     indep = True
                 anc_ok = os.path.isdir(adir) and not os.path.islink(adir) and indep
                 add_check("recovery_anchor", anc_ok, adir if indep else f"inside ops_base: {adir}")
+
+        _doctor_host_commands(cfg, add_check)
+        _doctor_wgpt_daemon(cfg, add_check)
+        if ok_pin:
+            _doctor_dot_rules(cfg, dots_py, ops_base, add_check)
 
     if args.json:
         print(json.dumps({"v": 1, "ok": ok_all, "checks": checks}, ensure_ascii=False, indent=1))
@@ -2242,7 +2975,11 @@ def _load_pilot_cfg_optional(args):
     return pdir, (cfg if isinstance(cfg, dict) else {})
 
 
-def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker", dots_py=None, expected_sha256=None):
+def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker", dots_py=None, expected_sha256=None,
+                             require_pinned=False):
+    """(text, sha16) of the standing connector instructions, rendered by the pinned `dots.py prompt
+    --wgpt-connector`. require_pinned: raise ValueError instead of falling back to the built-in text or exiting,
+    for the unattended re-apply, which must never write anything but the pinned render."""
     base_text = None
     dots_cand = os.path.abspath(os.path.expanduser(dots_py)) if dots_py else os.path.join(_TOOL_DIR, "dots.py")
     if os.path.isfile(dots_cand) and not os.path.islink(dots_cand):
@@ -2263,6 +3000,8 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
                     parsed = json.loads(proc.stdout)
                     if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
                         base_text = parsed["text"]
+    if not base_text and require_pinned:
+        raise ValueError(f"pinned dots.py gave no connector text ({dots_cand})")
     if not base_text:
         base_text = "\n".join([
             f"[DOTOMATION STANDBY HARNESS | astra-v2 | mode=dots-only | role={role}]",
@@ -2281,9 +3020,125 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
         ctx_parts.append(f"OpsBase={_clean_oneline(_redact_text(ops_base))}")
     text = _redact_text(base_text if not ctx_parts else f"{base_text}\nContext: {' | '.join(ctx_parts)}")
     if len(text) > WGPT_MAX_INSTRUCTIONS_CHARS:
-        _die(f"rendered wgpt connector instructions exceed {WGPT_MAX_INSTRUCTIONS_CHARS} chars ({len(text)})")
+        msg = f"rendered wgpt connector instructions exceed {WGPT_MAX_INSTRUCTIONS_CHARS} chars ({len(text)})"
+        if require_pinned:
+            raise ValueError(msg)
+        _die(msg)
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     return text, sha
+
+
+def _wgpt_read_config(cfg_path):
+    """The daemon's config.json as a dict, read the way `wgpt-instructions` does; OSError/ValueError otherwise."""
+    raw_bytes, _ = _safe_read_regular_bytes(cfg_path, max_bytes=MAX_JSON_BYTES)
+    if hasattr(os, "geteuid") and os.lstat(cfg_path).st_uid != os.geteuid():
+        raise OSError(f"uid mismatch: {cfg_path}")
+    doc = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("wgpt config must contain a JSON object")
+    if doc.get("mcp") is not None and not isinstance(doc["mcp"], dict):
+        raise ValueError("wgpt config 'mcp' field must be an object")
+    return doc
+
+
+def _wgpt_instructions_payload(doc, text):
+    """config.json text with mcp.instructions set to text and every other key, in and outside mcp, as it was."""
+    updated = dict(doc)
+    new_mcp = dict(doc.get("mcp") or {})
+    new_mcp["instructions"] = text
+    updated["mcp"] = new_mcp
+    return json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+
+
+_HARNESS_HEADER_RE = re.compile(r"^\[DOTOMATION STANDBY HARNESS \|[^\]\n]*\| role=([A-Za-z0-9_-]+)[ |\]]")
+
+
+def _wgpt_applied_render(text):
+    """The render arguments the text in config.json was applied with: (role, {dot, project, ops_base}) from its
+    header and Context line, or None when it is not a dotomation render."""
+    m = _HARNESS_HEADER_RE.match(text)
+    if not m:
+        return None
+    ctx = {}
+    for line in text.splitlines():
+        if line.startswith("Context: "):
+            for part in line[len("Context: "):].split(" | "):
+                key, sep, val = part.partition("=")
+                if sep:
+                    ctx[key.strip()] = val.strip()
+    return m.group(1), {"dot": ctx.get("Dot"), "project": ctx.get("Project"), "ops_base": ctx.get("OpsBase")}
+
+
+def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_min, current=None):
+    """Put the standing instructions back into the daemon's config.json when the pinned dots.py now renders them
+    differently: the daemon's own settings save writes old text back, and a dotomation update changes the rules
+    or pin, and in both cases the daemon serves exactly what the file holds. A dotomation render is re-rendered
+    with the role, Dot, Project and OpsBase it was applied with (left alone when that Dot is another dot's); an
+    empty file gets this pilot's own render; other text is the owner's and is never overwritten unattended, a
+    person is told once per owner text which apply puts the rendered text there and how to turn this off. Written through the `apply` path (backup,
+    other keys untouched), at most once per expected sha per cooldown; the restart that loads it is
+    _wgpt_sync_instructions'."""
+    cfg_path = os.path.join(data_dir, "config.json")
+    try:
+        if os.path.islink(cfg_path):
+            raise OSError(f"{cfg_path} is a symlink")
+        doc = _wgpt_read_config(cfg_path)
+    except (OSError, ValueError, RecursionError) as exc:
+        doc, read_err = None, exc
+    current_text = str(((doc or {}).get("mcp") or {}).get("instructions") or "")
+    applied = _wgpt_applied_render(current_text.strip())
+    if doc is not None and current_text.strip() and applied is None:
+        # told once per owner text: the record goes when the file holds something else, so a later return of
+        # owner text, or a changed one, is told again
+        owner_sha = hashlib.sha256(current_text.encode("utf-8")).hexdigest()[:16]
+        told = ledger.get("instructions_owner") if isinstance(ledger.get("instructions_owner"), dict) else {}
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={owner_sha} state=owner_text", flush=True)
+        if told.get("sha") == owner_sha:
+            return
+        ok_n, detail = _send_notification(
+            cfg, f"INSTRUCTIONS_OWNER_TEXT {dot}",
+            f"{cfg_path} holds standing instructions dotomation did not render, so they stay; to use dotomation's, "
+            "run: " + shlex.join(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir, "wgpt-instructions",
+                                  "apply", "--config", cfg_path])
+            + f"; to keep yours, set daemon_health.reapply_instructions to false in {os.path.join(pilot_dir, 'config.json')}")
+        if ok_n:
+            ledger["instructions_owner"] = {"sha": owner_sha, "t": _now_iso()}
+        else:
+            print(f"PILOT_NOTIFY_ERROR instructions_owner:{dot} {_clean_oneline(detail)}", flush=True)
+        return
+    if doc is not None:
+        ledger.pop("instructions_owner", None)
+    role, ctx = applied if applied else ("worker", {"dot": dot, "project": cfg.get("project"),
+                                                    "ops_base": cfg.get("ops_base")})
+    if ctx["dot"] and ctx["dot"] != dot:
+        return  # another dot's text: doctor reports it, and it is not this pilot's to change
+    try:
+        expected, sha = _build_wgpt_instructions(dot=ctx["dot"], project=ctx["project"], ops_base=ctx["ops_base"],
+                                                 role=role, dots_py=cfg.get("dots_py"),
+                                                 expected_sha256=cfg.get("dots_sha256"), require_pinned=True)
+    except ValueError as exc:
+        print(f"PILOT_INSTRUCTIONS dot={dot} state=render_failed detail={_clean_oneline(_redact_text(str(exc)))}", flush=True)
+        return
+    try:
+        if doc is None:
+            raise read_err
+        if current_text == expected:
+            return
+        rec = ledger.get("instructions_applied") if isinstance(ledger.get("instructions_applied"), dict) else {}
+        if rec.get("sha") == sha and _cooldown_active(rec, "t", cooldown_min, current=current):
+            print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=stale_again_within_cooldown", flush=True)
+            return
+        backup = _atomic_replace_owned_file(cfg_path, _wgpt_instructions_payload(doc, expected),
+                                            preserve_mode=True, create_backup=True)
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=stale_unwritable", flush=True)
+        _notify_once(cfg, ledger, f"instructions_stale:{dot}:{sha}", f"INSTRUCTIONS_STALE {dot}",
+                     f"{cfg_path} does not hold the standing instructions this pilot renders ({sha}) and cannot be "
+                     f"rewritten ({_clean_oneline(str(exc))[:160]}); make it a readable, writable JSON file owned by "
+                     "this user, and the next tick applies them", cooldown_min, current)
+        return
+    ledger["instructions_applied"] = {"sha": sha, "t": _now_iso(), "backup": backup}
+    print(f"PILOT_INSTRUCTIONS dot={dot} sha={sha} state=applied backup={backup}", flush=True)
 
 
 def cmd_wgpt_instructions(args):
@@ -2314,19 +3169,10 @@ def cmd_wgpt_instructions(args):
 
     cfg_path = _check_safe_filesystem_path(args.config, "--config")
     try:
-        raw_bytes, _ = _safe_read_regular_bytes(cfg_path, max_bytes=MAX_JSON_BYTES)
-        st_cfg = os.lstat(cfg_path)
-        if hasattr(os, "geteuid") and st_cfg.st_uid != os.geteuid():
-            _die(f"wgpt config uid mismatch: {cfg_path}")
-        doc = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        doc = _wgpt_read_config(cfg_path)
+    except (OSError, ValueError, RecursionError) as exc:
         _die(f"cannot read wgpt config {cfg_path}: {exc}")
-    if not isinstance(doc, dict):
-        _die("wgpt config must contain a JSON object")
-
     mcp_obj = doc.get("mcp")
-    if mcp_obj is not None and not isinstance(mcp_obj, dict):
-        _die("wgpt config 'mcp' field must be an object")
 
     if action == "check":
         current_txt = str((mcp_obj or {}).get("instructions") or "")
@@ -2351,11 +3197,15 @@ def cmd_wgpt_instructions(args):
         return 0 if matched else 2
 
     # action == "apply"
-    updated = dict(doc)
-    new_mcp = dict(mcp_obj or {})
-    new_mcp["instructions"] = text
-    updated["mcp"] = new_mcp
-    payload = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+    payload = _wgpt_instructions_payload(doc, text)
+    # A running Web GPT Agent daemon (observed in web-gpt-agent 2.3.0) reads config.json only at startup and
+    # rewrites the whole file from memory on its own settings saves. The new instructions reach no session,
+    # old or new, until the daemon restarts, and a settings save before then writes the old value back.
+    takes_effect = "after_daemon_restart"
+    restart_note = (
+        "the running daemon keeps serving its old instructions to every session until it restarts and may "
+        "write them back on its next settings save; run `check` again right before restarting the daemon"
+    )
     if getattr(args, "dry_run", False):
         out = {
             "ok": True,
@@ -2364,12 +3214,17 @@ def cmd_wgpt_instructions(args):
             "sha256": sha,
             "chars": len(text),
             "daemon_limit": 4000,
-            "restart_needed_for_live_sessions": True,
+            "takes_effect": takes_effect,
+            "note": restart_note,
         }
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=1))
         else:
-            print(f"WGPT_INSTRUCTIONS_DRY_RUN config={cfg_path} sha256={sha} chars={len(text)}/4000", flush=True)
+            print(
+                f"WGPT_INSTRUCTIONS_DRY_RUN config={cfg_path} sha256={sha} chars={len(text)}/4000 "
+                f"takes_effect={takes_effect}",
+                flush=True,
+            )
         return 0
 
     try:
@@ -2384,16 +3239,18 @@ def cmd_wgpt_instructions(args):
         "sha256": sha,
         "chars": len(text),
         "daemon_limit": 4000,
-        "restart_needed_for_live_sessions": True,
+        "takes_effect": takes_effect,
+        "note": restart_note,
     }
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
     else:
         print(
             f"WGPT_INSTRUCTIONS_APPLIED config={cfg_path} sha256={sha} chars={len(text)}/4000 "
-            f"restart_needed_for_live_sessions=true backup={backup_path}",
+            f"takes_effect={takes_effect} backup={backup_path}",
             flush=True,
         )
+        print(f"  note: {restart_note}", flush=True)
     return 0
 
 
@@ -2728,7 +3585,12 @@ def build_parser():
     pwg = sub.add_parser("wgpt-instructions", help="render, check, or safely apply standing mcp.instructions in wgpt-daemon config.json")
     pwg_sub = pwg.add_subparsers(dest="wgpt_cmd", required=True)
     for wact in ("render", "check", "apply"):
-        wsp = pwg_sub.add_parser(wact, help=f"{wact} Web GPT Agent mcp.instructions")
+        wact_help = {
+            "render": "print the standing Web GPT Agent mcp.instructions",
+            "check": "compare config.json mcp.instructions with the rendered text",
+            "apply": "write mcp.instructions into config.json; a running daemon serves them only after it restarts",
+        }[wact]
+        wsp = pwg_sub.add_parser(wact, help=wact_help)
         wsp.add_argument("--dot")
         wsp.add_argument("--project")
         wsp.add_argument("--ops-base", dest="ops_base")

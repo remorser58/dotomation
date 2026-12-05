@@ -11,6 +11,8 @@ import io
 import json
 import os
 import re
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -952,7 +954,7 @@ class TestDaemonHealthStartChurnAndLargeRoster(unittest.TestCase):
 
             class LocalOnlyTransport(dm.Transport):
                 def run(self, host, sc):
-                    if "==DIR " in sc:
+                    if "==DIR " in sc or "DOTS_WORK_PROBE" in sc:
                         return super().run("local", sc)
                     if "==DOT " in sc:
                         return ledger_dump({"DOT-A": {"writer.jsonl": record(minutes_ago=5)}}, nonce=NONCE_RE.search(sc).group(1)), None
@@ -1050,7 +1052,7 @@ class TestDaemonHealthStartChurnAndLargeRoster(unittest.TestCase):
 
             class LocalTransport(dm.Transport):
                 def run(self, host, sc):
-                    if "==DIR " in sc:
+                    if "==DIR " in sc or "DOTS_WORK_PROBE" in sc:
                         return super().run("local", sc)
                     if "==DOT " in sc:
                         return ledger_dump({"DOT-A": {"writer.jsonl": record(minutes_ago=5)}}, nonce=NONCE_RE.search(sc).group(1)), None
@@ -1143,6 +1145,328 @@ class TestDaemonHealthStartChurnAndLargeRoster(unittest.TestCase):
             Path(bad_cfg_path).write_text(json.dumps({"thresholds": {"stall_minutes": 0}}) + "\n", encoding="utf-8")
             loaded_zero = dm.load_config(bad_cfg_path)
             self.assertEqual(loaded_zero["thresholds"]["stall_minutes"], 1)
+
+
+# Shapes observed read-only on the production daemon host (web-gpt-agent work.sqlite, schema
+# migrations 1-6) and in a Dots ops base (loops/<DOT>/<track>.state.json written by dots.py).
+WORKS_DDL = """
+CREATE TABLE works (
+  work_id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, project_path TEXT NOT NULL,
+  project_name TEXT, base_commit TEXT, integration_branch TEXT, integration_worktree TEXT,
+  status TEXT NOT NULL, desired_state TEXT, prime_agent_id TEXT, prime_session_id TEXT, model TEXT,
+  reasoning TEXT, max_workers INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, blocker_json TEXT,
+  checkpoint_json TEXT, integration_intent_json TEXT, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, predecessor_work_id TEXT, successor_work_id TEXT);
+CREATE TABLE work_agents (
+  agent_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+  parent_id TEXT, role TEXT NOT NULL, label TEXT NOT NULL, state TEXT NOT NULL, session_id TEXT,
+  conversation_id TEXT, generation INTEGER NOT NULL DEFAULT 0, worktree_path TEXT, branch TEXT,
+  base_commit TEXT, model TEXT, reasoning TEXT, result_ref TEXT, checkpoint_ref TEXT,
+  recovery_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+"""
+STUCK_WORK_ID = "f9971d1c-ccee-4703-8c51-c9563f02f15a"
+
+
+def epoch_ms(dt):
+    return int(dt.timestamp() * 1000)
+
+
+def add_work(con, work_id, status, updated, blocker=None, desired_state=None, successor=None, prime_state=None):
+    con.execute(
+        "INSERT INTO works (work_id, title, goal, project_path, status, desired_state, max_workers, revision,"
+        " blocker_json, created_at, updated_at, successor_work_id) VALUES (?, ?, 'goal', '/p', ?, ?, 4, 1, ?, ?, ?, ?)",
+        (work_id, "title " + work_id[:8], status, desired_state, json.dumps(blocker) if blocker else None,
+         epoch_ms(updated) - 1000, epoch_ms(updated), successor))
+    if prime_state:
+        con.execute("INSERT INTO work_agents (agent_id, work_id, role, label, state, created_at, updated_at)"
+                    " VALUES (?, ?, 'prime', 'prime', ?, 0, 0)", ("a-" + work_id, work_id, prime_state))
+
+
+def make_work_db(data_dir, fill, journal="delete"):
+    os.makedirs(data_dir, exist_ok=True)
+    con = sqlite3.connect(os.path.join(data_dir, "work.sqlite"))
+    con.execute("PRAGMA journal_mode=%s" % journal)
+    con.executescript(WORKS_DDL)
+    fill(con)
+    con.commit()
+    return con
+
+
+class ProbeTransport(dm.Transport):
+    """Runs the daemon probes on the real local shell; serves the ledger and activity from fixtures."""
+
+    def __init__(self, files=None):
+        super().__init__(10, 10)
+        self.files = files if files is not None else {"DOT-A": {"writer.jsonl": record(minutes_ago=5)}}
+
+    def run(self, host, script):
+        if "DOTS_WORK_PROBE" in script or "==DIR " in script:
+            return super().run("local", script)
+        nonce = NONCE_RE.search(script).group(1)
+        if "==DOT " in script:
+            return ledger_dump(self.files, nonce=nonce), None
+        return activity_dump([log_line(1)], nonce=nonce), None
+
+
+def work_config(data_dir, **thresholds):
+    cfg = base_config(activity=[{"dot": "DOT-A", "host": "local", "label": "rev18",
+                                 "path": os.path.join(data_dir, "app.log")}], enabled=False)
+    cfg["daemon_health"] = {"enabled": True, "window_minutes": 30, "max_session_files": 5, "tail_bytes": 65536}
+    cfg["thresholds"].update(thresholds)
+    return cfg
+
+
+def stuck_errors(errors):
+    return [e for e in errors if e["source"] in ("stuck_work", "loops")]
+
+
+class TestStuckDaemonWork(unittest.TestCase):
+    def test_blocked_and_stalled_works_are_reported_once_and_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "wgpt data")
+            blocked_at = NOW - timedelta(days=4, hours=14)
+
+            def fill(con):
+                add_work(con, STUCK_WORK_ID, "blocked", blocked_at, prime_state="pending",
+                         blocker={"code": "PRIME_LAUNCH_FAILED", "detail": "no delivery path is installed",
+                                  "at": epoch_ms(blocked_at)})
+                add_work(con, "w-stalled-start", "starting", NOW - timedelta(hours=2))
+                # Not stuck: freshly blocked, working, finished, replaced, or already told to cancel.
+                add_work(con, "w-fresh-block", "blocked", NOW - timedelta(minutes=5),
+                         blocker={"code": "HOST_STOPPED", "detail": "x", "at": epoch_ms(NOW - timedelta(minutes=5))})
+                add_work(con, "w-running", "running", NOW - timedelta(days=3), prime_state="running")
+                add_work(con, "w-done", "completed", NOW - timedelta(days=3))
+                add_work(con, "w-replaced", "blocked", NOW - timedelta(days=3), successor="w-next",
+                         blocker={"code": "RESUME_FAILED", "detail": "x", "at": epoch_ms(NOW - timedelta(days=3))})
+                add_work(con, "w-cancelling", "blocked", NOW - timedelta(days=3), desired_state="cancelled",
+                         blocker={"code": "DRAIN_FAILED", "detail": "x", "at": epoch_ms(NOW - timedelta(days=3))})
+
+            make_work_db(data_dir, fill).close()
+            db = os.path.join(data_dir, "work.sqlite")
+            before = (Path(db).read_bytes(), sorted(os.listdir(data_dir)))
+            cfg = work_config(data_dir)
+            errors = []
+            snap = dm.build_snapshot(cfg, ProbeTransport(), NOW, errors)
+            self.assertEqual((Path(db).read_bytes(), sorted(os.listdir(data_dir))), before,
+                             "the probe must not write to or create files beside the database")
+            self.assertEqual(stuck_errors(errors), [])
+            dot = snap["dots"]["DOT-A"]
+            self.assertEqual([f["id"] for f in dot["stuck"]], [STUCK_WORK_ID, "w-stalled-start"])
+            self.assertEqual(dot["stuck_checked"]["daemon_work"], True)
+            self.assertEqual(dot["stuck_sources"][0]["state"], "ok")
+            work = dot["stuck"][0]
+            self.assertEqual((work["kind"], work["state"], work["code"], work["since"], work["source"]),
+                             ("daemon_work", "blocked", "PRIME_LAUNCH_FAILED", dm.iso(blocked_at), "rev18"))
+            self.assertIn("no delivery path is installed", work["detail"])
+            self.assertIn("prime agent pending", work["detail"])
+            self.assertEqual(work["action"], "wgpt work resume %s --data-dir %s" % (STUCK_WORK_ID, shlex.quote(data_dir)))
+            self.assertEqual(dot["stuck"][1]["state"], "starting")
+            self.assertIn("STUCK DOT-A daemon work %s" % STUCK_WORK_ID, dm.render_table(snap))
+            json.loads(dm.render_json(snap))
+
+            events, state = dm.diff_events({"agents": {}, "activity": {}, "errors": set()}, snap)
+            stuck_lines = [dm.format_event(e) for e in events if e["event"] == "DOTS_STUCK"]
+            self.assertEqual(len(stuck_lines), 2)
+            self.assertTrue(stuck_lines[0].startswith("DOTS_STUCK DOT-A - kind=daemon_work id=%s" % STUCK_WORK_ID))
+            self.assertIn("action=", stuck_lines[0])
+            json.dumps(state["stuck"])  # plain JSON, so a caller can persist it as is
+            again, state = dm.diff_events(state, dm.build_snapshot(cfg, ProbeTransport(), NOW, []))
+            self.assertEqual([e for e in again if e["event"].startswith("DOTS_") and "STUCK" in e["event"]], [])
+
+            con = sqlite3.connect(db)
+            con.execute("UPDATE works SET status = 'running', blocker_json = NULL WHERE work_id = ?", (STUCK_WORK_ID,))
+            con.commit()
+            con.close()
+            cleared, _ = dm.diff_events(state, dm.build_snapshot(cfg, ProbeTransport(), NOW, []))
+            self.assertEqual([(e["event"], e["detail"]["id"]) for e in cleared if "STUCK" in e["event"]],
+                             [("DOTS_UNSTUCK", STUCK_WORK_ID)])
+
+    def test_live_wal_database_is_read_before_any_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            con = make_work_db(data_dir, lambda c: None, journal="wal")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            add_work(con, STUCK_WORK_ID, "blocked", NOW - timedelta(days=1),
+                     blocker={"code": "AUTH_REQUIRED", "detail": "sign in", "at": epoch_ms(NOW - timedelta(days=1))})
+            con.commit()
+            try:
+                errors = []
+                snap = dm.build_snapshot(work_config(data_dir), ProbeTransport(), NOW, errors)
+            finally:
+                con.close()
+            self.assertEqual(stuck_errors(errors), [])
+            [work] = snap["dots"]["DOT-A"]["stuck"]
+            self.assertEqual(work["id"], STUCK_WORK_ID)
+            self.assertTrue(work["action"].startswith("sign in to ChatGPT in the daemon's browser, then wgpt work resume"))
+
+    def test_threshold_comes_from_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            make_work_db(data_dir, lambda c: add_work(c, "w-starting", "starting", NOW - timedelta(minutes=45))).close()
+            snap = dm.build_snapshot(work_config(data_dir), ProbeTransport(), NOW, [])
+            self.assertEqual([f["id"] for f in snap["dots"]["DOT-A"]["stuck"]], ["w-starting"])
+            snap = dm.build_snapshot(work_config(data_dir, stuck_work_minutes=60), ProbeTransport(), NOW, [])
+            self.assertEqual(snap["dots"]["DOT-A"]["stuck"], [])
+
+    def test_absent_store_is_quiet_unless_configured_and_unreadable_one_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_db = os.path.join(tmp, "fresh")
+            os.makedirs(no_db)
+            gone = os.path.join(tmp, "gone")
+            # A daemon that never recorded a work, or a data dir only derived from the
+            # activity log path that does not exist: nothing is stuck and nothing is wrong.
+            for data_dir, state in ((no_db, "no_works_db"), (gone, "no_data_dir")):
+                errors = []
+                snap = dm.build_snapshot(work_config(data_dir), ProbeTransport(), NOW, errors)
+                self.assertEqual(stuck_errors(errors), [])
+                self.assertEqual(snap["dots"]["DOT-A"]["stuck"], [])
+                self.assertEqual(snap["dots"]["DOT-A"]["stuck_sources"][0]["state"], state)
+                self.assertTrue(snap["dots"]["DOT-A"]["stuck_checked"]["daemon_work"])
+
+            corrupt = os.path.join(tmp, "corrupt")
+            os.makedirs(corrupt)
+            Path(corrupt, "work.sqlite").write_bytes(b"this is not a database" * 100)
+            configured_gone = work_config(gone)
+            configured_gone["daemon_health"]["data_dir"] = gone
+            for cfg, expected in ((work_config(corrupt), "work.sqlite unreadable"),
+                                  (configured_gone, "data dir missing")):
+                errors = []
+                snap = dm.build_snapshot(cfg, ProbeTransport(), NOW, errors)
+                details = [e["detail"] for e in stuck_errors(errors)]
+                self.assertEqual(len(details), 1, details)
+                self.assertIn(expected, details[0])
+                self.assertEqual(snap["dots"]["DOT-A"]["stuck_sources"][0]["state"], "unread")
+                self.assertFalse(snap["dots"]["DOT-A"]["stuck_checked"]["daemon_work"])
+
+    def test_unread_source_keeps_earlier_findings_instead_of_clearing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            make_work_db(data_dir, lambda c: add_work(c, STUCK_WORK_ID, "starting", NOW - timedelta(hours=3))).close()
+            cfg = work_config(data_dir)
+            _, state = dm.diff_events({"agents": {}, "activity": {}, "errors": set()},
+                                      dm.build_snapshot(cfg, ProbeTransport(), NOW, []))
+            os.unlink(os.path.join(data_dir, "work.sqlite"))
+            Path(data_dir, "work.sqlite").write_bytes(b"garbage" * 200)
+            events, state = dm.diff_events(state, dm.build_snapshot(cfg, ProbeTransport(), NOW, []))
+            self.assertFalse(any(e["event"] == "DOTS_UNSTUCK" for e in events))
+            self.assertIn("DOT-A\tdaemon_work\t%s" % STUCK_WORK_ID, state["stuck"])
+
+
+def loop_state(blocked=(), queue=(), done=(), goal_complete=False):
+    return {"v": 1, "paused": False, "pause_reason": None, "goal_complete": goal_complete, "active": None,
+            "queue": list(queue), "done": list(done), "blocked": list(blocked), "consecutive_blocks": 1,
+            "false_refusal_counts": {}, "agent_profile_seen": {}, "agent_profile_acked": {},
+            "last_activity_at": stamp(60), "last_agent": "REV"}
+
+
+def loop_item(item_id, title, key=None, blocked_minutes_ago=None, hard_stop=True, priority=3):
+    item = {"id": item_id, "key": key or re.sub(r"\s+", " ", title.strip().lower()), "title": title,
+            "brief": title, "refs": [], "priority": priority, "from_track": None,
+            "created_at": stamp(60 * 24 * 7), "progress": [], "claimed_by": "REV", "claimed_at": stamp(60 * 24 * 7)}
+    if blocked_minutes_ago is not None:
+        item.update({"blocked_by": "REV", "blocked_at": stamp(blocked_minutes_ago),
+                     "reason": "owner asked to stop; wait for an explicit resume", "hard_stop": hard_stop})
+    return item
+
+
+class TestStuckLoopItems(unittest.TestCase):
+    def ops_base(self, tmp, states):
+        base = os.path.join(tmp, "ops base")
+        os.makedirs(os.path.join(base, "live", "DOT-A"))
+        Path(base, "live", "DOT-A", "writer.jsonl").write_text(record(minutes_ago=5) + "\n", encoding="utf-8")
+        loops = os.path.join(base, "loops", "DOT-A")
+        os.makedirs(loops)
+        for track, doc in states.items():
+            text = doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=False, indent=1)
+            Path(loops, track + ".state.json").write_text(text, encoding="utf-8")
+        return base
+
+    def snap(self, base, errors=None, **thresholds):
+        cfg = base_config(activity=[], enabled=False)
+        cfg["ledger"]["root"] = os.path.join(base, "live")
+        cfg["thresholds"].update(thresholds)
+        return dm.build_snapshot(cfg, dm.Transport(10, 10), NOW, [] if errors is None else errors)
+
+    def test_long_blocked_item_is_reported_and_requeue_action_clears_it(self):
+        old = loop_item("l-20261128T124937Z-0c12", "커버리지 표 갱신: #41 등록", blocked_minutes_ago=6 * 24 * 60)
+        fresh = loop_item("l-20261122T213000Z-aaaa", "fresh park", blocked_minutes_ago=10, hard_stop=False)
+        requeued = loop_item("l-20261128T130302Z-9f0d", "차이 렌즈", key="quota-gap-lens", blocked_minutes_ago=5000)
+        again = loop_item("l-20261128T132701Z-d4bd", "차이 렌즈 재개", key="quota-gap-lens")
+        closed = loop_item("l-20261120T000000Z-bbbb", "closed goal", blocked_minutes_ago=5000)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ops_base(tmp, {
+                "yomanchi-theme": loop_state(blocked=[old, fresh, requeued], queue=[again]),
+                "finished": loop_state(blocked=[closed], goal_complete=True),
+            })
+            errors = []
+            snap = self.snap(base, errors)
+            self.assertEqual(stuck_errors(errors), [])
+            dot = snap["dots"]["DOT-A"]
+            self.assertTrue(dot["stuck_checked"]["loop_item"])
+            [item] = dot["stuck"]
+            self.assertEqual((item["kind"], item["id"], item["source"], item["state"], item["code"], item["since"]),
+                             ("loop_item", old["id"], "yomanchi-theme", "blocked", "hard_stop", old["blocked_at"]))
+            self.assertIn("STUCK DOT-A loop yomanchi-theme item %s" % old["id"], dm.render_table(snap))
+            events, state = dm.diff_events({"agents": {}, "activity": {}, "errors": set()}, snap)
+            self.assertEqual([e["detail"]["id"] for e in events if e["event"] == "DOTS_STUCK"], [old["id"]])
+
+            # The action is a real dots.py command: run it against this ops base.
+            command = item["action"].split("re-queue it: ", 1)[1]
+            Path(base, "loops", "DOT-A", "yomanchi-theme.contract.json").write_text(json.dumps(
+                {"v": 1, "dot": "DOT-A", "track": "yomanchi-theme", "project": "example"}), encoding="utf-8")
+            # Run it on the interpreter under test, with the auto-update off: python3 from PATH would
+            # be another interpreter, and dots.py would otherwise ask api.github.com for a release.
+            argv = shlex.split(command)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            while "=" in argv[0]:
+                key, value = argv.pop(0).split("=", 1)
+                env[key] = value
+            self.assertEqual(argv[:2], ["python3", "dots.py"])
+            env["DOTS_AUTO_UPDATE"] = "0"
+            run = subprocess.run([sys.executable, "-B"] + argv[1:], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
+                                 env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("LOOP_ENQUEUED", run.stdout)
+            cleared, _ = dm.diff_events(state, self.snap(base))
+            self.assertEqual([(e["event"], e["detail"]["id"]) for e in cleared if "STUCK" in e["event"]],
+                             [("DOTS_UNSTUCK", old["id"])])
+
+    def test_threshold_and_unreadable_state_files(self):
+        item = loop_item("l-20261122T000000Z-cccc", "parked this morning", blocked_minutes_ago=21 * 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ops_base(tmp, {"t1": loop_state(blocked=[item]), "broken": "{not json"})
+            errors = []
+            snap = self.snap(base, errors)
+            self.assertEqual(snap["dots"]["DOT-A"]["stuck"], [])  # 21h is under the one-day default
+            self.assertEqual([e["detail"] for e in stuck_errors(errors)],
+                             ["DOT-A: loop broken state is not a JSON object"])
+            self.assertFalse(snap["dots"]["DOT-A"]["stuck_checked"]["loop_item"])
+            snap = self.snap(base, loop_blocked_minutes=600)
+            self.assertEqual([f["id"] for f in snap["dots"]["DOT-A"]["stuck"]], [item["id"]])
+
+    def test_state_between_one_and_sixteen_mib_is_read(self):
+        # dots.py reads a loop state up to 16 MiB; the monitor must list its blocked items, not error.
+        item = loop_item("l-20261120T000000Z-dddd", "parked long ago", blocked_minutes_ago=5000)
+        done = [loop_item("l-20261101T000000Z-%04d" % n, "x" * 600) for n in range(3000)]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ops_base(tmp, {"long-track": loop_state(blocked=[item], done=done)})
+            size = os.path.getsize(os.path.join(base, "loops", "DOT-A", "long-track.state.json"))
+            self.assertGreater(size, 1024 * 1024)
+            self.assertLess(size, 16 * 1024 * 1024)
+            errors = []
+            snap = self.snap(base, errors)
+            self.assertEqual(stuck_errors(errors), [])
+            self.assertEqual([f["id"] for f in snap["dots"]["DOT-A"]["stuck"]], [item["id"]])
+
+    def test_dot_without_loops_folder_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ops_base(tmp, {})
+            os.rmdir(os.path.join(base, "loops", "DOT-A"))
+            errors = []
+            snap = self.snap(base, errors)
+            self.assertEqual(errors, [])
+            self.assertEqual(snap["dots"]["DOT-A"]["stuck"], [])
+            self.assertTrue(snap["dots"]["DOT-A"]["stuck_checked"]["loop_item"])
 
 
 if __name__ == "__main__":

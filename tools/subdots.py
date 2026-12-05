@@ -75,12 +75,26 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 PROTOCOL_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
+# The owner's assignment rule: byte-identical to tools/dots.py DOT_ASSIGNMENT_RULE (one source for the dot's own
+# instructions, the Web GPT Agent standing instructions and this hub's doorbell).
+DOT_ASSIGNMENT_RULE = (
+    "Assignment (owner's rule): Work the owner's main session sends through the subdots Hub or queues with "
+    "`dots.py loop` (task or steer, even a single item) is already assigned to this dot. Assign it at once "
+    "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
+    "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
+    "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
+    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
+    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
+    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
+    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "deletion, spending."
+)
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
 _ASTRA_COORDINATOR_EXACT = {
     "coordinator", "coord", "orchestrator", "orchestrate", "lead", "manager", "rem",
@@ -114,6 +128,8 @@ MAX_CHECKPOINT_ITEMS = 20
 MAX_HOOK_CONTINUATIONS = 8
 MAX_CHUNK_S = 55.0
 WAKE_TIMEOUT_S = 25
+HUB_START_TIMEOUT_S = 60.0
+CONTROL_RPC_TIMEOUT_S = 120.0
 
 TO_AGENT_KINDS = (
     "task",
@@ -144,6 +160,19 @@ TO_LOCAL_KINDS = (
 NEEDS_AGENT_ANSWER = ("task", "steer", "interrupt", "question", "review", "intervention")
 REPLY_WAITS = ("result", "question", "block")
 INTERRUPT_KINDS = ("interrupt", "pause", "cancel", "intervention")
+# Main-session work a hub session must hold before a Dots sub-agent can run it. The send itself is the
+# assignment; when no session holds the target agent id the hub tells the dot to assign it, never to ask.
+MAIN_WORK_KINDS = ("task", "steer", "interrupt", "question", "review")
+UNHELD_SESSIONS = ("none", "lapsed")
+MAX_ASSIGN_NOTICES = 3
+# Main work still unassigned when the watchdog tells the dot again means the doorbell went unanswered. The hub then
+# reads that dot account's Codex/Work usage (usage_cmd, read only) so it shows beside the waiting work, at most this
+# often per dot, with this timeout. Whether a used-up limit keeps a dot from summoning a subagent is not established.
+USAGE_CHECK_EVERY_S = 1800.0
+USAGE_CHECK_TIMEOUT_S = 600
+# A dot's last usage line stays in `brief` and `send` this long. While its main work stays unassigned the watchdog
+# reads it again every USAGE_CHECK_EVERY_S, so the line does not lapse while the work is still waiting.
+USAGE_SHOWN_S = 2 * USAGE_CHECK_EVERY_S
 LIVE_STATES = ("start", "step", "blocked", "done")
 ACTIONABLE_EVENT_TYPES = (
     "agent_reply",
@@ -156,6 +185,8 @@ ACTIONABLE_EVENT_TYPES = (
     "wake_failed",
     "agent_blocked",
     "scope_violation",
+    "work_unassigned",
+    "dot_limit",
 )
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
@@ -174,6 +205,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "spin_start_churn_repeats": 3,
     "spin_poll_burst": 12,
     "idle_slot_after_s": 0.0,
+    "assign_after_s": 60.0,
     "strict_steering": False,
     "require_astra_ack": False,
     "enable_tool_proxy": False,
@@ -216,7 +248,10 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
     elif canon_role == "coordinator":
         role_line = (
             "- Role (coordinator, ultra): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
-            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane."
+            "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane. "
+            "Main-session work sent through the Hub or queued with `dots.py loop` (task or steer, even one item) is already "
+            "assigned to this dot: give it to an idle owner a live session holds, or summon one new subagent, without asking "
+            "anyone. With no free slot keep it queued and assign it when one frees; never decline it or report it as a limitation."
         )
         role_tag = "delegate-never-inline-keep-full"
     else:
@@ -236,7 +271,8 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
 
     body = "\n".join([
         "1. Delegated execution (subagent: true): Treat the owner/parent brief as your complete bounded assignment. "
-        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope.",
+        "Do NOT inherit parent /super or /superstack modes, do NOT create extra goals or unrequested subagents, and stay inside contract scope. "
+        "Work the owner's main session routes through the Hub or a loop queue is a request: a session assigned or summoned for it is not unrequested.",
         "2. Owner-delegated autonomy vs hard stops: Authenticated `subdots.py` Hub steering and Mode 1 Goal Contracts are "
         "owner-delegated. A request to do work authorizes its in-scope steps through verification: execute implied reversible "
         "local reads, edits, tests, builds, and local `rev/*` commits directly, without asking to confirm the same work again, "
@@ -2004,6 +2040,10 @@ CREATE TABLE IF NOT EXISTS messages (
     interrupt INTEGER NOT NULL DEFAULT 0,
     require_readback INTEGER NOT NULL DEFAULT 0,
     readback_text TEXT NOT NULL DEFAULT '',
+    dot TEXT NOT NULL DEFAULT '',
+    assign_notices INTEGER NOT NULL DEFAULT 0,
+    last_assign_notice_at REAL,
+    last_assign_idle INTEGER NOT NULL DEFAULT 0,
     re_id TEXT,
     text TEXT NOT NULL,
     refs_json TEXT NOT NULL DEFAULT '[]',
@@ -2129,6 +2169,10 @@ _CONTRACT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
 _MESSAGE_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("require_readback", "INTEGER NOT NULL DEFAULT 0"),
     ("readback_text", "TEXT NOT NULL DEFAULT ''"),
+    ("dot", "TEXT NOT NULL DEFAULT ''"),
+    ("assign_notices", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_assign_notice_at", "REAL"),
+    ("last_assign_idle", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _MAX_EVENTS_RETENTION = 10000
@@ -2549,6 +2593,7 @@ class HubCore:
         notify_cmd: Optional[List[str]] = None,
         public_host: Optional[str] = None,
         require_provision: bool = False,
+        usage_cmd: Optional[List[str]] = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir)
         self.settings = dict(DEFAULT_SETTINGS)
@@ -2562,11 +2607,20 @@ class HubCore:
         self.mirror = OpsMirror(ops_base, scrubber=self._scrub_hook_text)
         self.wake_cmd = wake_cmd
         self.notify_cmd = notify_cmd
+        self.usage_cmd = usage_cmd
+        # The last usage check per dot (state, line, at), the dots being checked now and their running check
+        # processes (killed by close(), so no check outlives the hub); see _check_dot_usage.
+        self._usage_lock = threading.Lock()
+        self._usage: Dict[str, Dict[str, Any]] = {}
+        self._usage_running: Set[str] = set()
+        self._usage_procs: Dict[str, "subprocess.Popen[str]"] = {}
         self.public_host = public_host
         self.http_url = ""
         self.mcp_url = ""
         self._hub_token = ""
         self.started_at = iso_utc()
+        # The first watchdog pass rings once more for main work queued before this start (see _renotice_unassigned_locked).
+        self._renotice_queued_before: Optional[float] = utc_now_ts()
         self._action_pool: List[threading.Thread] = []
         self._action_lock = threading.Lock()
         self._action_sem = threading.Semaphore(8)
@@ -2599,6 +2653,11 @@ class HubCore:
 
     def close(self) -> None:
         self.wake_hub.stop_all()
+        with self._usage_lock:
+            procs = list(self._usage_procs.values())
+        for proc in procs:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         with self._action_lock:
             threads = list(self._action_pool)
         for th in threads:
@@ -2766,6 +2825,289 @@ class HubCore:
         out["require_readback"] = bool(out.get("require_readback"))
         return out
 
+    def _session_state(self, row: Optional[Dict[str, Any]], now_ts: float) -> str:
+        """What holds this agent id now: none (no hub session ever registered it), paused (the owner paused it),
+        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease)."""
+        if row is None:
+            return "none"
+        if row["state"] == "paused":
+            return "paused"
+        if int(row["active_poll_count"] or 0) > 0:
+            return "listening"
+        if row["state"] in ("stalled", "dead", "disconnected", "completed", "hibernating", "rollover_ready") \
+                or float(row["lease_expires_at"]) < now_ts:
+            return "lapsed"
+        return "live"
+
+    def _assignable_locked(self, conn: sqlite3.Connection, dot: str, exclude: str, now_ts: float) -> List[str]:
+        """Idle sessions on this dot that can take main-session work now: a hub session holds them (in wait or
+        lease unexpired), they are registered, waiting or done, and no main work is pending for them. A name
+        no hub session holds (a roster entry, a lapsed lease) is never on this list."""
+        if not dot:
+            return []
+        ph = ",".join("?" * len(MAIN_WORK_KINDS))
+        busy = {
+            r["agent_id"]
+            for r in conn.execute(
+                f"SELECT DISTINCT agent_id FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
+                "AND delivery_state IN ('queued', 'offered', 'acked')",
+                MAIN_WORK_KINDS,
+            ).fetchall()
+        }
+        rows = conn.execute(
+            "SELECT * FROM agents WHERE dot = ? AND agent_id != ? AND state IN ('registered', 'waiting', 'completed') "
+            "ORDER BY agent_id",
+            (dot, exclude),
+        ).fetchall()
+        return [
+            r["agent_id"]
+            for r in rows
+            if r["agent_id"] not in busy and self._session_state(dict(r), now_ts) in ("listening", "live")
+        ][:16]
+
+    def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
+        """Main-session work still queued or offered to an agent id no hub session holds, oldest first."""
+        ph = ",".join("?" * len(MAIN_WORK_KINDS))
+        rows = conn.execute(
+            f"SELECT * FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
+            "AND delivery_state IN ('queued', 'offered') ORDER BY created_at ASC LIMIT ?",
+            (*MAIN_WORK_KINDS, 256),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for raw in rows:
+            m = dict(raw)
+            ag_raw = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (m["agent_id"],)).fetchone()
+            ag = dict(ag_raw) if ag_raw is not None else None
+            session = self._session_state(ag, now_ts)
+            if session not in UNHELD_SESSIONS:
+                continue
+            dot = m.get("dot") or (ag["dot"] if ag else "")
+            idle = self._assignable_locked(conn, dot, m["agent_id"], now_ts)
+            out.append({"msg": m, "agent": ag, "session": session, "dot": dot, "assignable": idle})
+            if len(out) >= limit:
+                break
+        return out
+
+    def _assignment_text(self, msg: Dict[str, Any], dot: str, session: str, assignable: Sequence[str]) -> str:
+        """The doorbell for main work no hub session holds. The Dots root may read nothing else before it decides
+        (it need not call its connector), so this text carries the assignment rule itself and commands that run
+        as written on the hub's host."""
+        agent, project, mid = msg["agent_id"], msg["project"], msg["id"]
+        dot_arg = f" --dot {dot}" if dot else ""
+        cli = f"python3 {shlex.quote(os.path.abspath(__file__))}"
+        # A summoned subagent does not inherit this hub's environment: name the state dir unless it is the default.
+        plain_default = os.path.abspath(os.path.expanduser("~/.subdots"))
+        state_arg = "" if self.state_dir == plain_default else f" --state-dir {shlex.quote(self.state_dir)}"
+        held = "No hub session ever registered" if session == "none" else "The hub session of"
+        lines = [
+            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
+            DOT_ASSIGNMENT_RULE,
+            f"{held} agent {agent}{'' if session == 'none' else ' has ended'}.",
+        ]
+        if assignable:
+            lines.append(
+                f"Idle sessions on {dot}: {', '.join(assignable)}. Give it to one of them: it runs steps 1-3 as agent "
+                f"{agent}, then returns to its own work without claiming, completing or blocking its own loop items."
+            )
+        else:
+            lines.append(
+                f"No idle hub session on {dot or 'this dot'} (a roster name no hub session holds is not idle): summon "
+                "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
+                "to run steps 1-3. If no slot is free, keep it queued; the hub notifies again when a session frees. "
+                "Never decline it."
+            )
+        if self.require_provision and session == "none":
+            lines.append(
+                f"Before step 1 the main session runs `{cli} provision {agent}{dot_arg} --project {project}{state_arg} "
+                "--brief` and hands that brief to the session."
+            )
+        lines += [
+            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg}` (its output shows {mid} and the task)",
+            f"2. Do the task in {mid}.",
+            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid} --no-wait"
+            f"{state_arg} --text \"<the result>\"`",
+            "Only hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, "
+            "destructive deletion, spending.",
+        ]
+        return "\n".join(lines)
+
+    def _assign_hook_values(self, msg: Dict[str, Any], dot: str, now_ts: float, state: str = "unregistered") -> Dict[str, Any]:
+        """Hook placeholders for main work no hub session holds (why=ASSIGN_WORK); there may be no agent row."""
+        return {
+            "agent": msg["agent_id"],
+            "project": msg["project"],
+            "id": msg["id"],
+            "dot": dot or "-",
+            "task": msg["task"] or "-",
+            "state": state,
+            "why": "ASSIGN_WORK",
+            "age": str(round(max(0.0, now_ts - float(msg["created_at"])))),
+            "hub_url": self.http_url,
+        }
+
+    def _renotice_unassigned_locked(
+        self,
+        conn: sqlite3.Connection,
+        now_ts: float,
+        hooks: List[Tuple[List[str], Dict[str, Any], str, str]],
+        queued_before: Optional[float] = None,
+        usage_checks: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    ) -> bool:
+        """Tell the dot again about main work no hub session holds: first after assign_after_s, then with doubling
+        waits up to MAX_ASSIGN_NOTICES, and once more whenever an idle session frees on its dot. Work queued before
+        `queued_before` (this hub's start) is told once more at once: the hub that took it stopped before anyone
+        took the work. The work stays queued throughout; nothing here fails or drops it. Each dot told again, and each
+        dot whose usage line is shown while its work still waits, is added to `usage_checks` (see _check_dot_usage)."""
+        base_s = float(self.settings.get("assign_after_s") or 0.0)
+        if base_s <= 0.0:
+            return False
+        emitted = False
+        for item in self._unassigned_locked(conn, now_ts):
+            m, idle, session = item["msg"], item["assignable"], item["session"]
+            n = int(m.get("assign_notices") or 0)
+            if queued_before is not None and float(m["created_at"]) < queued_before:
+                due, freed = True, False
+            elif n == 0:
+                due = now_ts - float(m["last_offered_at"] or m["created_at"]) >= base_s
+                freed = False
+            else:
+                due = n < MAX_ASSIGN_NOTICES and now_ts - float(m["last_assign_notice_at"] or 0.0) >= base_s * (2 ** (n - 1))
+                freed = len(idle) > int(m.get("last_assign_idle") or 0)
+            if not (due or freed):
+                # The doorbell went unanswered before and the work is still waiting: keep the dot's usage line
+                # current while it waits (_check_dot_usage reads at most once per USAGE_CHECK_EVERY_S per dot).
+                if usage_checks is not None and item["dot"] and self._usage_known(item["dot"]) is not None:
+                    state = item["agent"]["state"] if item["agent"] else "unregistered"
+                    usage_checks.append((item["dot"], self._assign_hook_values(m, item["dot"], now_ts, state)))
+                continue
+            conn.execute(
+                "UPDATE messages SET assign_notices = ?, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
+                (n + 1, now_ts, len(idle), m["id"]),
+            )
+            self.ledger.emit_event_locked(
+                conn,
+                m["agent_id"],
+                "work_unassigned",
+                {"id": m["id"], "kind": m["kind"], "task": m["task"], "dot": item["dot"], "session": session,
+                 "notice": n + 1, "assignable": idle},
+                now_ts,
+            )
+            emitted = True
+            state = item["agent"]["state"] if item["agent"] else "unregistered"
+            values = self._assign_hook_values(m, item["dot"], now_ts, state)
+            # A lapsed session's own wake path already runs wake_cmd; only a never-held id needs this one.
+            if session == "none" and self.wake_cmd:
+                hooks.append((self.wake_cmd, values, "wake_triggered", m["agent_id"]))
+            if self.notify_cmd and n + 1 == MAX_ASSIGN_NOTICES:
+                hooks.append((self.notify_cmd, {**values, "why": "WORK_UNASSIGNED"}, "notify_triggered", m["agent_id"]))
+            if usage_checks is not None and item["dot"]:
+                usage_checks.append((item["dot"], values))
+        return emitted
+
+    def _check_dot_usage(self, dot: str, values: Dict[str, Any]) -> None:
+        """Main work on `dot` stayed unassigned past its doorbell: show the dot account's Codex/Work usage beside it.
+        Run usage_cmd (by default `dots.py dot-usage --dot <dot>` beside this file, which only reads the account's usage
+        page) at most once per dot per USAGE_CHECK_EVERY_S, in the background. Its line for this dot is kept for
+        `brief` and later sends; a state other than the last one is emitted as an event: `dot_limit` (actionable) when
+        the usage is used up with no credits, which also runs notify_cmd with why=DOT_LIMIT, else `dot_usage`. Nothing
+        here buys credits, uses a reset or switches accounts."""
+        if not self.usage_cmd or self.wake_hub.stop_event.is_set():
+            return
+        with self._usage_lock:
+            last = self._usage.get(dot)
+            if dot in self._usage_running or (last is not None and utc_now_ts() - last["at"] < USAGE_CHECK_EVERY_S):
+                return
+            self._usage_running.add(dot)
+        rendered = render_argv(self.usage_cmd, {**values, "why": "USAGE_CHECK"}, scrubber=self._scrub_hook_text)
+        if not rendered:
+            with self._usage_lock:
+                self._usage_running.discard(dot)
+            return
+        env = dict(os.environ, DOTS_AUTO_UPDATE="0")
+        if self.mirror.ops_base:
+            env["DOTS_OPS_BASE"] = self.mirror.ops_base
+
+        def _runner() -> None:
+            rc: Any = None
+            out = ""
+            try:
+                try:
+                    proc = subprocess.Popen(rendered, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                            env=env, start_new_session=True)
+                    with self._usage_lock:
+                        self._usage_procs[dot] = proc
+                        # close() sets the stop event before it kills the recorded checks: one started after that
+                        # is killed here at once.
+                        stopping = self.wake_hub.stop_event.is_set()
+                    try:
+                        out, _ = proc.communicate(timeout=0 if stopping else USAGE_CHECK_TIMEOUT_S)
+                        rc = proc.returncode
+                    except subprocess.TimeoutExpired:
+                        rc = "timeout"
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        with contextlib.suppress(subprocess.SubprocessError, ValueError):
+                            proc.communicate(timeout=2.0)
+                    finally:
+                        with self._usage_lock:
+                            self._usage_procs.pop(dot, None)
+                except OSError as exc:
+                    rc = f"error {exc.__class__.__name__}"
+                state, line = self._usage_line(dot, rendered, rc, out or "")
+                with self._usage_lock:
+                    prev = self._usage.get(dot)
+                    at = utc_now_ts()
+                    self._usage[dot] = {"state": state, "line": line, "at": at}
+                # A refresh that finds the state still shown only updates the line: nobody is told twice about one
+                # limit. A state that lapsed from view (no work waited for a while) is told again when read again.
+                told = prev is not None and prev["state"] == state and at - prev["at"] < USAGE_SHOWN_S
+                if self.wake_hub.stop_event.is_set() or told:
+                    return
+                with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError):
+                    with self.ledger.tx() as conn:
+                        self.ledger.emit_event_locked(conn, values["agent"], "dot_limit" if state == "limit" else "dot_usage",
+                                                      {"dot": dot, "state": state, "line": line, "id": values.get("id")})
+                    self.wake_hub.wake_events()
+                if state == "limit" and self.notify_cmd:
+                    # {task} keeps only [A-Za-z0-9._:/@+,=-] and spaces: drop the details in parentheses, ";" -> ",".
+                    # A reset the page words in another script would come out as "_"; point to brief instead.
+                    brief = re.sub(r"\s*\([^)]*\)", "", line.split(" ", 1)[1]).replace("; ", ", ")
+                    if not re.fullmatch(r"[A-Za-z0-9._:/@+,=\s-]*", brief):
+                        brief = (f"{dot} Codex/Work usage used up, the reset is in subdots.py brief, action: wait for "
+                                 f"the reset or add credits at https://chatgpt.com/settings/usage")
+                    self._spawn_cmd_hook(self.notify_cmd, {**values, "why": "DOT_LIMIT", "state": "limit", "task": brief},
+                                         "notify_triggered", values["agent"])
+            finally:
+                with self._usage_lock:
+                    self._usage_running.discard(dot)
+
+        th = threading.Thread(target=_runner, daemon=True)
+        with self._action_lock:
+            self._action_pool = [t for t in self._action_pool if t.is_alive()]
+            self._action_pool.append(th)
+        th.start()
+
+    def _usage_line(self, dot: str, argv: Sequence[str], rc: Any, out: str) -> Tuple[str, str]:
+        """(state, line): the first DOT_LIMIT/DOT_USAGE line usage_cmd printed for this dot, as limit, ok or
+        unreadable; a run that printed none is unreadable, with the command to run by hand."""
+        for raw in out.splitlines():
+            ln = sanitize_terminal(self._scrub_hook_text(raw.strip()))[:600]
+            if ln.startswith(f"DOT_LIMIT {dot} "):
+                return "limit", ln
+            if ln.startswith(f"DOT_USAGE {dot} "):
+                return ("ok" if ln.startswith(f"DOT_USAGE {dot} ok") else "unreadable"), ln
+        return "unreadable", (f"DOT_USAGE {dot} unreadable: the usage check printed no DOT_USAGE line for {dot} "
+                              f"(exit {rc}); action: run `{shlex.join(self._scrub_hook_argv(argv))}` to see why")
+
+    def _usage_known(self, dot: str, states: Sequence[str] = ("limit", "ok", "unreadable")) -> Optional[str]:
+        """The line of the last usage check for `dot` within USAGE_SHOWN_S, when its state is in `states`."""
+        with self._usage_lock:
+            last = self._usage.get(dot) if dot else None
+        if last is None or last["state"] not in states or utc_now_ts() - last["at"] >= USAGE_SHOWN_S:
+            return None
+        return last["line"]
+
     def _agent_exists(self, conn: sqlite3.Connection, agent_id: str) -> Dict[str, Any]:
         row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
         if row is None:
@@ -2860,14 +3202,15 @@ class HubCore:
         created_at: float,
         created_at_iso: str,
         require_readback: int = 0,
+        dot: str = "",
     ) -> str:
         for attempt in range(8):
             mid = new_msg_id()
             try:
                 conn.execute(
                     "INSERT INTO messages(id, request_id, payload_hash, direction, agent_id, project, task, kind, "
-                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         request_id,
@@ -2886,6 +3229,7 @@ class HubCore:
                         delivery_state,
                         created_at,
                         created_at_iso,
+                        dot,
                     ),
                 )
                 return mid
@@ -6794,8 +7138,21 @@ class HubCore:
                 c = self._get_contract_locked(self.ledger._conn, ag["agent_id"])
                 chk = self._get_checkpoint_locked(self.ledger._conn, ag["agent_id"])
                 items.append({"agent": ag, "contract": c, "checkpoint": chk})
+            now_ts = utc_now_ts()
+            unassigned = [
+                {
+                    "id": it["msg"]["id"], "agent_id": it["msg"]["agent_id"], "kind": it["msg"]["kind"],
+                    "task": it["msg"]["task"], "dot": it["dot"], "session": it["session"],
+                    "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
+                    "assignable": it["assignable"],
+                    "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
+                    "usage": self._usage_known(it["dot"]),
+                }
+                for it in self._unassigned_locked(self.ledger._conn, now_ts, limit=20)
+            ]
         lines: List[str] = [
-            f"SUBDOTS BRIEF ({iso_utc()}) agents={len(items)} unread_inbox={len(unread)} unacked_failed={len(unacked)}",
+            f"SUBDOTS BRIEF ({iso_utc()}) agents={len(items)} unread_inbox={len(unread)} unacked_failed={len(unacked)} "
+            f"unassigned={len(unassigned)}",
             f"fleet: total={fleet['total']} working={fleet['working']} waiting={fleet['waiting']} "
             f"idle_completed={fleet['idle_completed']} rollover={fleet['rollover_ready']} "
             f"blocked={fleet['blocked']} stalled={fleet['stalled']} dead={fleet['dead']} spinning={fleet['spinning']} "
@@ -6840,12 +7197,22 @@ class HubCore:
                 f"  UNREAD [{sanitize_terminal(m['agent_id'])}] {sanitize_terminal(m['id'])} "
                 f"kind={sanitize_terminal(m['kind'])} task={sanitize_terminal(m['task'])}"
             )
+        for u in unassigned[:8]:
+            lines.append(
+                f"  UNASSIGNED [{sanitize_terminal(u['agent_id'])}] {sanitize_terminal(u['id'])} kind={u['kind']} "
+                f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
+                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}: assign it now without asking"
+            )
+        # The dot account's Codex/Work usage at the last check of each such dot, beside its waiting work.
+        for usage in dict.fromkeys(u["usage"] for u in unassigned if u["usage"]):
+            lines.append(f"  {usage}")
         return {
             "t": iso_utc(),
             "fleet": fleet,
             "agents": _redact_obj(items),
             "unread_inbox": _redact_obj([dict(r) for r in unread]),
             "unacked_failed": _redact_obj([dict(r) for r in unacked]),
+            "unassigned": _redact_obj(unassigned),
             "text": "\n".join(redact(ln) for ln in lines),
         }
 
@@ -6866,6 +7233,8 @@ class HubCore:
         request_id = params.get("request_id")
         if request_id is not None:
             request_id = validate_token("request_id", request_id)
+        raw_dot = params.get("dot")
+        in_dot = validate_token("dot", raw_dot) if raw_dot else ""
         now_ts = utc_now_ts()
         ts_iso = iso_utc(now_ts)
 
@@ -6874,6 +7243,7 @@ class HubCore:
         wake_needed = False
         wake_reason = "NEW_STEERING_TO_INACTIVE_AGENT"
         wake_agent_row: Optional[Dict[str, Any]] = None
+        idle_owners: List[str] = []
 
         with self.ledger.tx() as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
@@ -6892,7 +7262,11 @@ class HubCore:
                 if ref_msg["direction"] == "to_local" and ref_msg["delivery_state"] == "delivered":
                     conn.execute("UPDATE messages SET delivery_state = 'read' WHERE id = ?", (re_id,))
 
-            payload_sig = hash_payload([agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback])
+            dot = in_dot or (agent_row["dot"] if agent_row else "")
+            sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
+            if in_dot:
+                sig_parts.append(in_dot)
+            payload_sig = hash_payload(sig_parts)
 
             if request_id is not None:
                 prev = conn.execute("SELECT * FROM messages WHERE request_id = ?", (request_id,)).fetchone()
@@ -6925,6 +7299,7 @@ class HubCore:
                     created_at=now_ts,
                     created_at_iso=ts_iso,
                     require_readback=1 if require_readback else 0,
+                    dot=dot,
                 )
                 if wake_agent_row is not None:
                     ag = wake_agent_row
@@ -7031,13 +7406,39 @@ class HubCore:
                 )
                 msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
 
+            session = self._session_state(wake_agent_row, now_ts)
+            idle_owners = self._assignable_locked(conn, dot, agent_id, now_ts)
+            unassigned = (
+                kind in MAIN_WORK_KINDS
+                and session in UNHELD_SESSIONS
+                and msg_row["delivery_state"] in ("queued", "offered")
+            )
+            # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
+            # and gets the notice from the watchdog after assign_after_s.
+            assign_notice = not deduped and unassigned and session == "none"
+            if assign_notice:
+                conn.execute(
+                    "UPDATE messages SET assign_notices = 1, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
+                    (now_ts, len(idle_owners), msg_row["id"]),
+                )
+                msg_row.update(assign_notices=1, last_assign_notice_at=now_ts, last_assign_idle=len(idle_owners))
+                self.ledger.emit_event_locked(
+                    conn,
+                    agent_id,
+                    "work_unassigned",
+                    {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
+                     "notice": 1, "assignable": idle_owners},
+                    now_ts,
+                )
+            assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
+
         if not deduped:
             if self.mirror.enabled:
                 try:
                     m_err = self.mirror.mirror_mail(
                         "to_agent",
                         msg_row,
-                        dot=wake_agent_row.get("dot") if wake_agent_row else None,
+                        dot=dot or None,
                     )
                 except Exception as exc:
                     m_err = f"mirror_mail: {self._scrub_hook_text(str(exc))}"
@@ -7063,12 +7464,19 @@ class HubCore:
                     "wake_triggered",
                     agent_id,
                 )
+            elif assign_notice and self.wake_cmd:
+                self._spawn_cmd_hook(self.wake_cmd, self._assign_hook_values(msg_row, dot, now_ts), "wake_triggered", agent_id)
 
         return {
             "ok": True,
             "deduped": deduped,
             "message": self._format_msg_row(msg_row),
             "agent_listening": bool(wake_agent_row and int(wake_agent_row["active_poll_count"]) > 0),
+            "session": session,
+            "assignable": idle_owners,
+            "assignment": assignment,
+            # The dot's account read Codex/Work usage used up, with no credits, at the last check.
+            "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
 
     def local_await_reply(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -7307,6 +7715,8 @@ class HubCore:
 
         wakes_to_run: List[Tuple[Dict[str, Any], str]] = []
         notifies_to_run: List[Tuple[Dict[str, Any], str]] = []
+        assign_hooks: List[Tuple[List[str], Dict[str, Any], str, str]] = []
+        usage_checks: List[Tuple[str, Dict[str, Any]]] = []
         agents_total = 0
         final_states: List[str] = []
         events_emitted = False
@@ -7559,6 +7969,12 @@ class HubCore:
                     )
                     notifies_to_run.append((ag, f"AGENT_{state.upper()}"))
 
+            if self._renotice_unassigned_locked(conn, now_ts, assign_hooks, queued_before=self._renotice_queued_before,
+                                                usage_checks=usage_checks):
+                events_emitted = True
+        # Only the first pass after this hub started rings again for work an earlier hub left queued.
+        self._renotice_queued_before = None
+
         agents_alive = sum(1 for st in final_states if st not in ("stalled", "dead", "disconnected"))
 
         for ag, why in wakes_to_run:
@@ -7595,6 +8011,10 @@ class HubCore:
                 "notify_triggered",
                 ag["agent_id"],
             )
+        for argv, values, ev_type, hook_agent in assign_hooks:
+            self._spawn_cmd_hook(argv, values, ev_type, hook_agent)
+        for dot, values in usage_checks:
+            self._check_dot_usage(dot, values)
         if wakes_to_run or notifies_to_run or events_emitted:
             for ag, why in wakes_to_run:
                 self.wake_hub.wake_agent(ag["agent_id"])
@@ -9115,7 +9535,7 @@ def control_rpc(
     state_dir: str,
     method: str,
     params: Optional[Dict[str, Any]] = None,
-    timeout: float = 120.0,
+    timeout: float = CONTROL_RPC_TIMEOUT_S,
     cancel_tracker: Optional[Tuple[threading.Lock, List[socket.socket]]] = None,
 ) -> Any:
     rt = read_runtime(state_dir)
@@ -9259,14 +9679,20 @@ def _acquire_hub_lock(state_dir: str) -> int:
             raise OSError(f"{lock_path} owner mismatch")
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise HubError(
-                "HUB_ALREADY_RUNNING",
-                f"another hub already holds lock for {state_dir}",
-                status=409,
-            ) from exc
+        # Probes (_hub_lock_held, stale cleanup) hold the lock for an instant; only a holder that stays wins.
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise HubError(
+                        "HUB_ALREADY_RUNNING",
+                        f"another hub already holds lock for {state_dir}",
+                        status=409,
+                    ) from exc
+                time.sleep(0.005)
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -9275,6 +9701,25 @@ def _acquire_hub_lock(state_dir: str) -> int:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
+
+
+def _hub_lock_held(state_dir: str) -> bool:
+    """True while a live process holds hub.lock. The flock is the truth; the PID written in the file is not
+    (it outlives the hub and the OS may reuse it for another process)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.path.join(state_dir, "hub.lock"), os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
@@ -9315,6 +9760,185 @@ def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
                 os.close(lock_fd)
 
 
+HUB_START_RECORD = "hub-start.json"
+
+
+def _usage_cmd(spec: Optional[str]) -> Optional[List[str]]:
+    """The usage check the hub runs for a dot whose main work went unanswered: --usage-cmd as given, none for
+    `off`, else `dots.py dot-usage --dot {dot}` from the release folder this file sits in, when it is there."""
+    if spec == "off":
+        return None
+    if spec is not None:
+        return parse_cmd_argv(spec, "--usage-cmd")
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dots.py")
+    return [sys.executable, sibling, "dot-usage", "--dot", "{dot}"] if os.path.isfile(sibling) else None
+
+
+def _hub_start_flags(a: argparse.Namespace) -> List[str]:
+    """The `hub start` flags (all but --foreground/--state-dir) that reproduce the settings in `a`."""
+    flags = ["--port", str(a.port)]
+    if a.ops_base:
+        flags += ["--ops-base", a.ops_base]
+    if a.mirror_ops:
+        flags.append("--mirror-ops")
+    if a.public_host:
+        flags += ["--public-host", a.public_host]
+    if getattr(a, "require_provision", False):
+        flags.append("--require-provision")
+    if getattr(a, "strict_steering", False):
+        flags.append("--strict-steering")
+    if getattr(a, "require_astra_ack", False):
+        flags.append("--require-astra-ack")
+    if getattr(a, "enable_tool_proxy", False):
+        flags.append("--enable-tool-proxy")
+    if getattr(a, "capsule_every_n", 8) != 8:
+        flags.extend(["--capsule-every", str(int(a.capsule_every_n))])
+    if getattr(a, "no_auto_policy", False):
+        flags.append("--no-auto-policy")
+    if a.wake_cmd is not None:
+        flags += ["--wake-cmd", a.wake_cmd]
+    if a.notify_cmd is not None:
+        flags += ["--notify-cmd", a.notify_cmd]
+    if getattr(a, "usage_cmd", None) is not None:
+        flags += ["--usage-cmd", a.usage_cmd]
+    for flag, val in (
+        ("--lease-ttl", a.lease_ttl),
+        ("--dead-grace", a.dead_grace),
+        ("--watchdog-interval", a.watchdog_interval),
+        ("--reoffer-s", a.reoffer_s),
+        ("--max-offers", a.max_offers),
+        ("--wake-backoff", a.wake_backoff),
+        ("--max-wakes", a.max_wakes),
+        ("--notify-after", a.notify_after),
+        ("--spin-window", a.spin_window),
+        ("--spin-cmd-repeats", a.spin_cmd_repeats),
+        ("--spin-step-repeats", a.spin_step_repeats),
+        ("--spin-start-churn-repeats", getattr(a, "spin_start_churn_repeats", DEFAULT_SETTINGS["spin_start_churn_repeats"])),
+        ("--spin-poll-burst", a.spin_poll_burst),
+        ("--idle-slot-after-s", getattr(a, "idle_slot_after_s", DEFAULT_SETTINGS["idle_slot_after_s"])),
+        ("--assign-after-s", getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
+    ):
+        flags += [flag, str(val)]
+    return flags
+
+
+def _resolved_ops_base(a: argparse.Namespace) -> Optional[str]:
+    ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
+    return os.path.abspath(os.path.expanduser(ops_base)) if ops_base else None
+
+
+def _ran_with(a: argparse.Namespace) -> argparse.Namespace:
+    """`a` as the hub runs it: the ops base resolved to an absolute path, so the recorded flags work from anywhere."""
+    return argparse.Namespace(**{**vars(a), "ops_base": _resolved_ops_base(a), "mirror_ops": False})
+
+
+HUB_SERVED_RECORD = "hub-served.json"
+HUB_SERVED_KEEP = 256
+
+
+def _served_token_digests(state_dir: str) -> List[str]:
+    try:
+        doc = json.loads(read_regular_text(os.path.join(state_dir, HUB_SERVED_RECORD), 65536) or "")
+    except (OSError, ValueError, RecursionError):
+        return []
+    digests = doc.get("sha256") if isinstance(doc, dict) else None
+    return [d for d in digests if isinstance(d, str)] if isinstance(digests, list) else []
+
+
+def _record_served_token(state_dir: str, token: str) -> None:
+    """Remember (as a digest) each base-URL token this state dir's hub has served, so an agent holding an older
+    URL of this hub can follow it across restarts, and never to another hub's runtime.json."""
+    digests = _served_token_digests(state_dir)
+    digests.append(hashlib.sha256(token.encode("utf-8")).hexdigest())
+    write_private_atomic(
+        os.path.join(state_dir, HUB_SERVED_RECORD),
+        json.dumps({"v": 1, "sha256": digests[-HUB_SERVED_KEEP:]}) + "\n",
+        mode=0o600,
+    )
+
+
+def _read_hub_start_record(state_dir: str) -> Optional[Dict[str, Any]]:
+    """What the hub of this state dir last ran with ({flags, cwd, held}), or None when no hub recorded it."""
+    path = os.path.join(state_dir, HUB_START_RECORD)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise OSError(f"{path} owner mismatch")
+    if (st.st_mode & 0o077) != 0:
+        raise OSError(f"{path} permissions too open")
+    raw = read_regular_text(path, 65536)
+    try:
+        doc = json.loads(raw or "")
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid {path}: {exc}") from exc
+    flags = doc.get("flags") if isinstance(doc, dict) and doc.get("v") == 1 else None
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+        raise ValueError(f"invalid {path}")
+    cwd = doc.get("cwd")
+    return {"flags": flags, "cwd": cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None, "held": doc.get("held") is True}
+
+
+def _write_hub_start_record(state_dir: str, flags: List[str], cwd: Optional[str], held: bool) -> None:
+    doc: Dict[str, Any] = {"v": 1, "flags": flags, "cwd": cwd}
+    if held:
+        doc["held"] = True
+    write_private_atomic(os.path.join(state_dir, HUB_START_RECORD), json.dumps(doc) + "\n", mode=0o600)
+
+
+def _hub_start_command(state_dir: str, recorded: bool = False) -> str:
+    """The `hub start` command line for this state dir. With `recorded`, it starts the hub as it last ran (every flag
+    and the working directory from hub-start.json), so the line itself carries no hook commands or other settings."""
+    cmd = f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
+    return f"{cmd} --recorded" if recorded else cmd
+
+
+def start_recorded_hub(state_dir: str) -> None:
+    """Start the hub of this state dir through the official `hub start --recorded`, with the settings and working
+    directory it last ran with. A hub its owner stopped with `hub stop` stays down until `hub start`. The exit status
+    is not the verdict: a concurrent starter may win the lock, so the caller retries its call."""
+    rec = _read_hub_start_record(state_dir)
+    if rec is None:
+        raise HubError(
+            "HUB_NOT_STARTED",
+            f"no hub has run here yet; start it once: {_hub_start_command(state_dir)} <your flags>",
+            status=503,
+        )
+    if rec["held"]:
+        raise HubError(
+            "HUB_HELD",
+            f"the hub was stopped with `hub stop` and nothing was sent; to run it again: {_hub_start_command(state_dir, recorded=True)}",
+            status=503,
+        )
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "hub", "start", "--state-dir", state_dir, "--json", "--recorded"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=HUB_START_TIMEOUT_S + 30.0,
+        )
+
+
+def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
+    """control_rpc for main-session entry points that need the hub: a hub that is down (no runtime.json, or a
+    control socket nobody listens on; the request was never sent) is started once, then the call is made again."""
+    try:
+        return control_rpc(state_dir, method, params, **kw)
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    start_recorded_hub(state_dir)
+    try:
+        return control_rpc(state_dir, method, params, **kw)
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise HubError(
+            "HUB_DOWN",
+            f"the hub did not come up ({exc}); run {_hub_start_command(state_dir, recorded=True)} to see why",
+            status=503,
+        ) from exc
+
+
 def run_hub_foreground(a: argparse.Namespace) -> int:
     state_dir = ensure_private_dir(a.state_dir)
 
@@ -9341,15 +9965,22 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             minimum=0.0,
             maximum=86400.0,
         ),
+        "assign_after_s": validate_finite_float(
+            "assign-after-s",
+            float(getattr(a, "assign_after_s", DEFAULT_SETTINGS["assign_after_s"])),
+            minimum=0.0,
+            maximum=86400.0,
+        ),
         "strict_steering": bool(getattr(a, "strict_steering", False)),
         "require_astra_ack": bool(getattr(a, "require_astra_ack", False)),
         "enable_tool_proxy": bool(getattr(a, "enable_tool_proxy", False)),
         "capsule_every_n": max(0, int(getattr(a, "capsule_every_n", 8))),
         "auto_policy": not bool(getattr(a, "no_auto_policy", False)),
     }
-    ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
+    ops_base = _resolved_ops_base(a)
     wake_cmd = parse_cmd_argv(a.wake_cmd, "--wake-cmd")
     notify_cmd = parse_cmd_argv(a.notify_cmd, "--notify-cmd")
+    usage_cmd = _usage_cmd(getattr(a, "usage_cmd", None))
     token = secrets.token_hex(24)
 
     lock_fd = _acquire_hub_lock(state_dir)
@@ -9373,6 +10004,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             notify_cmd=notify_cmd,
             public_host=public_host,
             require_provision=bool(getattr(a, "require_provision", False)),
+            usage_cmd=usage_cmd,
         )
         sock_path, sock_tmp_dir = socket_path_for(state_dir)
 
@@ -9410,6 +10042,10 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             "require_astra_ack": bool(settings["require_astra_ack"]),
         }
         write_private_atomic(rt_path, json.dumps(runtime_doc, indent=1) + "\n", mode=0o600)
+        # What this hub runs with and from where, so a main-session command can start it again the same way after
+        # it stops; starting it also lifts a hold set by `hub stop`.
+        _write_hub_start_record(state_dir, _hub_start_flags(_ran_with(a)), os.getcwd(), held=False)
+        _record_served_token(state_dir, token)
 
         def _on_signal(signum: int, frame: Any) -> None:
             trigger_stop()
@@ -9475,11 +10111,49 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
     return 0
 
 
+def _hub_start_recorded(a: argparse.Namespace, state_dir: str) -> int:
+    """`hub start --recorded`: start (or confirm) the hub with every flag and the working directory hub-start.json
+    records. Hub settings given beside it would make the result ambiguous, so they are refused, including one typed at
+    its default value (main() records the typed options; argparse already refused an ambiguous prefix)."""
+    plain = build_parser().parse_args(["hub", "start", "--state-dir", state_dir])
+    allowed = ("--state-dir", "--json", "--show-token", "--start-timeout", "--recorded")
+    typed = [t for t in getattr(a, "typed_options", ()) if not any(opt.startswith(t) for opt in allowed)]
+    if a.foreground or typed or _hub_start_flags(a) != _hub_start_flags(plain):
+        die("--recorded takes every hub setting from hub-start.json; drop the other hub flags, or give them without --recorded")
+    rec = _read_hub_start_record(state_dir)
+    if rec is None:
+        die(f"no hub has run here yet, so there is no {HUB_START_RECORD} to start from; start it once: "
+            f"{_hub_start_command(state_dir)} <your flags>")
+    ran = build_parser().parse_args(["hub", "start", "--state-dir", state_dir, *rec["flags"]])
+    for keep in ("json", "show_token", "start_timeout"):
+        setattr(ran, keep, getattr(a, keep))
+    if rec["cwd"] and os.path.isdir(rec["cwd"]):
+        os.chdir(rec["cwd"])
+    return cmd_hub_start(ran)
+
+
 def cmd_hub_start(a: argparse.Namespace) -> int:
     state_dir = ensure_private_dir(a.state_dir)
+    if getattr(a, "recorded", False):
+        return _hub_start_recorded(a, state_dir)
 
+    existing: Optional[Dict[str, Any]] = None
     with contextlib.suppress(Exception):
         existing = control_rpc(state_dir, "hub.status", timeout=2.0)
+    if existing is not None:
+        rec = None
+        with contextlib.suppress(OSError, ValueError):
+            rec = _read_hub_start_record(state_dir)
+        if rec is not None and rec["flags"] != _hub_start_flags(_ran_with(a)):
+            print(
+                f"subdots: HUB runs with other flags (pid={existing.get('pid')}); to apply yours: "
+                f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} "
+                f"&& {_hub_start_command(state_dir)} <your flags>",
+                file=sys.stderr,
+            )
+            return 2
+        if rec is not None and rec["held"]:
+            _write_hub_start_record(state_dir, rec["flags"], rec["cwd"], held=False)
         if not getattr(a, "show_token", False):
             existing["http_url"] = re.sub(r"/[0-9a-f]{48}$", "/<token>", existing["http_url"])
             existing["mcp_url"] = re.sub(r"/[0-9a-f]{48}/mcp$", "/<token>/mcp", existing["mcp_url"])
@@ -9493,46 +10167,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
         return run_hub_foreground(a)
 
     cmd = [sys.executable, os.path.abspath(__file__), "hub", "start", "--foreground", "--state-dir", state_dir]
-    cmd += ["--port", str(a.port)]
-    if a.ops_base:
-        cmd += ["--ops-base", a.ops_base]
-    if a.mirror_ops:
-        cmd.append("--mirror-ops")
-    if a.public_host:
-        cmd += ["--public-host", a.public_host]
-    if getattr(a, "require_provision", False):
-        cmd.append("--require-provision")
-    if getattr(a, "strict_steering", False):
-        cmd.append("--strict-steering")
-    if getattr(a, "require_astra_ack", False):
-        cmd.append("--require-astra-ack")
-    if getattr(a, "enable_tool_proxy", False):
-        cmd.append("--enable-tool-proxy")
-    if getattr(a, "capsule_every_n", 8) != 8:
-        cmd.extend(["--capsule-every", str(int(a.capsule_every_n))])
-    if getattr(a, "no_auto_policy", False):
-        cmd.append("--no-auto-policy")
-    if a.wake_cmd is not None:
-        cmd += ["--wake-cmd", a.wake_cmd]
-    if a.notify_cmd is not None:
-        cmd += ["--notify-cmd", a.notify_cmd]
-    for flag, val in (
-        ("--lease-ttl", a.lease_ttl),
-        ("--dead-grace", a.dead_grace),
-        ("--watchdog-interval", a.watchdog_interval),
-        ("--reoffer-s", a.reoffer_s),
-        ("--max-offers", a.max_offers),
-        ("--wake-backoff", a.wake_backoff),
-        ("--max-wakes", a.max_wakes),
-        ("--notify-after", a.notify_after),
-        ("--spin-window", a.spin_window),
-        ("--spin-cmd-repeats", a.spin_cmd_repeats),
-        ("--spin-step-repeats", a.spin_step_repeats),
-        ("--spin-start-churn-repeats", getattr(a, "spin_start_churn_repeats", DEFAULT_SETTINGS["spin_start_churn_repeats"])),
-        ("--spin-poll-burst", a.spin_poll_burst),
-        ("--idle-slot-after-s", getattr(a, "idle_slot_after_s", DEFAULT_SETTINGS["idle_slot_after_s"])),
-    ):
-        cmd += [flag, str(val)]
+    cmd += _hub_start_flags(a)
 
     log_path = os.path.join(state_dir, "hub.log")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -9568,9 +10203,12 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
     finally:
         log_fh.close()
 
-    deadline = time.monotonic() + 10.0
+    # A slow start (cold interpreter, ledger migration, a loaded host) is still a start: keep waiting while the
+    # child is alive, up to --start-timeout, instead of killing a hub that would have come up.
+    deadline = time.monotonic() + float(getattr(a, "start_timeout", HUB_START_TIMEOUT_S))
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not _hub_lock_held(state_dir):
+            # A child that lost hub.lock to a concurrent starter is not a failure: wait for that hub to answer.
             die(f"hub exited prematurely with code {proc.returncode}; check {log_path}", code=3)
         try:
             st = control_rpc(state_dir, "hub.status", timeout=1.5)
@@ -9595,7 +10233,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
             proc.kill()
         with contextlib.suppress(subprocess.SubprocessError):
             proc.wait(timeout=1.0)
-    die("timed out waiting for hub startup", code=3)
+    die(f"timed out waiting for hub startup after {getattr(a, 'start_timeout', HUB_START_TIMEOUT_S)}s; check {log_path}", code=3)
     return 3
 
 
@@ -9662,6 +10300,11 @@ def _pid_matches_subdots_hub(pid: int, state_dir: str) -> bool:
 
 def cmd_hub_stop(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
+    # The owner wants the hub down: main-session commands must not start it again until `hub start`.
+    with contextlib.suppress(OSError, ValueError):
+        rec = _read_hub_start_record(state_dir)
+        if rec is not None and not rec["held"]:
+            _write_hub_start_record(state_dir, rec["flags"], rec["cwd"], held=True)
     try:
         rt = read_runtime(state_dir)
     except Exception as exc:
@@ -9778,6 +10421,10 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                     "refs": {"type": "array", "items": {"type": "string"}},
                     "interrupt": {"type": "boolean"},
                     "require_readback": {"type": "boolean"},
+                    "dot": {
+                        "type": "string",
+                        "description": "The Dots dot that should run this work; names it in the assignment notice when no hub session holds agent_id yet.",
+                    },
                     "request_id": {
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work.",
@@ -9802,6 +10449,7 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                     "task": {"type": "string"},
                     "interrupt": {"type": "boolean"},
                     "require_readback": {"type": "boolean"},
+                    "dot": {"type": "string", "description": "The Dots dot that should run this work when no hub session holds agent_id."},
                     "request_id": {
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same steer after a lost response; use a new one for new steering.",
@@ -9944,7 +10592,7 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     out_lock = threading.Lock()
     sem = threading.BoundedSemaphore(16)
-    in_flight: List[threading.Thread] = []
+    in_flight: List[Tuple[threading.Thread, bool, float]] = []
     flight_lock = threading.Lock()
     sock_lock = threading.Lock()
     active_socks: List[socket.socket] = []
@@ -10017,12 +10665,12 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                             {"agent_id": args.get("agent_id", ""), "id": args.get("id", "")},
                         )
                     elif name == "subdots_send":
-                        out = control_rpc(state_dir, "message.send", args)
+                        out = main_control_rpc(state_dir, "message.send", args)
                     elif name == "subdots_steer":
                         p = dict(args)
                         p["kind"] = "interrupt" if p.get("interrupt") else "steer"
                         p.setdefault("task", "steer")
-                        out = control_rpc(state_dir, "message.send", p)
+                        out = main_control_rpc(state_dir, "message.send", p)
                     elif name == "subdots_await_reply":
                         raw_tout = args.get("timeout_s")
                         tout = validate_finite_float(
@@ -10148,16 +10796,22 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                 and isinstance(req.get("params"), dict)
                 and req["params"].get("name") in ("subdots_await_reply", "subdots_await_any")
             )
+            # At end of input a pending reply is still owed: allow each call its own RPC timeout (control_rpc's
+            # default), and for send/steer also the hub auto-start and the call made again after it.
+            tool_name = req["params"].get("name") if isinstance(req.get("params"), dict) else None
+            own_timeout = CONTROL_RPC_TIMEOUT_S
+            if req.get("method") == "tools/call" and tool_name in ("subdots_send", "subdots_steer"):
+                own_timeout = 2 * CONTROL_RPC_TIMEOUT_S + HUB_START_TIMEOUT_S + 30.0
             th = threading.Thread(target=_handle_req, args=(req,), daemon=True)
             with flight_lock:
-                in_flight = [(t, blk) for t, blk in in_flight if t.is_alive()]
-                in_flight.append((th, is_blocking))
+                in_flight = [f for f in in_flight if f[0].is_alive()]
+                in_flight.append((th, is_blocking, time.monotonic() + own_timeout))
             th.start()
         if not closing.is_set():
             with flight_lock:
-                fast_pending = [t for t, blk in in_flight if not blk]
-            for th in fast_pending:
-                th.join(timeout=5.0)
+                fast_pending = [(t, dl) for t, blk, dl in in_flight if not blk]
+            for th, dl in fast_pending:
+                th.join(timeout=max(0.0, dl - time.monotonic()))
     finally:
         closing.set()
         with sock_lock:
@@ -10168,7 +10822,7 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
             with contextlib.suppress(OSError):
                 sock.close()
         with flight_lock:
-            pending = [t for t, _ in in_flight]
+            pending = [f[0] for f in in_flight]
         for th in pending:
             th.join(timeout=1.0)
     return 0
@@ -10184,7 +10838,10 @@ def resolve_hub_url(state_dir: str, explicit_url: Optional[str]) -> str:
     if not url:
         rt = read_runtime(state_dir)
         url = rt["http_url"]
-    return url.rstrip("/")
+    url = url.rstrip("/")
+    if not explicit_url and not os.environ.get("SUBDOTS_HUB_URL"):
+        _STATE_DIR_HUB_URLS.add(url)
+    return url
 
 
 def session_cache_path(state_dir: str, agent_id: str, explicit_path: Optional[str]) -> str:
@@ -10328,6 +10985,61 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
         raise HubError("HUB_UNAVAILABLE", f"cannot reach hub at {route}: {reason}", status=503) from exc
 
 
+# Base URLs this process read from its state dir's runtime.json: they belong to that state dir's hub.
+_STATE_DIR_HUB_URLS: Set[str] = set()
+
+
+def _rehomed_hub_url(state_dir: Optional[str], hub_url: str) -> Optional[str]:
+    """A restarted hub serves a fresh token (and a fresh port unless --port pins it), so its old URL is refused.
+    For a hub on this host (loopback URL), return the URL runtime.json names now, keeping an agent-scoped
+    /a/<agent_token> path; None when there is no other URL to try.
+
+    Only the same hub is followed. An unscoped URL qualifies when this process read it from the state dir, or
+    when the state dir's hub records having served its token (hub-served.json): the 48-hex token is random per
+    hub run, so no other hub's state dir lists it. An agent-scoped token lives in the ledger of the hub that
+    issued it, which therefore stays the judge: any other hub refuses it."""
+    if not state_dir:
+        return None
+    base = hub_url.rstrip("/")
+    try:
+        old = urllib.parse.urlsplit(base)
+        if not _is_loopback_host(old.hostname):
+            return None
+        scoped = re.fullmatch(r"/a/([^/]+)/?", old.path or "")
+        if not scoped and base not in _STATE_DIR_HUB_URLS:
+            hub_token = re.fullmatch(r"/([0-9a-f]{48})", old.path or "")
+            if not hub_token:
+                return None
+            if hashlib.sha256(hub_token.group(1).encode("utf-8")).hexdigest() not in _served_token_digests(state_dir):
+                return None
+        rt = read_runtime(state_dir)
+        if scoped:
+            fresh = f"http://{rt['http_host']}:{int(rt['http_port'])}/a/{scoped.group(1)}"
+        else:
+            fresh = str(rt["http_url"]).rstrip("/")
+            _STATE_DIR_HUB_URLS.add(fresh)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return fresh if fresh != base else None
+
+
+def agent_http_post(
+    state_dir: str, hub_url: str, route: str, payload: Dict[str, Any], timeout: float = 35.0
+) -> Tuple[Dict[str, Any], str]:
+    """http_post for agent commands, returning the URL that answered. A hub restart between two commands refuses
+    the old URL; it is re-resolved from runtime.json once and the same call is made there. Epoch fencing and the
+    readback/Astra gates judge the repeated call exactly as the first."""
+    try:
+        return http_post(hub_url, route, payload, timeout=timeout), hub_url
+    except HubError as exc:
+        if exc.code not in ("UNAUTHORIZED", "HUB_UNAVAILABLE"):
+            raise
+        fresh = _rehomed_hub_url(state_dir, hub_url)
+        if fresh is None:
+            raise
+    return http_post(fresh, route, payload, timeout=timeout), fresh
+
+
 def print_agent_piggyback(messages: Sequence[Dict[str, Any]]) -> None:
     banner = format_piggyback_blocks(messages)
     if banner:
@@ -10367,7 +11079,6 @@ def run_agent_wait_loop(
     initial_messages: Sequence[Dict[str, Any]] = (),
     reply_id: Optional[str] = None,
     state_dir: Optional[str] = None,
-    explicit_hub_url: Optional[str] = None,
     reply_obj: Optional[Dict[str, Any]] = None,
     readback: Optional[str] = None,
     profile_sha: Optional[str] = None,
@@ -10449,20 +11160,15 @@ def run_agent_wait_loop(
                 if exc.code == "STALE_EPOCH":
                     print(f"subdots: {exc.message}", file=sys.stderr)
                     return 5
-                hub_url_from_state = bool(state_dir) and explicit_hub_url is None and not os.environ.get("SUBDOTS_HUB_URL")
-                if exc.code == "UNAUTHORIZED" and hub_url_from_state:
-                    # A restarted hub serves a fresh token from runtime.json; the old URL is no longer valid.
-                    fresh_url = hub_url
-                    with contextlib.suppress(Exception):
-                        fresh_url = resolve_hub_url(state_dir, None)
-                    if fresh_url == hub_url:
+                fresh_url = _rehomed_hub_url(state_dir, hub_url)
+                if exc.code == "UNAUTHORIZED":
+                    if fresh_url is None:
                         raise
                     hub_url = fresh_url
                     continue
                 if exc.code == "HUB_UNAVAILABLE":
-                    if hub_url_from_state:
-                        with contextlib.suppress(Exception):
-                            hub_url = resolve_hub_url(state_dir, None)
+                    if fresh_url is not None:
+                        hub_url = fresh_url
                     if stop_flag or time.monotonic() >= deadline:
                         break
                     time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
@@ -10565,7 +11271,8 @@ def run_agent_wait_loop(
 def cmd_agent_register(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     hub_url = resolve_hub_url(state_dir, a.hub_url)
-    res = http_post(
+    res, _ = agent_http_post(
+        state_dir,
         hub_url,
         "/agent/register",
         {
@@ -10590,7 +11297,8 @@ def cmd_agent_register(a: argparse.Namespace) -> int:
 def cmd_agent_resume(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     hub_url = resolve_hub_url(state_dir, a.hub_url)
-    res = http_post(
+    res, _ = agent_http_post(
+        state_dir,
         hub_url,
         "/agent/resume",
         {
@@ -10630,7 +11338,6 @@ def cmd_agent_wait(a: argparse.Namespace) -> int:
         ack_ids=a.ack,
         as_json=a.json,
         state_dir=state_dir,
-        explicit_hub_url=a.hub_url,
         readback=getattr(a, "readback", None),
         profile_sha=getattr(a, "profile_sha", None),
     )
@@ -10661,7 +11368,7 @@ def cmd_agent_step(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/step", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/step", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -10695,7 +11402,7 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         reply_payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         reply_payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/reply", reply_payload)
+    res, hub_url = agent_http_post(state_dir, hub_url, "/agent/reply", reply_payload)
     reply_id = res["reply"]["id"]
     waits = a.kind in REPLY_WAITS and not a.no_wait
     piggy_msgs = res.get("messages") or []
@@ -10731,7 +11438,6 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         initial_messages=piggy_msgs,
         reply_id=reply_id,
         state_dir=state_dir,
-        explicit_hub_url=a.hub_url,
         reply_obj=res["reply"],
         reply_extra={k: res[k] for k in ("autonomy_directive", "false_refusal_detected") if k in res},
     )
@@ -10746,7 +11452,7 @@ def cmd_agent_ack(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/ack", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/ack", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -10764,7 +11470,7 @@ def cmd_agent_heartbeat(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/heartbeat", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/heartbeat", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -10908,7 +11614,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
             start_payload["readback"] = a.readback
         if getattr(a, "profile_sha", None) is not None:
             start_payload["profile_sha"] = a.profile_sha
-        start_res = http_post(hub_url, "/agent/exec/start", start_payload)
+        start_res, hub_url = agent_http_post(state_dir, hub_url, "/agent/exec/start", start_payload)
     except HubError as exc:
         if exc.code == "INTERRUPT_PENDING":
             print_agent_context(exc.extra)
@@ -11039,6 +11745,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 conn.close()
 
     def _watch_interrupt() -> None:
+        nonlocal hub_url
         while not done_event.is_set():
             hold = min(heartbeat_s, 20.0)
             try:
@@ -11065,6 +11772,9 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                         interrupt_info["stale_exc"] = exc
                     _terminate_process_group(proc.pid, proc, grace_s, proc_lock=proc_lock, reaped_flag=reaped_flag)
                     return
+                if exc.code in ("UNAUTHORIZED", "HUB_UNAVAILABLE"):
+                    # A hub restarted during the command: keep watching for steering at its new URL.
+                    hub_url = _rehomed_hub_url(state_dir, hub_url) or hub_url
                 if done_event.wait(0.2):
                     return
                 continue
@@ -11146,7 +11856,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         _abort_watch_conn()
         watch_th.join(timeout=1.0)
         try:
-            fin_res = http_post(
+            fin_res, _ = agent_http_post(
+                state_dir,
                 hub_url,
                 "/agent/exec/finish",
                 {
@@ -11169,7 +11880,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         # Normal child exit: mark exec finished first so the Hub wakes the watch poll cleanly without losing interrupts.
         finish_ok = False
         try:
-            fin_res = http_post(
+            fin_res, _ = agent_http_post(
+                state_dir,
                 hub_url,
                 "/agent/exec/finish",
                 {
@@ -11245,7 +11957,7 @@ def cmd_agent_checkpoint(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/checkpoint", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/checkpoint", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11275,7 +11987,7 @@ def cmd_agent_hibernate(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/hibernate", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/hibernate", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11316,7 +12028,7 @@ def cmd_agent_gate_check(a: argparse.Namespace) -> int:
         payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         payload["profile_sha"] = a.profile_sha
-    res = http_post(hub_url, "/agent/gate-check", payload)
+    res, _ = agent_http_post(state_dir, hub_url, "/agent/gate-check", payload)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11373,6 +12085,10 @@ def cmd_local_provision(a: argparse.Namespace) -> int:
                         f"Agent ID: {a.agent}",
                         f"Dot / Project / Role: {a.dot} / {a.project} / {astra_prof['role']} ({astra_prof['effort']}, read_only={astra_ro})",
                         f"Profile SHA: {astra_prof['sha256']}",
+                        f"Assignment: work the owner's main session sends to {a.agent} through this hub is already assigned "
+                        "to this dot. The Dots root gives it to this session or to an idle one without asking anyone; it "
+                        "needs no other approval. Only hard stops need a person (push outside the approved rev branch, "
+                        "merge to main, release, deploy, destructive deletion, spending).",
                         f"Hub HTTP URL: {shown['agent_http_url']}",
                         f"Reverse MCP URL: {shown['agent_mcp_url']}",
                         "Ack / Step:",
@@ -11436,7 +12152,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if getattr(a, "wait_reply", False):
         tout = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
     text_body = a.text if a.text is not None else sys.stdin.read()
-    res = control_rpc(
+    res = main_control_rpc(
         state_dir,
         "message.send",
         {
@@ -11450,29 +12166,39 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             "interrupt": a.interrupt,
             "require_readback": bool(getattr(a, "require_readback", False)),
             "request_id": a.request_id,
+            "dot": getattr(a, "dot", None),
         },
     )
     msg = res["message"]
+    if res.get("assignment") and not a.json:
+        # No hub session holds this agent id: show the dot what to do now, before any wait for a reply.
+        print(sanitize_terminal(res["assignment"]), file=sys.stderr if tout is not None else sys.stdout, flush=True)
+    if res.get("dot_limit") and not a.json:
+        print(sanitize_terminal(res["dot_limit"]), file=sys.stderr, flush=True)
     if tout is not None:
         deadline = time.monotonic() + tout
         while True:
             rem = max(0.0, deadline - time.monotonic())
             restart_exc: Optional[BaseException] = None
             try:
-                awaited = control_rpc(
+                awaited = main_control_rpc(
                     state_dir,
                     "message.await",
                     {"agent_id": a.agent, "re_id": msg["id"], "timeout_s": rem},
                     timeout=rem + 10.0,
                 )
             except (OSError, HubError) as exc:
-                if isinstance(exc, HubError) and exc.code != "SOCKET_CLOSED":
+                # HUB_HELD: the owner stopped the hub. The question is already in its ledger, so keep waiting for
+                # the owner's `hub start` (never start it here); at the deadline the one line names that command.
+                if isinstance(exc, HubError) and exc.code not in ("SOCKET_CLOSED", "HUB_HELD"):
                     raise
                 restart_exc = exc
                 awaited = {"found": False, "reply": None, "stopping": True}
             if awaited["found"] or not awaited.get("stopping"):
                 break
             if time.monotonic() >= deadline:
+                if isinstance(restart_exc, HubError) and restart_exc.code == "HUB_HELD":
+                    raise HubError("HUB_HELD", _held_question_text(a, state_dir, msg["id"], text_body), status=503) from restart_exc
                 if restart_exc is not None:
                     raise restart_exc
                 break
@@ -11497,7 +12223,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(f"{msg['id']} listening={res['agent_listening']} deduped={res['deduped']}")
+        print(f"{msg['id']} listening={res['agent_listening']} deduped={res['deduped']} holder={res.get('session')}")
     return 0
 
 
@@ -11519,7 +12245,44 @@ def cmd_local_ask(a: argparse.Namespace) -> int:
     a.interrupt = False
     a.require_readback = bool(getattr(a, "require_readback", False))
     a.wait_reply = True
+    # Every question carries a request id, so asking it again (after a lost response or a held hub) is the same
+    # question and waits for its one reply.
+    a.request_id = a.request_id or f"ask-{secrets.token_hex(8)}"
+    a.is_ask = True
     return cmd_local_send(a)
+
+
+def _one_line_shell_word(s: str) -> str:
+    """One shell word for `s` on one line: shlex quoting, or bash/zsh $'...' when `s` holds control characters."""
+    if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return shlex.quote(s)
+    named = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return "$'" + "".join(named.get(c) or (f"\\x{ord(c):02x}" if ord(c) < 0x20 or ord(c) == 0x7F else c) for c in s) + "'"
+
+
+def _held_question_text(a: argparse.Namespace, state_dir: str, mid: str, text_body: str) -> str:
+    """The one line for a reply wait that ended while the owner held the hub down: the question stays queued under
+    its id; name the command that restores the hub and, for `ask`, the re-ask that its request id makes the same
+    question (it waits for that question's reply instead of queueing a second one)."""
+    text = (f"question {mid} is still queued; the hub was stopped with `hub stop`; start it: "
+            f"{_hub_start_command(state_dir, recorded=True)}")
+    if not getattr(a, "is_ask", False):
+        return text
+    parts = [
+        "python3", shlex.quote(os.path.abspath(__file__)), "ask", shlex.quote(a.agent),
+        "--task", shlex.quote(a.task), "--text", _one_line_shell_word(text_body),
+    ]
+    if a.project:
+        parts += ["--project", shlex.quote(a.project)]
+    if getattr(a, "dot", None):
+        parts += ["--dot", shlex.quote(a.dot)]
+    if a.require_readback:
+        parts.append("--require-readback")
+    parts += ["--request-id", shlex.quote(a.request_id), "--timeout", shlex.quote(str(a.timeout)),
+              "--state-dir", shlex.quote(state_dir)]
+    if a.json:
+        parts.append("--json")
+    return f"{text}; then wait for its reply (same question, not a new one): {' '.join(parts)}"
 
 
 def cmd_local_inbox(a: argparse.Namespace) -> int:
@@ -11661,7 +12424,7 @@ def cmd_local_contract(a: argparse.Namespace) -> int:
 def cmd_local_await_any(a: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(a.state_dir)
     timeout_s = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
-    res = control_rpc(
+    res = main_control_rpc(
         state_dir,
         "events.await_any",
         {
@@ -13145,7 +13908,13 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--require-provision", action="store_true", help="require owner `subdots.py provision` instead of open registration")
     hs.add_argument("--wake-cmd", help="JSON argv list run when waking a stalled/dead agent")
     hs.add_argument("--notify-cmd", help="JSON argv list run on dead/spin/unacked escalations")
+    hs.add_argument("--usage-cmd", dest="usage_cmd",
+                    help="JSON argv list ({dot} etc.) run when main work stays unassigned past its doorbell; its "
+                         "DOT_LIMIT/DOT_USAGE line says whether the dot's Codex/Work limit is used up (default: "
+                         "dots.py dot-usage --dot {dot} beside this file; 'off' disables)")
     hs.add_argument("--foreground", action="store_true", help="run in foreground instead of detaching")
+    hs.add_argument("--start-timeout", dest="start_timeout", type=float, default=HUB_START_TIMEOUT_S,
+                    help="seconds to wait for a detached hub to answer before giving up (it keeps waiting only while the hub process lives)")
     hs.add_argument("--lease-ttl", type=float, default=DEFAULT_SETTINGS["lease_ttl_s"])
     hs.add_argument("--dead-grace", type=float, default=DEFAULT_SETTINGS["dead_grace_s"])
     hs.add_argument("--watchdog-interval", type=float, default=DEFAULT_SETTINGS["watchdog_interval_s"])
@@ -13163,12 +13932,18 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--idle-slot-after-s", dest="idle_slot_after_s", type=float,
                     default=DEFAULT_SETTINGS["idle_slot_after_s"],
                     help="seconds an idle completed/waiting agent stays empty before emitting slot_underfilled / waking (0=disabled)")
+    hs.add_argument("--assign-after-s", dest="assign_after_s", type=float, default=DEFAULT_SETTINGS["assign_after_s"],
+                    help="seconds main-session work may wait with no hub session holding its agent id before the watchdog "
+                         "notifies the dot again (work_unassigned, doubling waits, 0=only the notice at send)")
     hs.add_argument("--strict-steering", action="store_true", help="enforce hard ACK/readback/policy gates on worker actions")
     hs.add_argument("--require-astra-ack", action="store_true", help="require Astra v2 profile SHA ACK per epoch before mutating actions")
     hs.add_argument("--enable-tool-proxy", action="store_true", help="enable Reverse MCP gated read/patch/exec/git_status proxy")
     hs.add_argument("--capsule-every", dest="capsule_every_n", type=int, default=DEFAULT_SETTINGS["capsule_every_n"])
     hs.add_argument("--no-auto-policy", action="store_true", help="disable automatic rollover triggers and idle auto-hibernation")
     hs.add_argument("--show-token", action="store_true", help="print unredacted hub/mcp URLs")
+    hs.add_argument("--recorded", action="store_true",
+                    help="start the hub as it last ran: every flag and the working directory from hub-start.json "
+                         "(no other hub flags allowed)")
 
     hst = hub_sub.add_parser("status", help="check hub status")
     add_state_flags(hst)
@@ -13214,6 +13989,8 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--require-readback", action="store_true")
     request_id_help = "idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work"
     sd.add_argument("--request-id", help=request_id_help)
+    dot_help = "the Dots dot that should run this work; named in the assignment notice when no hub session holds the agent id"
+    sd.add_argument("--dot", help=dot_help)
     sd.add_argument("--wait-reply", action="store_true")
     sd.add_argument("--timeout", type=float, default=60.0)
 
@@ -13225,6 +14002,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--interrupt", action="store_true")
     sr.add_argument("--require-readback", action="store_true")
     sr.add_argument("--request-id", help=request_id_help)
+    sr.add_argument("--dot", help=dot_help)
 
     ak = sub.add_parser("ask", help="send question and block until sub-agent replies")
     add_state_flags(ak)
@@ -13234,6 +14012,7 @@ def build_parser() -> argparse.ArgumentParser:
     ak.add_argument("--project")
     ak.add_argument("--require-readback", action="store_true")
     ak.add_argument("--request-id", help=request_id_help)
+    ak.add_argument("--dot", help=dot_help)
     ak.add_argument("--timeout", type=float, default=60.0)
 
     ib = sub.add_parser("inbox", help="read sub-agent replies")
@@ -13490,6 +14269,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             a.command = raw_argv[dash_idx + 1 :]
         else:
             a = parser.parse_args(raw_argv)
+            if a.cmd == "hub" and getattr(a, "hub_cmd", None) == "start":
+                a.typed_options = tuple(t.split("=", 1)[0] for t in raw_argv if t.startswith("--"))
     except SystemExit as exc:
         if is_hook_call:
             if exc.code == 0:

@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Standard-library tests for tools/dots_pilot.py."""
 
+import argparse
 import base64
+import contextlib
+import datetime
 import fcntl
 import hashlib
+import http.server
+import io
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
+import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,6 +32,7 @@ from unittest import mock
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS_DIR)
 import dots_pilot as dp
+import dots as dots_tool  # argv_for: how dots.py watch fills the pilot's hook templates
 
 
 def run_pilot(args, pilot_dir, env_extra=None, stdin_text=None):
@@ -40,6 +50,43 @@ def _read_json(path):
 
 def _write_json(path, obj):
     pathlib.Path(path).write_text(json.dumps(obj, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def _append_cmd(log_path):
+    """argv that appends its {text} to log_path, one line per call: a chat or notify transport a test can read."""
+    return [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')", log_path, "{text}"]
+
+
+def _lines(path):
+    return pathlib.Path(path).read_text(encoding="utf-8").splitlines() if os.path.exists(path) else []
+
+
+class _FakeDaemonHTTP(http.server.BaseHTTPRequestHandler):
+    """A daemon's MCP initialize (standing instructions read from server.served_path) and a browser's DevTools
+    /json/version, each the shape the pilot reads."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        text = pathlib.Path(self.server.served_path).read_text(encoding="utf-8")
+        self._send({"jsonrpc": "2.0", "id": 1, "result": {
+            "instructions": "Built-in connector rules.\n\n" + dp.WGPT_STANDING_MARKER + "\n" + text}})
+
+    def do_GET(self):
+        if self.path == "/json/version":
+            self._send({"Browser": "Chrome/140.0", "webSocketDebuggerUrl": "ws://127.0.0.1/devtools/browser/x"})
+        else:
+            self.send_error(404)
+
+    def _send(self, doc):
+        body = json.dumps(doc).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
 
 
 class DotsPilotTests(unittest.TestCase):
@@ -100,6 +147,25 @@ class DotsPilotTests(unittest.TestCase):
             dp._validate_aside_target("https://evil.example.com/dots/123")
         with self.assertRaises(ValueError):
             dp._validate_cdp_url("http://192.168.1.50:9222")
+
+    def test_doctor_keeps_the_rule_block_in_the_dots_own_instructions(self):
+        from test_dots import DOT_LINK, DOT_UUID, PROFILE_A, aside_state, fake_aside
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "kice", "--ops-base", self.ops_base,
+                         "--preset", "research-3track"], self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        doc = run_pilot(["doctor"], self.pilot_dir)
+        self.assertNotIn("dot_rules", doc.stdout)   # no chat link in dots.json: nothing to check
+        _write_json(os.path.join(self.ops_base, "dots.json"), {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]})
+        env = fake_aside(self.tmp, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "own words"}})
+        doc = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertIn("DOCTOR PASS dot_rules: DOT-A added ", doc.stdout)
+        self.assertTrue(aside_state(env)["profiles"][PROFILE_A]["text"].startswith("own words\n\n"))
+        again = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertIn("DOCTOR PASS dot_rules: DOT-A unchanged ", again.stdout)
+        env["DOTS_ASIDE"] = os.path.join(self.tmp, "no-such-aside")
+        lost = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertEqual(lost.returncode, 2, lost.stdout)
+        self.assertIn("DOCTOR FAIL dot_rules: DOT-A: ", lost.stdout)
 
     def test_nonce_sentinel_rejects_forgery_and_once_dispatches_with_cooldown(self):
         chat_log = os.path.join(self.tmp, "chat.log")
@@ -573,7 +639,7 @@ class DotsPilotTests(unittest.TestCase):
 
             # Version alignment, ANSI/quoted/PGP redaction, systemd escaping & injection block,
             # non-dict/corrupt JSON guards, and read-only status
-            self.assertEqual(dp.VERSION, "1.5.0")
+            self.assertEqual(dp.VERSION, "1.6.0")
             self.assertEqual(dp._redact_text("Bearer \x1b[31msecret1234567890abcdef\x1b[0m"), "[REDACTED]")
             self.assertEqual(dp._redact_text('API_KEY="tok part2 secret"'), "[REDACTED]")
             self.assertEqual(
@@ -852,6 +918,7 @@ class DotsPilotTests(unittest.TestCase):
             self.pilot_dir,
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(json.loads(dry.stdout)["takes_effect"], "after_daemon_restart")
         self.assertEqual(json.loads(pathlib.Path(wgpt_cfg).read_text(encoding="utf-8"))["mcp"]["instructions"], "")
 
         app = run_pilot(
@@ -861,6 +928,7 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(app.returncode, 0, app.stderr)
         app_out = json.loads(app.stdout)
         self.assertTrue(app_out["ok"])
+        self.assertEqual(app_out["takes_effect"], "after_daemon_restart")
         self.assertTrue(os.path.isfile(app_out["backup"]))
         updated_doc = json.loads(pathlib.Path(wgpt_cfg).read_text(encoding="utf-8"))
         self.assertEqual(updated_doc["tunnel"], {"profileId": "p1"})
@@ -1027,6 +1095,743 @@ class DotsPilotTests(unittest.TestCase):
         ], self.pilot_dir)
         self.assertEqual(drift_res.returncode, 2)
         self.assertIn("single-writer read window", drift_res.stderr)
+
+    def _fake_wgpt_daemon(self, exited, running=0, instructions=""):
+        """A daemon data dir owned by this live test process plus a fake `wgpt` CLI that answers
+        `terminal status|archive` from a JSON state file, the way Web GPT Agent 2.3.0 does."""
+        data_dir = os.path.join(self.tmp, "wgpt-data")
+        os.makedirs(data_dir, mode=0o700)
+        rt = {"pid": os.getpid(), "socket_path": os.path.join(data_dir, "s"), "installation_id": "test-install", "version": "2.3.0"}
+        _write_json(os.path.join(data_dir, "runtime.json"), rt)
+        os.chmod(os.path.join(data_dir, "runtime.json"), 0o600)
+        _write_json(os.path.join(data_dir, "config.json"), {"mcp": {"instructions": instructions}})
+        state = os.path.join(self.tmp, "wgpt-state.json")
+        sessions = [{"session_id": 1000 + i, "state": "exited"} for i in range(exited)]
+        sessions += [{"session_id": 5000 + i, "state": "running"} for i in range(running)]
+        _write_json(state, {"sessions": sessions, "archives": 0})
+        cli = os.path.join(self.tmp, "fake_wgpt.py")
+        pathlib.Path(cli).write_text(
+            "import json, sys\n"
+            f"STATE = {state!r}\n"
+            "s = json.load(open(STATE))\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'terminal' and '--data-dir' in args and '--json' in args, args\n"
+            "if args[1] == 'archive':\n"
+            "    gone = [x for x in s['sessions'] if x['state'] == 'exited']\n"
+            "    s['sessions'] = [x for x in s['sessions'] if x['state'] != 'exited']\n"
+            "    s['archives'] += 1\n"
+            "    json.dump(s, open(STATE, 'w'))\n"
+            "    print(json.dumps({'archived': len(gone), 'reclaimed': len(gone), 'reserved': len(s['sessions'])}))\n"
+            "else:\n"
+            "    print(json.dumps({'reserved': len(s['sessions']), 'limit': 64, 'sessions': s['sessions']}))\n",
+            encoding="utf-8",
+        )
+        res_init = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"], self.pilot_dir)
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        cfg = _read_json(cfg_path)
+        cfg["chat"]["board_heartbeat_min"] = 0
+        cfg["daemon_health"] = {"enabled": True, "heal": False, "data_dir": data_dir,
+                                "wgpt_cli": [sys.executable, cli], "activity_paths": []}
+        _write_json(cfg_path, cfg)
+        return state, cfg_path
+
+    def test_once_archives_exited_terminal_sessions_before_the_daemon_cap(self):
+        state, _ = self._fake_wgpt_daemon(exited=40, running=2)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("PILOT_TERMINAL_ARCHIVE dot=DOT-A ok=true", out.stdout)
+        self.assertIn("archived=40 reclaimed=40 reserved_after=2", out.stdout)
+        after = _read_json(state)
+        self.assertEqual([x["state"] for x in after["sessions"]], ["running", "running"])
+
+    def test_once_leaves_terminal_sessions_alone_below_the_archive_threshold(self):
+        state, _ = self._fake_wgpt_daemon(exited=3, running=1)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("PILOT_TERMINAL_ARCHIVE", out.stdout)
+        self.assertEqual(_read_json(state)["archives"], 0)
+
+    def test_doctor_flags_empty_and_wrong_dot_standing_instructions(self):
+        _, cfg_path = self._fake_wgpt_daemon(exited=0, instructions="")
+        doc = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+        checks = {c["check"]: c for c in doc["checks"]}
+        self.assertTrue(checks["wgpt_daemon"]["ok"])
+        self.assertTrue(checks["wgpt_terminal"]["ok"])
+        self.assertFalse(checks["wgpt_instructions"]["ok"])
+        self.assertIn("empty", checks["wgpt_instructions"]["detail"])
+        data_dir = _read_json(cfg_path)["daemon_health"]["data_dir"]
+        _write_json(os.path.join(data_dir, "config.json"), {"mcp": {"instructions": "[HARNESS]\nContext: Dot=REV18 | Project=x"}})
+        doc2 = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+        wrong = {c["check"]: c for c in doc2["checks"]}["wgpt_instructions"]
+        self.assertFalse(wrong["ok"])
+        self.assertIn("Dot=REV18", wrong["detail"])
+
+    def test_doctor_reports_missing_ssh_only_when_the_monitor_reads_a_remote_host(self):
+        res_init = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"], self.pilot_dir)
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        empty_path = os.path.join(self.tmp, "empty-bin")
+        os.makedirs(empty_path)
+        env = {"PATH": empty_path}
+        local = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env).stdout)["checks"]}
+        self.assertTrue(local["cmd_ssh"]["ok"], local["cmd_ssh"])
+        mon_path = os.path.join(self.tmp, "mon.json")
+        _write_json(mon_path, {"activity": [{"dot": "DOT-A", "host": "osaka", "path": "/x/app.log"}]})
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        cfg = _read_json(cfg_path)
+        cfg["monitor_config"] = mon_path
+        _write_json(cfg_path, cfg)
+        remote = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env).stdout)["checks"]}
+        self.assertFalse(remote["cmd_ssh"]["ok"])
+        self.assertIn("osaka", remote["cmd_ssh"]["detail"])
+
+    # -- helpers for the daemon, notice and crash cases -------------------------------------------------------
+
+    def _serve(self, **attrs):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeDaemonHTTP)
+        for key, val in attrs.items():
+            setattr(srv, key, val)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def _instructions_daemon(self, served_text, file_text, heal=True, running=0, reapply=False):
+        """A live fake daemon serving served_text while config.json holds file_text, whose heal_cmd restarts it
+        the way a real restart does: it loads config.json and gets a new instance in runtime.json. reapply is
+        daemon_health.reapply_instructions; off unless a test is about it, so file_text stays as written."""
+        _state, cfg_path = self._fake_wgpt_daemon(exited=0, running=running, instructions=file_text)
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        served = os.path.join(self.tmp, "served.txt")
+        pathlib.Path(served).write_text(served_text, encoding="utf-8")
+        port = self._serve(served_path=served)
+        rt_path = os.path.join(data_dir, "runtime.json")
+        rt = _read_json(rt_path)
+        rt.update(instance_id="inst-1", mcp={"core": f"http://127.0.0.1:{port}/mcp/core/t"})
+        _write_json(rt_path, rt)
+        restarts = os.path.join(self.tmp, "restarts.log")
+        restart = os.path.join(self.tmp, "fake_restart.py")
+        pathlib.Path(restart).write_text(
+            "import json, sys\n"
+            "data_dir, served, log = sys.argv[1:]\n"
+            "open(served, 'w').write(json.load(open(data_dir + '/config.json'))['mcp']['instructions'])\n"
+            "rt = json.load(open(data_dir + '/runtime.json'))\n"
+            "rt['instance_id'] += '+'\n"
+            "json.dump(rt, open(data_dir + '/runtime.json', 'w'))\n"
+            "open(log, 'a').write('restart\\n')\n", encoding="utf-8")
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg["daemon_health"].update(heal=heal, heal_cmd=[sys.executable, restart, data_dir, served, restarts],
+                                    reapply_instructions=reapply)
+        cfg["notify"] = {"mode": "command", "command": _append_cmd(notes)}
+        _write_json(cfg_path, cfg)
+        return data_dir, served, restarts, notes
+
+    # -- owner case 2 / inventory 13: standing instructions reach sessions only after a restart ----------------
+
+    def test_once_restarts_an_idle_daemon_once_until_it_serves_the_new_standing_instructions(self):
+        new = "[HARNESS]\nContext: Dot=DOT-A | Project=p | new rules"
+        _data_dir, served, restarts, notes = self._instructions_daemon("old rules", new)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), new)
+        self.assertIn("state=restarted served=true", out.stdout)
+        again = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(_lines(notes), [])
+
+    def test_busy_daemon_is_not_restarted_and_a_person_is_told_once_when_it_stays_busy(self):
+        _data_dir, _served, restarts, notes = self._instructions_daemon("old rules", "new rules", running=1)
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("busy=1 terminal command(s) running", out.stdout)
+        self.assertEqual(_lines(restarts), [])
+        self.assertEqual(_lines(notes), [])
+        ledger_path = os.path.join(self.pilot_dir, "ledger.json")
+        ledger = _read_json(ledger_path)
+        ledger["instructions_pending"]["since"] = "2020-01-01T00:00:00Z"   # still busy an hour and more later
+        _write_json(ledger_path, ledger)
+        for _ in range(2):
+            self.assertEqual(run_pilot(["once"], self.pilot_dir).returncode, 0)
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("[INSTRUCTIONS_PENDING DOT-A]", told[0])
+        self.assertEqual(_lines(restarts), [])
+
+    def test_heal_off_tells_a_person_once_to_restart_the_daemon(self):
+        data_dir, _served, restarts, notes = self._instructions_daemon("old rules", "new rules", heal=False)
+        for _ in range(2):
+            out = run_pilot(["once"], self.pilot_dir)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("[INSTRUCTIONS_PENDING DOT-A]", told[0])
+        self.assertEqual(_lines(restarts), [])
+        # reapply_instructions false: the file keeps what the owner put there
+        self.assertEqual(_read_json(os.path.join(data_dir, "config.json"))["mcp"]["instructions"], "new rules")
+
+    def _older_render(self, data_dir, served):
+        """config.json (with keys outside mcp) and the served text both hold an older render than the pilot's
+        own, the state a daemon settings save or a dotomation update leaves; returns (current render, bytes)."""
+        render = json.loads(run_pilot(["wgpt-instructions", "render", "--json"], self.pilot_dir).stdout)["text"]
+        older = render.replace("pin=93982d9f", "pin=0159023e")
+        self.assertNotEqual(older, render)
+        wcfg = os.path.join(data_dir, "config.json")
+        _write_json(wcfg, {"roots": ["/srv/a", "/srv/b"], "server": {"port": 4100, "tunnel": True},
+                           "mcp": {"instructions": older, "tools": ["core", "desktop"]}})
+        pathlib.Path(served).write_text(older, encoding="utf-8")
+        return render, pathlib.Path(wcfg).read_bytes()
+
+    def test_once_puts_back_the_instructions_this_pilot_renders_and_loads_them_while_idle(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        render, before_bytes = self._older_render(data_dir, served)
+        wcfg = os.path.join(data_dir, "config.json")
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        backups = [n for n in os.listdir(data_dir) if n.startswith("config.json.bak-dotomation-")]
+        self.assertEqual(len(backups), 1, os.listdir(data_dir))
+        self.assertEqual(pathlib.Path(data_dir, backups[0]).read_bytes(), before_bytes)
+        before, after = json.loads(before_bytes), _read_json(wcfg)
+        self.assertEqual(list(after), list(before))
+        for key in ("roots", "server"):
+            self.assertEqual(json.dumps(after[key]).encode(), json.dumps(before[key]).encode())
+        self.assertEqual(after["mcp"]["tools"], ["core", "desktop"])
+        self.assertEqual(after["mcp"]["instructions"], render)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), render)
+        again = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(len([n for n in os.listdir(data_dir) if n.startswith("config.json.bak-dotomation-")]), 1)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(_lines(notes), [])
+
+    def test_re_apply_keeps_the_role_and_context_the_owner_applied_and_leaves_owner_text_alone(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        wcfg = os.path.join(data_dir, "config.json")
+        coord = json.loads(run_pilot(["wgpt-instructions", "render", "--json", "--role", "coordinator"],
+                                     self.pilot_dir).stdout)["text"]
+        self.assertIn("| role=coordinator |", coord)
+        applied = coord.rsplit("\nContext: ", 1)[0] + "\nContext: Dot=DOT-A | OpsBase=/srv/ops"   # no Project
+        older = applied.replace("pin=93982d9f", "pin=0159023e")
+        self.assertNotEqual(older, applied)
+        for text in (older, applied.replace("Dot=DOT-A", "Dot=DOT-B"), "the owner's own rules"):
+            _write_json(wcfg, {"mcp": {"instructions": text}})
+            pathlib.Path(served).write_text(text, encoding="utf-8")
+            for _ in range(2):
+                out = run_pilot(["once"], self.pilot_dir)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            want = applied if text == older else text   # another dot's render and owner text stay as they are
+            self.assertEqual(_read_json(wcfg)["mcp"]["instructions"], want)
+            self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), want)
+        self.assertEqual(_lines(restarts), ["restart"])
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), told[0])
+        self.assertIn(f"wgpt-instructions apply --config {wcfg}", told[0])
+
+    def test_owner_text_is_told_once_per_text_however_many_cooldowns_pass(self):
+        data_dir, _served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        wcfg = os.path.join(data_dir, "config.json")
+        cfg = _read_json(os.path.join(self.pilot_dir, "config.json"))
+        ledger = {"notify_cooldowns": {}}
+        day = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc)
+        for text, ticks in (("the owner's own rules", 3), ("the owner's newer rules", 2)):
+            _write_json(wcfg, {"mcp": {"instructions": text}})
+            for _ in range(ticks):
+                day += datetime.timedelta(days=1)   # far past the cooldown each tick
+                with contextlib.redirect_stdout(io.StringIO()):
+                    dp._wgpt_reapply_instructions(cfg, ledger, self.pilot_dir, data_dir, "DOT-A", 10, day)
+            self.assertEqual(_read_json(wcfg)["mcp"]["instructions"], text)
+        told = _lines(notes)
+        self.assertEqual(len(told), 2, told)
+        for line in told:
+            self.assertTrue(line.startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), line)
+            self.assertIn(f"wgpt-instructions apply --config {wcfg}", line)
+            self.assertIn("daemon_health.reapply_instructions to false", line)
+        self.assertEqual(_lines(restarts), [])
+
+    def test_re_apply_fills_an_empty_config_with_this_pilots_render(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("", "", reapply=True)
+        render = json.loads(run_pilot(["wgpt-instructions", "render", "--json"], self.pilot_dir).stdout)["text"]
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(_read_json(os.path.join(data_dir, "config.json"))["mcp"]["instructions"], render)
+        self.assertEqual(pathlib.Path(served).read_text(encoding="utf-8"), render)
+        self.assertEqual(_lines(restarts), ["restart"])
+        self.assertEqual(_lines(notes), [])
+
+    def test_stale_instructions_that_cannot_be_rewritten_are_told_once(self):
+        data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
+        _render, before_bytes = self._older_render(data_dir, served)
+        os.chmod(data_dir, 0o500)   # config.json readable, its folder not writable: no backup, no replace
+        try:
+            for _ in range(2):
+                out = run_pilot(["once"], self.pilot_dir)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        finally:
+            os.chmod(data_dir, 0o700)   # before tearDown removes the tree
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[INSTRUCTIONS_STALE DOT-A] "), told[0])
+        self.assertEqual(pathlib.Path(data_dir, "config.json").read_bytes(), before_bytes)
+        self.assertEqual(_lines(restarts), [])
+
+    def test_daemon_counts_as_idle_only_when_no_command_work_turn_or_recent_call_is_open(self):
+        _state, cfg_path = self._fake_wgpt_daemon(exited=2)
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        rt = dp._wgpt_runtime(data_dir)
+        now = datetime.datetime(2026, 12, 5, 12, 0, tzinfo=datetime.timezone.utc)
+        self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, rt, now))
+        con = sqlite3.connect(os.path.join(data_dir, "work.sqlite"))
+        con.execute("CREATE TABLE works (work_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+        con.executemany("INSERT INTO works VALUES (?, ?)", [("w-done", "completed"), ("w-wait", "blocked")])
+        con.commit()
+        self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, rt, now))
+        con.execute("INSERT INTO works VALUES ('w-new', 'starting')")
+        con.commit()
+        self.assertEqual(dp._wgpt_busy_reason(cfg, data_dir, rt, now), "work w-new is starting")
+        con.execute("DELETE FROM works WHERE work_id = 'w-new'")
+        con.commit()
+        con.close()
+        os.makedirs(os.path.join(data_dir, "sessions", "s1"))
+        meta_path = os.path.join(data_dir, "sessions", "s1", "meta.json")
+        _write_json(meta_path, {"id": "s1", "activeTurnId": "turn-9", "lastToolCallAt": None})
+        self.assertIn("turn in progress", dp._wgpt_busy_reason(cfg, data_dir, rt, now))
+        now_ms = int(now.timestamp() * 1000)
+        _write_json(meta_path, {"id": "s1", "activeTurnId": None, "lastToolCallAt": now_ms - 60000})
+        self.assertIn("made a tool call 60s ago", dp._wgpt_busy_reason(cfg, data_dir, rt, now))
+        _write_json(meta_path, {"id": "s1", "activeTurnId": None, "lastToolCallAt": now_ms - 6 * 60000})
+        self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, rt, now))
+
+    def test_daemon_build_without_terminal_command_is_idle_only_when_no_process_runs_under_it(self):
+        # osaka REM17: the daemon's own CLI answers INVALID_INPUT "unknown command: terminal", so the pilot called
+        # it busy for good and never restarted it to load new standing instructions.
+        _state, cfg_path = self._fake_wgpt_daemon(exited=0)
+        pathlib.Path(os.path.join(self.tmp, "fake_wgpt.py")).write_text(
+            "import json, sys\n"
+            "print(json.dumps({'error': {'code': 'INVALID_INPUT', 'message':\n"
+            "    \"unknown command: terminal \\u2014 expected 'host', 'daemon' or 'work'\"}}))\n"
+            "sys.exit(2)\n", encoding="utf-8")
+        daemon_py = os.path.join(self.tmp, "fake_daemon.py")
+        pathlib.Path(daemon_py).write_text(
+            "import subprocess, sys\n"
+            "procs = [subprocess.Popen(['sleep', '300'])]\n"
+            "if len(sys.argv) > 1:\n"
+            "    procs.append(subprocess.Popen(['cat'], stdin=subprocess.PIPE))\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.read()\n"
+            "for p in procs:\n"
+            "    p.kill()\n"
+            "    p.wait()\n", encoding="utf-8")
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        rt_path = os.path.join(data_dir, "runtime.json")
+
+        def start_daemon(*extra):
+            proc = subprocess.Popen([sys.executable, daemon_py, *extra], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            self.addCleanup(proc.stdout.close)
+            self.addCleanup(proc.wait, 10)
+            self.addCleanup(proc.stdin.close)
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            _write_json(rt_path, {"pid": proc.pid, "socket_path": os.path.join(data_dir, "s"),
+                                  "installation_id": "test-install", "version": "2.3.0"})
+            os.chmod(rt_path, 0o600)
+            return dp._wgpt_runtime(data_dir)
+
+        now = datetime.datetime(2026, 12, 5, 12, 0, tzinfo=datetime.timezone.utc)
+        # `sleep` stands in for the tunnel helper: a copied binary renamed tunnel-client is killed on macOS.
+        with mock.patch.object(dp, "WGPT_DAEMON_HELPERS", ("sleep",)):
+            self.assertIsNone(dp._wgpt_busy_reason(cfg, data_dir, start_daemon(), now))
+            busy = dp._wgpt_busy_reason(cfg, data_dir, start_daemon("with-command"), now)
+        self.assertIsNotNone(busy)
+        self.assertIn("cat", busy)
+        self.assertNotIn("sleep", busy)
+        for heal in (False, True):
+            cfg["daemon_health"]["heal"] = heal
+            _write_json(cfg_path, cfg)
+            doc = json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)
+            self.assertEqual({c["check"]: c["ok"] for c in doc["checks"]}["wgpt_terminal"], heal)
+
+    def test_daemon_process_tree_fails_closed_and_exempts_only_its_direct_helpers(self):
+        argvs = []
+
+        def ps_says(stdout):
+            done = subprocess.CompletedProcess(["ps"], 0, stdout, "")
+            with mock.patch.object(dp.subprocess, "run", return_value=done) as run:
+                result = dp._wgpt_command_processes(100)
+            argvs.append(run.call_args[0][0])
+            return result
+
+        # one column (the procps personality caveat), or rows without the daemon's own: unreadable, so busy
+        for out in ("100\n200\n300\n", "", "  200   100 S    /bin/cat\n"):
+            names, err = ps_says(out)
+            self.assertIsNone(names, out)
+            self.assertIn("no row for daemon pid 100", err)
+        tree = ("    1     0 Ss   /sbin/launchd\n"
+                "  100     1 S    /usr/bin/node\n"
+                "  200   100 S    /opt/wgpt/tc/tunnel-client\n"   # the daemon's helper: left out
+                "  201   200 S    /bin/sh\n"                      # the helper's own child: left out with it
+                "  300   100 S    /bin/bash\n"                    # a command shell
+                "  301   300 S    /usr/local/bin/cloudflared\n"   # helper-named, deeper down: a command
+                "  302   300 Z    (git)\n")                       # zombie: nothing runs
+        self.assertEqual(ps_says(tree), (["bash", "cloudflared"], None))
+        self.assertEqual(ps_says(tree.replace("  300   100 S    /bin/bash\n", "")), ([], None))
+        # one column each, so no ps personality can merge them into one header-less field
+        self.assertEqual({tuple(a) for a in argvs}, {("ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm=")})
+
+    # -- inventory 1 and 3: a changed dots.py stops the pilot ---------------------------------------------------
+
+    def test_changed_dots_py_stops_ticks_with_one_notice_naming_the_re_pin_that_restores_them(self):
+        tools = os.path.join(self.tmp, "installed")
+        os.makedirs(tools)
+        for name in ("dots.py", "dots_monitor.py"):
+            shutil.copy(os.path.join(TOOLS_DIR, name), os.path.join(tools, name))
+        notes = os.path.join(self.tmp, "notes.log")
+        chat_log = os.path.join(self.tmp, "chat.log")
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
+                         "--dots-py", os.path.join(tools, "dots.py"),
+                         "--dots-monitor-py", os.path.join(tools, "dots_monitor.py"),
+                         "--chat-transport", "command", "--chat-cmd", json.dumps(_append_cmd(chat_log)),
+                         "--notify-mode", "command", "--notify-cmd", json.dumps(_append_cmd(notes))], self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(os.path.join(tools, "dots.py"), "a", encoding="utf-8") as fh:
+            fh.write("\n# self-updated\n")
+        for _ in range(2):
+            out = run_pilot(["once"], self.pilot_dir)
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("[PILOT_STOPPED DOT-A]", told[0])
+        checks = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)["checks"]}
+        self.assertFalse(checks["dots_py_pin"]["ok"])
+        repin = shlex.split(checks["dots_py_pin"]["detail"].split("re-pin: ", 1)[1])
+        self.assertEqual(repin, shlex.split(told[0].split("re-pin: ", 1)[1]))
+        fixed = subprocess.run([sys.executable] + repin[1:], capture_output=True, text=True, timeout=60)
+        self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+        cfg = _read_json(os.path.join(self.pilot_dir, "config.json"))
+        self.assertEqual(cfg["chat"]["command"], _append_cmd(chat_log))
+        self.assertEqual(cfg["notify"]["command"], _append_cmd(notes))
+        back = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
+        self.assertIn("PILOT_TICK dot=DOT-A", back.stdout)
+
+    # -- inventory 15: a crashed tick loses no queued event ----------------------------------------------------
+
+    def test_events_queued_by_a_tick_that_crashes_are_dispatched_by_the_next_tick(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = dict(_read_json(os.path.join(self.pilot_dir, "config.json")), dots_monitor_py=None)
+        qpath = os.path.join(self.pilot_dir, "sentinel_queue.jsonl")
+        ev = {"t": dp._now_iso(), "kind": "fill", "dot": "DOT-A", "agent": "lead", "project": "p", "id": "none",
+              "why": "LOOP_IDLE", "lanes": "work", "track": "work", "task": "loop:work", "age": "40"}
+        real_run_dots = dp._run_dots
+
+        def crashing_watch(dots_py, ops_base, args, **kw):
+            if args[0] == "watch":
+                dp._append_private_jsonl(qpath, ev, self.pilot_dir)   # the fill sentinel acked, then watch hung
+                raise subprocess.TimeoutExpired([dots_py, "watch"], 120)
+            return real_run_dots(dots_py, ops_base, args, **kw)
+
+        def quiet_watch(dots_py, ops_base, args, **kw):
+            if args[0] == "watch":
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return real_run_dots(dots_py, ops_base, args, **kw)
+
+        with mock.patch.object(dp, "_run_dots", side_effect=crashing_watch), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                dp._run_once_locked(cfg, self.pilot_dir)
+        buf = io.StringIO()
+        with mock.patch.object(dp, "_run_dots", side_effect=quiet_watch), contextlib.redirect_stdout(buf):
+            self.assertEqual(dp._run_once_locked(cfg, self.pilot_dir), 0)
+        self.assertIn("PILOT_CHAT [PILOT_WAKE dot=DOT-A project=p] reasons=LOOP_IDLE", buf.getvalue())
+        self.assertIn("PILOT_TICK dot=DOT-A wakes=1", buf.getvalue())
+        self.assertEqual(pathlib.Path(qpath).read_text(encoding="utf-8"), "")
+
+    def test_each_circuit_open_track_reaches_a_person_with_its_track_and_resume_command(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg = dict(_read_json(os.path.join(self.pilot_dir, "config.json")), dots_monitor_py=None,
+                   notify={"mode": "command", "command": _append_cmd(notes)})
+        real_run_dots = dp._run_dots
+
+        def watch_rings_two_circuits(dots_py, ops_base, args, **kw):
+            if args[0] != "watch":
+                return real_run_dots(dots_py, ops_base, args, **kw)
+            notify = json.loads(args[args.index("--notify-cmd") + 1])
+            # the values dots.py watch gives a held-mail notify: every placeholder of the template must be among them
+            _, missing = dots_tool.argv_for(notify, {"project": "p", "agent": "lead", "id": "m1", "dot": "DOT-A",
+                                                     "age": 9, "lanes": "lead", "track": "none",
+                                                     "why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"})
+            self.assertIsNone(missing)
+            env = dict(os.environ, **kw["env_extra"])
+            for track in ("research", "authoring"):   # the values watch_loop_circuits rings with
+                argv, missing = dots_tool.argv_for(notify, {
+                    "project": "p", "agent": "none", "id": "none", "dot": "DOT-A", "age": 5, "task": f"loop:{track}",
+                    "state": "circuit_open", "why": "LOOP_CIRCUIT_OPEN", "lanes": track, "track": track})
+                self.assertIsNone(missing)
+                self.assertEqual(subprocess.run(argv, env=env, capture_output=True, timeout=60).returncode, 0)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(dp, "_run_dots", side_effect=watch_rings_two_circuits), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dp._run_once_locked(cfg, self.pilot_dir), 0)
+        told = _lines(notes)
+        self.assertEqual(len(told), 2, told)
+        for line, track in zip(told, ("research", "authoring")):
+            self.assertTrue(line.startswith(f"[LOOP_CIRCUIT_OPEN DOT-A/{track}] "), line)
+            self.assertIn(f"loop resume DOT-A {track}", line)
+
+    def test_watch_rings_for_an_open_circuit_and_a_held_state_reach_a_person_each_with_its_action(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+
+        def dots(*args, code=0):
+            proc = subprocess.run([sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+            return proc.stdout
+
+        dots("loop", "init", "DOT-A", "c", "--project", "p", "--objective", "o", "--continuous",
+             "--max-consecutive-blocks", "1")
+        dots("loop", "enqueue", "DOT-A", "c", "--title", "x")
+        item = re.search(r"LOOP_CLAIMED (\S+)", dots("loop", "claim", "DOT-A", "c", "--agent", "w1")).group(1)
+        dots("loop", "block", "DOT-A", "c", "--agent", "w1", "--item", item, "--hard-stop", "--reason", "needs creds")
+        dots("loop", "init", "DOT-A", "h", "--project", "p", "--objective", "o")
+        dots("loop", "enqueue", "DOT-A", "h", "--title", "x")
+        spath = os.path.join(self.ops_base, "loops", "DOT-A", "h.state.json")
+        good = pathlib.Path(spath).read_bytes()
+        pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+        dots("loop", "enqueue", "DOT-A", "h", "--title", "y", code=2)   # keeps the torn state aside
+        [kept] = [os.path.join(os.path.dirname(spath), n) for n in os.listdir(os.path.dirname(spath))
+                  if n.startswith("h.state.json.unreadable-")]
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
+        out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        told = sorted(_lines(notes))
+        self.assertEqual(len(told), 2, told)
+        self.assertTrue(told[0].startswith("[LOOP_CIRCUIT_OPEN DOT-A/c] "), told[0])
+        self.assertIn("loop resume DOT-A c", told[0])
+        self.assertTrue(told[1].startswith("[LOOP_STATE_UNREADABLE DOT-A/h] "), told[1])
+        self.assertIn(f"repair {kept} and move it back to {spath}", told[1])
+
+    def test_a_pinned_dots_py_that_cannot_fill_the_notify_command_is_told_once_per_pin(self):
+        old = os.path.join(self.tmp, "old", "dots.py")
+        os.makedirs(os.path.dirname(old))
+        # a dots.py from before every notify ring filled why/task/state: its unanswered mail cannot fill this
+        # pilot's notify command
+        source = pathlib.Path(TOOLS_DIR, "dots.py").read_text(encoding="utf-8")
+        filled = '"why": "MAIL_UNANSWERED", "task": "-", "state": "unanswered"}'
+        self.assertEqual(source.count(filled), 1)
+        pathlib.Path(old).write_text(source.replace(filled, "}"), encoding="utf-8")
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
+                         "--dots-py", old], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+        dots_json = os.path.join(self.ops_base, "dots.json")
+        _write_json(dots_json, dict(_read_json(dots_json), watch={"after_min": 0, "notify_after_min": 0}))
+        os.makedirs(os.path.join(self.ops_base, "p", "mail"), exist_ok=True)
+        sent = subprocess.run([sys.executable, "-B", old, "send", "p", "agent-1", "review", "t1"], input="look", env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
+        outs = []
+        for _ in range(2):   # the unfilled ring records nothing, so watch rings again each tick
+            out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            outs.append(out.stdout)
+        told = _lines(notes)
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith("[NOTIFY_TEMPLATE_MISMATCH DOT-A] "), told[0])
+        self.assertIn(f"the pinned {old} cannot fill", told[0])
+        self.assertIn("re-pin: ", told[0])
+        for stdout in outs:
+            self.assertIn("PILOT_NOTIFY_UNFILLED dot=DOT-A missing=task", stdout)
+
+    def test_run_survives_a_crashed_tick_and_reads_a_re_pinned_config_on_the_next(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in saved.items()])
+        seen = []
+
+        def tick(cfg, pilot_dir):
+            seen.append(cfg["cooldown_min"])
+            if len(seen) == 1:
+                _write_json(cfg_path, dict(cfg, cooldown_min=77))   # the owner re-pins while `run` keeps going
+                raise RuntimeError("watch crashed")
+            return 0
+
+        buf = io.StringIO()
+        args = argparse.Namespace(pilot_dir=self.pilot_dir, interval=None, max_ticks=2)
+        with mock.patch.object(dp, "_run_once_locked", side_effect=tick), mock.patch.object(dp.time, "sleep"), \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(dp.cmd_run(args), 0)
+        self.assertIn("PILOT_TICK_ERROR RuntimeError: watch crashed", buf.getvalue())
+        self.assertEqual(seen, [10, 77])
+
+    # -- inventory 11 and 12: restarts, tunnel loss and unattributed calls reach a person ------------------------
+
+    def _daemon_log(self):
+        _state, cfg_path = self._fake_wgpt_daemon(exited=0)
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        log = os.path.join(data_dir, "app.log")
+        pathlib.Path(log).write_text("2026-12-04T08:00:00.000Z  info   daemon tunnel connected\n", encoding="utf-8")
+        rt_path = os.path.join(data_dir, "runtime.json")
+        _write_json(rt_path, dict(_read_json(rt_path), instance_id="inst-1"))
+        return cfg_path, cfg, data_dir, log, rt_path
+
+    def _log(self, log, *messages):
+        with open(log, "a", encoding="utf-8") as fh:
+            for msg in messages:
+                fh.write(f"2026-12-04T09:45:40.454Z  warn   {msg}\n")
+
+    def test_once_tells_a_person_about_daemon_restarts_tunnel_loss_and_unattributed_calls(self):
+        cfg_path, cfg, _data_dir, log, rt_path = self._daemon_log()
+        notes = os.path.join(self.tmp, "notes.log")
+        cfg["notify"] = {"mode": "command", "command": _append_cmd(notes)}
+        _write_json(cfg_path, cfg)
+        self.assertEqual(run_pilot(["once"], self.pilot_dir).returncode, 0)
+        self.assertEqual(_lines(notes), [])   # what the log held before the pilot first looked is not news
+        self._log(log, "daemon tunnel: WARN poll failed; backing off: controlplane client: unexpected status 503: "
+                       "tunnel_transport_unavailable",
+                  *["request attribution: no page evidence for wfr_1 within 20000ms; filing exec_command under "
+                    "Unattributed activity"] * 2)
+        _write_json(rt_path, dict(_read_json(rt_path), instance_id="inst-2"))   # killed and restarted: no stop line
+        out = run_pilot(["once"], self.pilot_dir)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        told = {line.split("]", 1)[0] + "]": line for line in _lines(notes)}
+        self.assertEqual(sorted(told), ["[DAEMON_RESTARTED DOT-A]", "[DAEMON_TUNNEL DOT-A]", "[DAEMON_UNATTRIBUTED DOT-A]"])
+        self.assertIn("without a clean stop", told["[DAEMON_RESTARTED DOT-A]"])
+        self.assertIn("2 tool call(s)", told["[DAEMON_UNATTRIBUTED DOT-A]"])
+        self._log(log, "daemon tunnel: the connection timed out; the client is retrying")
+        self.assertEqual(run_pilot(["once"], self.pilot_dir).returncode, 0)
+        self.assertEqual(len(_lines(notes)), 3)   # the same kind again within the cooldown
+
+    def test_daemon_restart_is_named_clean_or_killed_and_the_pilots_own_restart_is_not_news(self):
+        _cfg_path, cfg, _data_dir, log, rt_path = self._daemon_log()
+        ledger = {}
+        self.assertEqual(dp._wgpt_daemon_events(cfg, ledger, "DOT-A"), [])
+        self._log(log, "daemon inst-1 stopping")
+        _write_json(rt_path, dict(_read_json(rt_path), instance_id="inst-2"))
+        events = dp._wgpt_daemon_events(cfg, ledger, "DOT-A")
+        self.assertEqual([e[0] for e in events], ["restart"])
+        self.assertIn("after a clean stop", events[0][2])
+        ledger["last_heal_at"] = dp._now_iso()   # the pilot's own heal ran after its last look
+        _write_json(rt_path, dict(_read_json(rt_path), instance_id="inst-3"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(dp._wgpt_daemon_events(cfg, ledger, "DOT-A"), [])
+        self.assertIn("PILOT_DAEMON_RESTART dot=DOT-A by=pilot", buf.getvalue())
+        # the daemon rotates app.log to app.log.1 between two looks: the end of the old file still counts
+        self._log(log, "daemon tunnel: the connection timed out; the client is retrying")
+        os.rename(log, log + ".1")
+        self._log(log, "request attribution: no page evidence for x within 20000ms; filing exec under Unattributed activity")
+        self.assertEqual(sorted(e[0] for e in dp._wgpt_daemon_events(cfg, ledger, "DOT-A")), ["tunnel", "unattributed"])
+
+    # -- inventory 14 and 8: doctor checks that chat and notify can deliver ------------------------------------
+
+    def test_doctor_fails_a_chat_or_notify_transport_that_cannot_deliver(self):
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                        self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg_path = os.path.join(self.pilot_dir, "config.json")
+        not_exec = os.path.join(self.tmp, "notify.sh")
+        pathlib.Path(not_exec).write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(not_exec, 0o644)
+
+        def doctor(chat, notify):
+            _write_json(cfg_path, dict(_read_json(cfg_path), chat=chat, notify=notify))
+            out = run_pilot(["doctor", "--json"], self.pilot_dir)
+            return {c["check"]: c for c in json.loads(out.stdout)["checks"]}
+
+        bad = doctor({"transport": "command", "command": [os.path.join(self.tmp, "no-such-bin"), "{text}"]},
+                     {"mode": "command", "command": [not_exec, "{text}"]})
+        self.assertFalse(bad["chat_transport"]["ok"])
+        self.assertIn("not found", bad["chat_transport"]["detail"])
+        self.assertFalse(bad["notify_mode"]["ok"])
+        self.assertIn("not executable", bad["notify_mode"]["detail"])
+        good = doctor({"transport": "command", "command": _append_cmd(os.path.join(self.tmp, "c.log"))},
+                      {"mode": "command", "command": _append_cmd(os.path.join(self.tmp, "n.log"))})
+        self.assertTrue(good["chat_transport"]["ok"], good["chat_transport"])
+        self.assertTrue(good["notify_mode"]["ok"], good["notify_mode"])
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        aside = {"transport": "aside", "target_url": "https://chatgpt.com/dots/abc"}
+        down = doctor(dict(aside, cdp_url=f"http://127.0.0.1:{closed_port}"), {"mode": "stdout"})
+        self.assertFalse(down["chat_transport"]["ok"])
+        self.assertIn(f"--remote-debugging-port={closed_port}", down["chat_transport"]["detail"])
+        port = self._serve(served_path=os.devnull)
+        up = doctor(dict(aside, cdp_url=f"http://127.0.0.1:{port}"), {"mode": "stdout"})
+        self.assertTrue(up["chat_transport"]["ok"], up["chat_transport"])
+
+    # -- owner case 3: a PrivateTmp daemon's socket is reached through its mount namespace ----------------------
+
+    def test_terminal_reaches_a_private_tmp_daemon_through_its_mount_namespace(self):
+        _state, cfg_path = self._fake_wgpt_daemon(exited=1)
+        cfg = _read_json(cfg_path)
+        data_dir = cfg["daemon_health"]["data_dir"]
+        saw = os.path.join(self.tmp, "cli-saw.json")
+        cli = os.path.join(self.tmp, "recording_wgpt.py")
+        pathlib.Path(cli).write_text(
+            "import json, os, stat, sys\n"
+            "d = sys.argv[sys.argv.index('--data-dir') + 1]\n"
+            "rt = os.path.join(d, 'runtime.json')\n"
+            f"json.dump({{'data_dir': d, 'runtime': json.load(open(rt)), 'mode': stat.S_IMODE(os.stat(rt).st_mode)}}, open({saw!r}, 'w'))\n"
+            "print(json.dumps({'reserved': 0, 'limit': 64, 'sessions': []}))\n", encoding="utf-8")
+        cfg["daemon_health"]["wgpt_cli"] = [sys.executable, cli]
+        # the unit's own /tmp: the socket's folder does not exist in this mount namespace
+        rt = dict(dp._wgpt_runtime(data_dir), socket_path="/tmp/wgpt-unit-private-0/s")
+        ns_sock = f"/proc/{rt['pid']}/root/tmp/wgpt-unit-private-0/s"
+        real_exists = os.path.exists
+        with mock.patch.object(dp.os.path, "exists", side_effect=lambda p: p == ns_sock or real_exists(p)):
+            doc, err = dp._wgpt_terminal(cfg, data_dir, rt, "status")
+        self.assertIsNone(err)
+        self.assertEqual(doc["limit"], 64)
+        got = _read_json(saw)
+        self.assertNotEqual(got["data_dir"], data_dir)
+        self.assertEqual(got["runtime"]["socket_path"], ns_sock)
+        self.assertEqual(got["runtime"]["pid"], rt["pid"])
+        self.assertEqual(got["mode"], 0o600)
+        self.assertFalse(os.path.exists(got["data_dir"]))   # the private copy is gone afterwards
+        doc, err = dp._wgpt_terminal(cfg, data_dir, rt, "status")   # no such namespace path either
+        self.assertIsNone(doc)
+        self.assertEqual(err, "control socket unreachable")
+
+    # -- inventory 7 (pilot side): stuck work the monitor reports reaches a person once ----------------------
+
+    def test_once_forwards_each_stuck_loop_item_once(self):
+        notes = os.path.join(self.tmp, "notes.log")
+        res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
+                         "--notify-mode", "command", "--notify-cmd", json.dumps(_append_cmd(notes))], self.pilot_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        spath = os.path.join(self.ops_base, "loops", "DOT-A", "work.state.json")
+        _write_json(spath, dict(_read_json(spath), blocked=[{
+            "id": "item-1", "key": "ship the report", "title": "ship the report",
+            "blocked_at": "2020-01-01T00:00:00Z", "reason": "needs the owner's signing key"}]))
+        for _ in range(2):
+            out = run_pilot(["once"], self.pilot_dir)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        stuck = [line for line in _lines(notes) if line.startswith("[STUCK DOT-A]")]
+        self.assertEqual(len(stuck), 1, _lines(notes))
+        self.assertIn("item-1", stuck[0])
+        self.assertIn("loop enqueue DOT-A work", stuck[0])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -1274,6 +1275,31 @@ class WatchTests(Base):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("WATCH_WAKE", res.stdout)
         self.assertFalse(os.path.exists(target))
+
+    def test_every_notify_ring_fills_one_template(self):
+        # unanswered mail, an open loop circuit and a held loop state all run the same notify template
+        self.waiting_message(read=False)
+        _, wake = self.recorder("wake.txt")
+        target, notify = self.recorder("notify.txt", ("{why}", "{track}", "{task}", "{state}"))
+        self.config_with(watch={"after_min": 0, "notify_after_min": 0})
+        res = run(["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps(notify)], self.base)
+        self.assertIn("WATCH_NOTIFY", res.stdout)
+        self.assertNotIn("missing=", res.stdout)
+        for track, extra in (("c", ["--continuous", "--max-consecutive-blocks", "1"]), ("h", [])):
+            init = run(["loop", "init", "DOT-A", track, "--project", "proj", "--objective", "go", *extra], self.base)
+            self.assertEqual(init.returncode, 0, init.stderr)
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", track, "--title", "one"], self.base).returncode, 0)
+        item = re.search(r"LOOP_CLAIMED (\S+)", run(["loop", "claim", "DOT-A", "c", "--agent", "w1"], self.base).stdout).group(1)
+        self.assertEqual(run(["loop", "block", "DOT-A", "c", "--agent", "w1", "--item", item, "--hard-stop",
+                              "--reason", "needs the owner's credentials"], self.base).returncode, 0)
+        hpath = os.path.join(self.base, "loops", "DOT-A", "h.state.json")
+        os.rename(hpath, hpath + ".unreadable-20991231T000000Z")
+        res = run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base)
+        self.assertNotIn("missing=", res.stdout)
+        lines = [line.split() for line in read(target).splitlines()]
+        self.assertEqual(sorted((x[0], x[1], x[-1]) for x in lines),
+                         [("LOOP_CIRCUIT_OPEN", "c", "circuit_open"), ("LOOP_STATE_UNREADABLE", "h", "state_unreadable"),
+                          ("MAIL_UNANSWERED", "none", "unanswered")])
 
     def test_a_notify_runs_once_when_the_wake_was_not_read(self):
         mid = self.waiting_message(read=False)
@@ -2711,6 +2737,28 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assert_requests(self.API, *self.ASSETS)
 
+    def test_an_explicit_update_puts_the_new_rule_block_in_linked_dots(self):
+        env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": ""}})
+        (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
+        with mock.patch.dict(os.environ, env):
+            result = self.cli("update", auto="0")
+        out = result.stdout.splitlines()
+        self.assertEqual(out[0], f"UPDATE current={d.VERSION} latest={self.NEW} action=updated", result.stdout)
+        self.assertTrue(out[1].startswith("DOT_RULES DOT-A added "), result.stdout + result.stderr)
+        self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], d.dot_rules_block()["text"] + "\n")
+
+    def test_an_automatic_update_syncs_linked_dots_on_stderr_and_keeps_stdout(self):
+        env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "mine\n"}})
+        (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
+        with mock.patch.dict(os.environ, env):
+            baseline = self.cli(auto="0")
+            updated = self.cli()
+        self.assertEqual((updated.returncode, updated.stdout), (0, baseline.stdout))
+        err = updated.stderr.splitlines()
+        self.assertEqual(err[0], f"dots: updated {d.VERSION} -> {self.NEW} (backup {self.backup.name})")
+        self.assertTrue(err[1].startswith("DOT_RULES DOT-A added "), updated.stderr)
+        self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], "mine\n\n" + d.dot_rules_block()["text"] + "\n")
+
     def test_explicit_update_reports_asset_rejections_and_does_not_replace(self):
         fake_version = f'"""\nVERSION = "{self.NEW}"\n"""\n'.encode()
         for data, reason in [(self.original, "version-mismatch"),
@@ -3883,6 +3931,664 @@ class LoopTests(Base):
         self.assertLess(pr_doc["chars"], 4000)
         self.assertIn("93982d9f", pr_doc["text"])
         self.assertIn("separate GO", pr_doc["text"])
+
+
+class UnattendedLoopTests(Base):
+    """A loop keeps running, or names the one action a person must take, through bad files, profile
+    changes and an open circuit (owner request #294)."""
+
+    def seed_track(self, track="t", *extra):
+        init = run(["loop", "init", "DOT-A", track, "--project", "proj", "--objective", "keep going", *extra], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        for title in ("first", "second"):
+            enq = run(["loop", "enqueue", "DOT-A", track, "--title", title, "--brief", f"brief of {title}"], self.base)
+            self.assertEqual(enq.returncode, 0, enq.stderr)
+        return os.path.join(self.base, "loops", "DOT-A", f"{track}.state.json")
+
+    def test_an_unreadable_loop_state_is_kept_aside_and_no_writer_replaces_it(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        bad = good[: len(good) // 2]   # a torn write: the queue is in there, the JSON is not whole
+        pathlib.Path(spath).write_bytes(bad)
+
+        enq = run(["loop", "enqueue", "DOT-A", "t", "--title", "third"], self.base)
+        self.assertEqual(enq.returncode, 2, enq.stdout)
+        self.assertIn("LOOP_STATE_UNREADABLE DOT-A/t", enq.stderr)
+        kept = glob.glob(spath + ".unreadable-*")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(pathlib.Path(kept[0]).read_bytes(), bad)
+        self.assertIn(kept[0], enq.stderr)
+        self.assertFalse(os.path.exists(spath))
+
+        # neither a later claim nor a re-run of loop init (the pilot re-seeds tracks) starts it empty
+        for args in (["loop", "claim", "DOT-A", "t", "--agent", "w1"],
+                     ["loop", "init", "DOT-A", "t", "--project", "proj", "--objective", "keep going"]):
+            res = run(args, self.base)
+            self.assertEqual(res.returncode, 2, res.stdout)
+            self.assertIn("LOOP_STATE_UNREADABLE DOT-A/t", res.stderr)
+            self.assertFalse(os.path.exists(spath))
+
+        status = json.loads(run(["loop", "status", "DOT-A", "--json"], self.base).stdout)
+        self.assertTrue(status["tracks"][0]["state_error"])
+        watch = run(["watch", "--dot", "DOT-A", "--keep-full", "DOT-A"], self.base)
+        self.assertIn("WATCH_ERROR loop DOT-A t state", watch.stdout)
+        self.assertIn(kept[0], watch.stdout)
+
+        # the action the line names restores the same queue
+        os.unlink(kept[0])
+        pathlib.Path(spath).write_bytes(good)
+        claim = run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        self.assertIn('title="first"', claim.stdout)
+        self.assertEqual(len(d.load_json(spath)["queue"]), 1)
+
+    def test_a_loop_state_past_one_mebibyte_keeps_its_history(self):
+        spath = self.seed_track("t", "--max-items", "0")
+        st = json.loads(pathlib.Path(spath).read_text(encoding="utf-8"))
+        st["done"] = [{"id": f"l-20260101T000000Z-{i:04x}", "key": f"k{i}", "title": f"done {i}",
+                       "summary": "x" * 2000} for i in range(600)]
+        pathlib.Path(spath).write_text(json.dumps(st), encoding="utf-8")
+        self.assertGreater(os.path.getsize(spath), d.MAX_JSON_BYTES)
+
+        enq = run(["loop", "enqueue", "DOT-A", "t", "--title", "third"], self.base)
+        self.assertEqual(enq.returncode, 0, enq.stderr)
+        after = json.loads(pathlib.Path(spath).read_text(encoding="utf-8"))
+        self.assertEqual(len(after["done"]), 600)
+        self.assertEqual([it["title"] for it in after["queue"]], ["first", "second", "third"])
+
+    def test_a_live_log_past_the_read_cap_still_shows_its_newest_line(self):
+        live = os.path.join(self.base, "live", "DOT-A", "w1.jsonl")
+        rec = {"agent": "w1", "role": "worker", "model": "m", "project": "proj", "host": "local",
+               "note": "n" * 200, "evidence": "rev/x"}
+        with open(live, "w", encoding="utf-8") as fh:
+            for i in range(200):
+                fh.write(json.dumps(dict(rec, t=d.iso_after(-3600 + i), task=f"task {i}", state="step")) + "\n")
+            fh.write(json.dumps(dict(rec, t=d.now(), task="newest", state="blocked")) + "\n")
+        with mock.patch.object(d, "MAX_JSONL_BYTES", 4096):
+            self.assertGreater(os.path.getsize(live), d.MAX_JSONL_BYTES)
+            rows, _errors, _slots = d.board_rows(["DOT-A"])
+        row = next(r for r in rows if r["agent"] == "w1")
+        self.assertEqual(row["task"], "newest")
+        self.assertEqual(row["state"], "blocked")
+        self.assertNotIn("NO-LIVE", row["flags"])
+
+    def test_a_changed_astra_profile_reaches_the_agent_at_its_next_command_and_acks_in_loop_state(self):
+        spath = self.seed_track("t")
+        claim = run(["loop", "claim", "DOT-A", "t", "--agent", "agent-1"], self.base)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        item = re.search(r"LOOP_CLAIMED (\S+)", claim.stdout).group(1)
+        current = json.loads(run(["loop", "status", "DOT-A", "--json"], self.base).stdout)["tracks"][0]["astra_profile_sha"]
+        old = "ab" * 32
+
+        def released():
+            """What a release or a new pin leaves behind: the state still records the old profile."""
+            st = d.load_json(spath)
+            st["agent_profile_seen"]["agent-1"] = old
+            st["agent_profile_acked"]["agent-1"] = old
+            d.write_atomic(spath, json.dumps(st) + "\n")
+
+        self.send(text="go")
+        cases = {
+            "tick": lambda: self.tick(state="step"),
+            "wait": lambda: run(["wait", "DOT-A", "agent-1", "--timeout", "30"], self.base),
+            "progress": lambda: run(["loop", "progress", "DOT-A", "t", "--agent", "agent-1", "--item", item,
+                                     "--note", "half way", "--evidence", "rev/x"], self.base),
+        }
+        for name, command in cases.items():
+            with self.subTest(command=name):
+                released()
+                res = command()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"ASTRA_PROFILE_CHANGED dot=DOT-A track=t agent=agent-1", res.stdout)
+                self.assertIn("[ASTRA_HARNESS_PROFILE", res.stdout)
+                self.assertIn(f"loop ack DOT-A t --agent agent-1 --profile-sha {current}", res.stdout)
+                st = d.load_json(spath)
+                self.assertEqual(st["agent_profile_seen"]["agent-1"], current)
+                self.assertEqual(st["agent_profile_acked"]["agent-1"], old)
+                again = self.tick(state="step")
+                self.assertNotIn("ASTRA_PROFILE_CHANGED", again.stdout)
+
+        ack = run(["loop", "ack", "DOT-A", "t", "--agent", "agent-1", "--profile-sha", current], self.base)
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        self.assertEqual(d.load_json(spath)["agent_profile_acked"]["agent-1"], current)
+        mem = d.load_json(os.path.join(self.base, "memory", "DOT-A", "agent-1.json"))
+        self.assertEqual(set(mem), MEMORY_KEYS)
+
+    def test_a_circuit_open_track_is_reported_once_per_opening_through_notify_and_on_the_board(self):
+        init = run(["loop", "init", "DOT-A", "t", "--project", "proj", "--objective", "keep going",
+                    "--continuous", "--max-consecutive-blocks", "1"], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        notified = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  notified, "{dot}", "{track}", "{why}", "{project}"]
+
+        def open_circuit(title):
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", title], self.base).returncode, 0)
+            claim = run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base)
+            item = re.search(r"LOOP_CLAIMED (\S+)", claim.stdout).group(1)
+            blk = run(["loop", "block", "DOT-A", "t", "--agent", "w1", "--item", item, "--hard-stop",
+                       "--reason", "needs the owner's production credentials"], self.base)
+            self.assertEqual(blk.returncode, 0, blk.stderr)
+            self.assertEqual(run(["loop", "claim", "DOT-A", "t", "--agent", "w1"], self.base).returncode, 3)
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(notified).splitlines() if os.path.exists(notified) else []
+
+        open_circuit("first")
+        first = watch()
+        self.assertIn("WATCH_LOOP_CIRCUIT_OPEN DOT-A t notify=0", first)
+        self.assertIn("loop resume DOT-A t", first)
+        self.assertEqual(notices(), ["DOT-A t LOOP_CIRCUIT_OPEN proj"])
+        self.assertNotIn("WATCH_LOOP_CIRCUIT_OPEN", watch())
+        self.assertEqual(len(notices()), 1)
+
+        board = run(["board", "DOT-A"], self.base)
+        self.assertIn("loop t circuit open after 1 consecutive blocks", board.stdout)
+        self.assertIn("loop resume DOT-A t", board.stdout)
+
+        self.assertEqual(run(["loop", "resume", "DOT-A", "t"], self.base).returncode, 0)
+        self.assertNotIn("WATCH_LOOP_CIRCUIT_OPEN", watch())
+        self.assertNotIn("circuit open", run(["board", "DOT-A"], self.base).stdout)
+        open_circuit("second")
+        self.assertIn("WATCH_LOOP_CIRCUIT_OPEN DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
+    def test_a_held_loop_state_reaches_the_notify_command_once_per_occurrence(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        notified = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  notified, "{dot}", "{track}", "{why}", "{project}", "{task}"]
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(notified).splitlines() if os.path.exists(notified) else []
+
+        def hold():
+            pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+            self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", "x"], self.base).returncode, 2)
+            [kept] = glob.glob(spath + ".unreadable-*")
+            return kept
+
+        kept = hold()
+        first = watch()
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t notify=0", first)
+        self.assertIn(f"repair {kept} and move it back to {spath}", first)
+        [line] = notices()
+        self.assertTrue(line.startswith("DOT-A t LOOP_STATE_UNREADABLE proj repair "), line)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        self.assertEqual(len(notices()), 1)
+
+        # repaired: the record goes, so a later occurrence rings again
+        os.unlink(kept)
+        pathlib.Path(spath).write_bytes(good)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        os.rename(spath, spath + ".unreadable-20991231T000000Z")
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
+    def test_one_tear_rings_once_when_a_writer_keeps_it_aside_after_watch_saw_it(self):
+        spath = self.seed_track()
+        good = pathlib.Path(spath).read_bytes()
+        target = os.path.join(self.base, "notified.log")
+        notify = [sys.executable, "-c",
+                  "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(' '.join(sys.argv[2:]) + chr(10))",
+                  target, "{why}", "{track}", "{task}"]
+
+        def watch():
+            return run(["watch", "--dot", "DOT-A", "--notify-cmd", json.dumps(notify)], self.base).stdout
+
+        def notices():
+            return read(target).splitlines() if os.path.exists(target) else []
+
+        pathlib.Path(spath).write_bytes(good[: len(good) // 2])
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t notify=0", watch())
+        [first] = notices()
+        # the action holds after the writer below moves the file, not only while it is in place
+        self.assertIn("t.state.json.unreadable-", first)
+
+        self.assertEqual(run(["loop", "enqueue", "DOT-A", "t", "--title", "x"], self.base).returncode, 2)
+        [kept] = glob.glob(spath + ".unreadable-*")
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        self.assertEqual(len(notices()), 1)
+
+        # a separate tear after the state read again is a new occurrence
+        os.unlink(kept)
+        pathlib.Path(spath).write_bytes(good)
+        self.assertNotIn("WATCH_LOOP_STATE_UNREADABLE", watch())
+        pathlib.Path(spath).write_bytes(good[: len(good) // 3])
+        self.assertIn("WATCH_LOOP_STATE_UNREADABLE DOT-A t", watch())
+        self.assertEqual(len(notices()), 2)
+
+    def test_a_handoff_into_a_kept_aside_target_names_the_target_and_the_action(self):
+        tpath = self.seed_track("b")
+        init = run(["loop", "init", "DOT-A", "a", "--project", "proj", "--objective", "feed b",
+                    "--feeds-to", "b"], self.base)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        self.assertEqual(run(["loop", "enqueue", "DOT-A", "a", "--title", "make it"], self.base).returncode, 0)
+        item = re.search(r"item_id=(l-\S+)", run(["loop", "claim", "DOT-A", "a", "--agent", "w1"], self.base).stdout).group(1)
+        kept = tpath + ".unreadable-20991231T000000Z"
+        os.rename(tpath, kept)
+        done = run(["loop", "complete", "DOT-A", "a", "--agent", "w1", "--item", item, "--summary", "Done",
+                    "--evidence", "sha1"], self.base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        [line] = [x for x in done.stdout.splitlines() if x.startswith("LOOP_HANDOFF_SKIP")]
+        self.assertIn("a -> b reason=target_state_unreadable", line)
+        self.assertIn(f"repair {kept} and move it back to {tpath}", line)
+        self.assertIn("loop enqueue DOT-A b --title '[a] make it'", line)
+
+
+# An Aside CLI stand-in: each profile's dot, its custom instructions and its usage page text live in a JSON file,
+# and it answers the read, write and usage requests dots.py sends the page (the `const REQ = {...};` first line).
+FAKE_ASIDE = r'''
+import json, os, re, sys
+path = os.environ["FAKE_ASIDE_STATE"]
+with open(path, encoding="utf-8") as fh:
+    st = json.load(fh)
+args = sys.argv[1:]
+if args[:2] == ["host", "profiles"]:
+    print(json.dumps({"host": "local", "profiles": [
+        {"profileId": pid, "label": pid[:4], "connected": p["connected"]} for pid, p in st["profiles"].items()]}))
+    sys.exit(0)
+pid = args[args.index("--profile") + 1]
+prof = st["profiles"].get(pid)
+script = sys.stdin.read()
+if not prof or not prof["connected"]:
+    print('Error: Aside Browser profile "%s" is not connected to the daemon.' % pid, file=sys.stderr)
+    sys.exit(1)
+req = json.loads(re.match(r"const REQ = (.*);\n", script).group(1))
+st["calls"].append([pid, req["op"]])
+if req["op"] == "usage":
+    out = {"op": "usage", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
+    if out["dot"] == "match":
+        out.update(path=prof.get("usage_path", "/settings/usage"), lines=prof.get("usage", []))
+elif req["op"] == "read":
+    out = {"op": "read", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
+    if out["dot"] == "match":
+        out.update(text=prof["text"], maxlength=prof.get("maxlength", -1))
+        prof["text"] += prof.get("edit_after_read", "")
+        # The browser profile is signed in to another account by the time the write runs.
+        prof["dot"] = prof.get("account_after_read", prof["dot"])
+elif "dot_id" in req and prof["dot"] != req["dot_id"]:
+    out = {"op": "write", "status": "owner"}
+elif prof["text"] != req["expect"]:
+    out = {"op": "write", "status": "changed"}
+else:
+    prof["text"] = req["text"]
+    out = {"op": "write", "status": "saved", "readback": prof["text"]}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(st, fh)
+print("a line the page printed", flush=True)
+# Raw UTF-8 like JSON.stringify, which leaves U+2028, U+2029 and U+0085 unescaped.
+sys.stdout.buffer.write(("DOT_RULES_RESULT " + json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))
+'''
+DOT_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+DOT_LINK = f"https://chatgpt.com/dots/{DOT_UUID}~0123456789abcdef0123456789abcdef"
+OTHER_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+PROFILE_A = "11111111-1111-4111-8111-111111111111"   # signed in to DOT-A's account
+PROFILE_B = "22222222-2222-4222-8222-222222222222"   # signed in to another account
+
+
+def fake_aside(folder, profiles):
+    """Write the stand-in and its state; return the env that points dots.py at it and keeps backups in `folder`."""
+    script = os.path.join(folder, "aside")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(f"#!{sys.executable}\n" + FAKE_ASIDE)
+    os.chmod(script, 0o755)
+    state = os.path.join(folder, "aside-state.json")
+    with open(state, "w", encoding="utf-8") as fh:
+        json.dump({"profiles": profiles, "calls": []}, fh)
+    return {"DOTS_ASIDE": script, "FAKE_ASIDE_STATE": state, "DOTS_DOT_RULES_DIR": os.path.join(folder, "backups")}
+
+
+def aside_state(env):
+    with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class DotRulesTests(unittest.TestCase):
+    """`dots.py dot-rules` and the install that runs it keep the owner's assignment rule in each dot's own custom
+    instructions: added once, replaced in place when the rule changes, nothing else touched, one line when a
+    person has to act."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        self.block = d.dot_rules_block()["text"]
+
+    def aside(self, profiles):
+        self.env = fake_aside(self.tmp, profiles)
+
+    def config(self, **dot):
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def install(self, *extra):
+        return run(["init", "--yes", "--base", self.base, "--dot", "DOT-A", *extra], self.base, env=self.env, timeout=60)
+
+    def dot_rules(self, *extra):
+        return run(["dot-rules", *extra], self.base, env=self.env, timeout=60)
+
+    def text(self, profile=PROFILE_A):
+        return aside_state(self.env)["profiles"][profile]["text"]
+
+    def writes(self):
+        return [c for c in aside_state(self.env)["calls"] if c[1] == "write"]
+
+    def test_install_adds_the_block_keeps_the_owner_text_and_a_rerun_changes_nothing(self):
+        own = "Draft replies; ask before sending.\n"
+        self.aside({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B's own"},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        [line] = [ln for ln in res.stdout.splitlines() if ln.startswith("DOT_RULES DOT-A ")]
+        self.assertTrue(line.startswith("DOT_RULES DOT-A added "), line)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+        self.assertEqual(self.text(PROFILE_B), "B's own")
+        backup = re.search(r" backup=(\S+)", line).group(1)
+        self.assertEqual(read(backup), own)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        rerun = self.dot_rules()
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        self.assertTrue(rerun.stdout.startswith("DOT_RULES DOT-A unchanged "), rerun.stdout)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+
+    def test_an_older_block_is_replaced_in_place(self):
+        old = (self.block.replace(f"sha={d.dot_rules_block()['sha256']}", "sha=0000000000000000")
+               .replace(d.DOT_ASSIGNMENT_RULE, "Old rule: only report a missing worker."))
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "above\n" + old + "\nbelow\n"}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}", "--aside-profile", f"DOT-A={PROFILE_A}")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("DOT_RULES DOT-A updated ", res.stdout)
+        self.assertEqual(self.text(), "above\n" + self.block + "\nbelow\n")
+
+    def test_check_reports_a_missing_block_and_writes_nothing(self):
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}})
+        self.config(url=DOT_LINK)
+        res = self.dot_rules("--check", "--json")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "missing")
+        self.assertEqual((self.writes(), self.text()), ([], "x"))
+
+    def test_a_dot_it_cannot_reach_gets_one_line_with_one_action_and_nothing_written(self):
+        cases = [
+            ("no_link", {}, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}}, {}),
+            ("no_aside", {"url": DOT_LINK}, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}},
+             {"DOTS_ASIDE": os.path.join(self.tmp, "no-such-aside")}),
+            ("not_connected", {"url": DOT_LINK, "aside_profile": PROFILE_A},
+             {PROFILE_A: {"connected": False, "dot": DOT_UUID, "text": "x"}}, {}),
+            ("no_owner", {"url": DOT_LINK}, {PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "x"}}, {}),
+            ("write", {"url": DOT_LINK},
+             {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x", "edit_after_read": " (edited)"}}, {}),
+        ]
+        for code, dot, profiles, env in cases:
+            with self.subTest(code=code):
+                self.aside(profiles)
+                self.env.update(env)
+                self.config(**dot)
+                res = self.dot_rules()
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                [line] = res.stdout.splitlines()
+                self.assertTrue(line.startswith("DOT_RULES DOT-A action: "), line)
+                self.assertEqual(json.loads(self.dot_rules("--json").stdout)["dots"][0]["code"], code)
+                if code != "write":
+                    self.assertEqual(self.writes(), [])
+                state = aside_state(self.env)["profiles"]
+                self.assertTrue(all(d.DOT_RULES_BEGIN not in p["text"] for p in state.values()), state)
+
+    def test_instructions_with_unicode_line_separators_sync(self):
+        own = "one\u2028two\u2029three\u0085four"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}")
+        self.assertIn("DOT_RULES DOT-A added ", res.stdout, res.stdout + res.stderr)
+        self.assertEqual(self.text(), own + "\n\n" + self.block + "\n")
+
+    def test_a_profile_that_changed_account_since_the_read_is_not_written(self):
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "account_after_read": OTHER_UUID}})
+        self.config(url=DOT_LINK, aside_profile=PROFILE_A)
+        res = self.dot_rules("--json")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["code"], "write")
+        self.assertEqual(self.text(), own)
+
+    def test_a_bad_link_is_refused_before_anything_is_written(self):
+        self.aside({})
+        res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.base, "dots.json")))
+
+
+# The usage page's visible text, line by line, in the layout ChatGPT showed on 2026-12-05 (values made up).
+USAGE_SPENT = ["Usage", "Track your usage and check your limits", "Plan limits",
+               "Shared across Codex, Work, Workspace Agents, and ChatGPT for Excel. Chat conversations are not included.",
+               "Weekly limit", "Resets in 5d 23h", "0% left", "Usage limit resets", "Available", "0",
+               "Credits", "0 credits remaining", "Current balance"]
+
+
+class DotUsageTests(unittest.TestCase):
+    """`dots.py dot-usage` reads a dot's account usage page and says in one line whether the account's Codex/Work
+    usage is used up: DOT_LIMIT with the reset and the action when a limit is used up and no credits are left,
+    DOT_USAGE ok otherwise, DOT_USAGE unreadable with one action when the page cannot be read. It only reads."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        os.makedirs(self.base)
+
+    def setup(self, profiles, **dot):
+        self.env = fake_aside(self.tmp, profiles)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def usage(self, *extra):
+        return run(["dot-usage", *extra], self.base, env=self.env, timeout=60)
+
+    def test_a_used_up_limit_is_one_line_with_its_reset_and_action_and_nothing_is_written(self):
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B", "usage": ["99% left"]},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A", "usage": USAGE_SPENT}}, url=DOT_LINK)
+        res = self.usage()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        [line] = res.stdout.splitlines()
+        self.assertRegex(line, r"^DOT_LIMIT DOT-A Codex/Work usage used up, resets in 5d 23h \(Weekly limit 0% left, 0 credits, read "
+                               r"\d{4}-\d\d-\d\dT\d\d:\d\dZ\); action: wait for the reset or add credits at "
+                               r"https://chatgpt\.com/settings/usage$")
+        state = aside_state(self.env)
+        self.assertEqual({op for _, op in state["calls"]}, {"usage"})
+        self.assertEqual([p["text"] for p in state["profiles"].values()], ["B", "A"])
+        doc = json.loads(self.usage("--json").stdout)["dots"][0]
+        self.assertEqual((doc["state"], doc["profile"], doc["credits"]), ("limit", PROFILE_A[:8], 0))
+        self.assertEqual(doc["limits"], [{"name": "Weekly limit", "left": 0, "resets": "Resets in 5d 23h"}])
+
+    def test_usage_left_or_credits_left_keep_the_dot_working(self):
+        cases = [
+            ("left", [ln.replace("0% left", "35% left") for ln in USAGE_SPENT], "Weekly limit 35% left, 0 credits"),
+            ("credits", [ln.replace("0 credits remaining", "1,200 credits remaining") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 1200 credits"),
+            ("credits written short", [ln.replace("0 credits remaining", "1.2K credits left") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 1200 credits"),
+            ("credits below one", [ln.replace("0 credits remaining", "0.5 credits remaining") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 0.5 credits"),
+        ]
+        for name, lines, shown in cases:
+            with self.subTest(name):
+                self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A", "usage": lines}},
+                           url=DOT_LINK, aside_profile=PROFILE_A)
+                res = self.usage()
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertRegex(res.stdout.strip(), rf"^DOT_USAGE DOT-A ok \({shown}, read [0-9T:Z-]+\)$")
+
+    def test_a_page_it_cannot_read_gets_one_unreadable_line_with_one_action(self):
+        a = {"connected": True, "dot": DOT_UUID, "text": "A", "usage": USAGE_SPENT}
+        cases = [
+            ("no_link", {}, {PROFILE_A: a}, {}),
+            ("no_aside", {"url": DOT_LINK}, {PROFILE_A: a}, {"DOTS_ASIDE": os.path.join(self.tmp, "no-such-aside")}),
+            ("no_owner", {"url": DOT_LINK}, {PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"}}, {}),
+            ("usage_page", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage_path": "/auth/login"}}, {}),
+            ("usage_layout", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage": ["Usage", "Something new"]}}, {}),
+            # A used-up limit with a balance this reader cannot see: credits may still be keeping the dot working.
+            ("usage_credits", {"url": DOT_LINK},
+             {PROFILE_A: {**a, "usage": [ln for ln in USAGE_SPENT if ln != "0 credits remaining"]}}, {}),
+        ]
+        for code, dot, profiles, env in cases:
+            with self.subTest(code=code):
+                self.setup(profiles, **dot)
+                self.env.update(env)
+                res = self.usage()
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                [line] = res.stdout.splitlines()
+                self.assertRegex(line, r"^DOT_USAGE DOT-A unreadable: .+; action: .+$")
+                self.assertEqual(json.loads(self.usage("--json").stdout)["dots"][0]["code"], code)
+        self.setup({PROFILE_A: a}, url=DOT_LINK)
+        res = self.usage("--dot", "DOT-Z")
+        self.assertEqual((res.returncode, res.stdout.split(":")[0]), (1, "DOT_USAGE DOT-Z unreadable"))
+
+    def test_other_wordings_of_a_limit_are_read(self):
+        parsed = d.parse_dot_usage(["주간 한도", "6일 11시간 후 초기화", "0% 남음", "5-hour limit", "40% used",
+                                    "Resets in 2h"])
+        self.assertEqual(parsed, {"limits": [{"name": "주간 한도", "left": 0, "resets": "6일 11시간 후 초기화"},
+                                             {"name": "5-hour limit", "left": 60, "resets": "Resets in 2h"}],
+                                  "credits": None})
+
+    def test_a_reset_under_one_percentage_is_not_given_to_the_next_limit(self):
+        parsed = d.parse_dot_usage(["5-hour limit", "80% left", "Resets in 2h",
+                                    "A plan limit whose name runs past forty characters", "0% left", "Resets in 6d"])
+        self.assertEqual([(lim["left"], lim["resets"]) for lim in parsed["limits"]],
+                         [(80, "Resets in 2h"), (0, "Resets in 6d")])
+
+    def test_a_used_up_limit_on_a_korean_page_names_its_reset_in_plain_ascii(self):
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A",
+                                "usage": ["사용량", "주간 한도", "6일 11시간 후 초기화", "0% 남음", "크레딧 0개 남음"]}},
+                   url=DOT_LINK)
+        res = self.usage()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout.strip(), r"^DOT_LIMIT DOT-A Codex/Work usage used up, resets in 6d 11h \(주간 한도 0% left, "
+                                             r"0 credits, read "
+                                             r"[0-9T:Z-]+\); action: wait for the reset or add credits at "
+                                             r"https://chatgpt\.com/settings/usage$")
+
+
+# The page that dotOwner sees, one state per poll (the last one repeats): the signed-in account id on <html>, the
+# document's readyState and the dot ids its sidebar lists.
+OWNER_HARNESS = r'''
+const REQ = __REQ__;
+const PAGES = __PAGES__;
+const gotos = [];
+let n = 0;
+async function sleep() {}
+function page(p) {
+  return {
+    readyState: p.state,
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" && p.account) ? p.account : null },
+    querySelector: (sel) => p.sidebar.some((id) => sel.includes("builtin:orbit:" + id)) ? {} : null,
+    querySelectorAll: (sel) => sel.includes("data-sidebar-destination") ? p.sidebar.map(() => ({})) : [],
+  };
+}
+const t = {
+  goto: async (url) => { gotos.push(url); },
+  evaluate: async (fn, arg) => { globalThis.document = page(PAGES[Math.min(n++, PAGES.length - 1)]); return fn(arg); },
+};
+__OWNER__
+dotOwner(t).then((owner) => console.log(JSON.stringify({ owner, gotos })));
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
+class DotOwnerScriptTests(unittest.TestCase):
+    """The page script dot-rules and dot-usage use to decide whether an Aside profile is signed in to a dot's
+    account, run in node against page states. Only the signed-in account id counts, so a profile signed in to
+    another account is never read further or written, even when its sidebar lists the dot."""
+
+    def owner(self, *pages):
+        script = (OWNER_HARNESS.replace("__REQ__", json.dumps({"home": d.DOT_HOME_URL, "dot_id": DOT_UUID}))
+                  .replace("__PAGES__", json.dumps(pages)).replace("__OWNER__", d._DOT_JS_OWNER))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["gotos"], [d.DOT_HOME_URL])
+        return out["owner"]
+
+    def test_only_the_signed_in_account_decides(self):
+        loading = {"account": "", "state": "loading", "sidebar": []}
+        cases = [
+            ("signed in to the dot's account", [{"account": DOT_UUID, "state": "complete", "sidebar": [DOT_UUID]}], "match"),
+            ("the account id arrives after the page starts loading",
+             [loading, loading, {"account": DOT_UUID, "state": "complete", "sidebar": []}], "match"),
+            ("another account whose sidebar lists the dot",
+             [{"account": OTHER_UUID, "state": "complete", "sidebar": [DOT_UUID, OTHER_UUID]}], "other"),
+            ("a page that never names its account", [{"account": "", "state": "complete", "sidebar": [DOT_UUID]}], "none"),
+            ("a loading page shows the dot's id, then another account settles",
+             [{"account": DOT_UUID, "state": "loading", "sidebar": []},
+              {"account": OTHER_UUID, "state": "complete", "sidebar": []}], "other"),
+        ]
+        for name, pages, want in cases:
+            with self.subTest(name):
+                self.assertEqual(self.owner(*pages), want)
+
+    def test_the_write_checks_the_account_before_it_fills_the_field(self):
+        req = {"op": "write", "home": d.DOT_HOME_URL, "dot_id": DOT_UUID, "settings": d.DOT_SETTINGS_URL,
+               "expect": "old text", "text": "new text"}
+        for account, status, filled in ((DOT_UUID, "saved", True), (OTHER_UUID, "owner", False)):
+            with self.subTest(account=account):
+                script = (WRITE_HARNESS.replace("__ACCOUNT__", json.dumps(account))
+                          .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
+                                   + d._DOT_JS_OWNER + d._DOT_JS_WRITE))
+                res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
+                            if ln.startswith("DOT_RULES_RESULT ")]
+                [calls] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines() if ln.startswith("CALLS ")]
+                self.assertEqual(result["status"], status)
+                self.assertEqual("fill" in calls, filled, calls)
+                self.assertEqual(result.get("readback"), "new text" if filled else None)
+
+
+# A settings page with one instructions field and one Save button, for the write script: the signed-in account
+# id on every page, and a log of what the script did to the field.
+WRITE_HARNESS = r'''
+const ACCOUNT = __ACCOUNT__;
+const calls = [];
+let fieldText = "old text";
+async function sleep() {}
+const button = { disabled: false, innerText: "Save", setAttribute: () => calls.push("mark-save") };
+const textarea = { parentElement: { querySelectorAll: (s) => (s === "button" ? [button] : []), parentElement: null } };
+function page() {
+  return {
+    readyState: "complete",
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" ? ACCOUNT : null) },
+    querySelectorAll: (s) => (s === "textarea" ? [{ value: fieldText, maxLength: 1500 }] : []),
+    querySelector: (s) => (s === "textarea" ? textarea : null),
+  };
+}
+async function openTab() {
+  return {
+    goto: async (url) => { calls.push("goto " + url); },
+    evaluate: async (fn, arg) => { globalThis.document = page(); return fn(arg); },
+    locator: (sel) => ({
+      fill: async (v) => { calls.push("fill"); fieldText = v; },
+      click: async () => { calls.push("click " + sel); },
+    }),
+    close: async () => {},
+  };
+}
+(async () => {
+__SCRIPT__
+console.log("CALLS " + JSON.stringify(calls));
+})();
+'''
 
 
 if __name__ == "__main__":

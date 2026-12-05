@@ -1,4 +1,4 @@
-# Mode 1: `dots-only` Brief Template (`v1.5`)
+# Mode 1: `dots-only` Brief Template (`v1.6`)
 
 Dots 루트 또는 작업 에이전트에 바로 붙여넣는 **1번 모드 (`dots-only`)** 브리핑 템플릿입니다. `<...>` 자리만 채워 전달하세요.
 
@@ -36,6 +36,7 @@ Load and follow `modes/dots-only/RULES.md` from the pinned kit SHA above. If you
 
 ## Delegation
 - The dot root relays the request, context and constraints, and leaves diagnosis, design, implementation and verification to the workers it summons. Each assignment names the output, allowed edit paths (or read-only scope), stop condition and evidence to return. Workers own technical decisions inside their scope; send missing evidence or conflicting conclusions back to a worker.
+- Main-session work (a Hub task/steer or a loop item, even one) is already assigned: give it to an idle owner a live session holds or summon one new subagent, without asking. A roster name with no live session is not idle; a borrowed owner does not claim, complete or block its own loop items for it. With no free slot keep it queued and assign it when one frees; never decline it.
 
 ## Execution, Persistence and Verification
 - Trace root causes rather than symptoms; run the smallest discriminating check when explanations diverge.

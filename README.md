@@ -1,4 +1,4 @@
-# Dotomation (닷동화) · `v1.5`
+# Dotomation (닷동화) · `v1.6`
 
 Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하나를 선택해 세팅하고, `dbc-hbin/omp-superkit@93982d9f`의 **SUPER/Superstack 워크플로우**와 **역할별 GPT-6.2 Astra v2 서브에이전트 프롬프트**를 **코드·훅·커넥터 지침·VM 워치독 수준으로 강제**하는 키트다. `python3 tools/dots.py init`을 실행하거나 아래 모드 문서를 보고 **1번(`dots-only`)** 과 **2번(`sub-dots`)** 중 하나를 고른다.
 
@@ -31,6 +31,7 @@ Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하
   python3 tools/subdots.py hub start --ops-base ~/.dots-ops --strict-steering --require-astra-ack
   ```
   로컬 메인 세션(CLI 또는 `subdots.py mcp-stdio`)에서 Reverse Bridge Hub(`tools/subdots.py`)를 통해 Dots 서브에이전트(`subdots.py agent ...` 또는 Reverse Streamable-HTTP MCP)와 직접 양방향으로 주고받습니다.
+- **닷 자체 지침의 배정 규칙(공통, 자동):** `init`에 닷 채팅 링크를 주면(`--dot-url <DOT_ID>=https://chatgpt.com/dots/<id>`, 필요하면 `--aside-profile <DOT_ID>=<Aside 프로필 id>`) 설치·업데이트·`dots_pilot.py doctor` 때마다 `dots.py dot-rules`가 그 계정에 로그인된 Aside 프로필로 닷의 사용자 지정 지침에 표시 블록을 넣거나 그 자리만 갱신합니다. 사용자 문구는 그대로 두고, 쓰기 전에 `~/.dotomation/dot-rules/`에 백업하고, 쓴 뒤 다시 읽어 확인합니다. 자동으로 할 수 없을 때만 `DOT_RULES <DOT> action: …` 한 줄로 이유와 할 일 하나를 알립니다([자세히](workflows/direct-mail.md#dotspy-dot-rules-the-rule-in-each-dots-own-instructions)).
 
 ---
 
@@ -54,7 +55,7 @@ python3 tools/dots_pilot.py init --dot REM17 --project myproj --preset research-
 python3 tools/dots_pilot.py init --dot REM17 --project myproj --preset ux-ui-impl-3track --require-astra-ack \
   [--recovery-script /path/to/recovery.py --recovery-sha256 <sha256> --recovery-ledger /path/to/ledger --recovery-anchor-dir ~/.dots-recovery]
 python3 tools/dots_pilot.py brief          # 트랙별 Astra v2 서브에이전트 브리프 출력
-python3 tools/dots_pilot.py wgpt-instructions apply --config /path/to/wgpt-daemon/data/config.json  # Web GPT Agent mcp.instructions 주입
+python3 tools/dots_pilot.py wgpt-instructions apply --config /path/to/wgpt-daemon/data/config.json  # Web GPT Agent mcp.instructions 주입 (실행 중 데몬은 재시작해야 반영, 재시작 직전 `check`)
 python3 tools/dots_pilot.py vm-backup sync-anchor --json  # 읽기 전용 VM 원장 외장 앵커 이중검증 백업
 python3 tools/dots_pilot.py doctor
 python3 tools/dots_pilot.py once           # 1회 점검·깨우기(단일 인스턴스 flock + nonce 인증 sentinel)
