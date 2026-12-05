@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import queue
 import re
 import shutil
 import signal
@@ -4231,6 +4232,16 @@ elif "dot_id" in req and prof["dot"] != req["dot_id"]:
 elif prof["text"] != req["expect"]:
     out = {"op": "write", "status": "changed"}
 else:
+    if prof.pop("hold_at_write", False):
+        # dots.py is at its write: tell the test, wait for its word, and answer whether dots.json now keeps a dot
+        # off, the setting this write lands on.
+        import socket
+        with socket.create_connection(("127.0.0.1", int(os.environ["RACE_PORT"])), timeout=60) as s:
+            s.sendall(b"write\n")
+            s.recv(16)
+            with open(os.path.join(os.environ["DOTS_OPS_BASE"], "dots.json"), encoding="utf-8") as fh:
+                off = any(x.get("dot_rules") is False for x in json.load(fh)["dots"])
+            s.sendall(b"off" if off else b"on")
     prof["text"] = req["text"]
     out = {"op": "write", "status": "saved", "readback": prof["text"]}
 with open(path, "w", encoding="utf-8") as fh:
@@ -4261,6 +4272,66 @@ def fake_aside(folder, profiles):
 def aside_state(env):
     with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
         return json.load(fh)
+
+
+# An older dots.py as a launcher (an update, the pilot's doctor) may start it: it knows neither "dot_rules": false nor
+# the dots.json lock. Once it has read the dot's instructions it tells the test, waits for the word to write, and
+# answers whether dots.json then keeps a dot off: the setting it would write on.
+OLD_DOTS_PY = r'''
+import json, os, socket, sys
+with socket.create_connection(("127.0.0.1", int(os.environ["RACE_PORT"])), timeout=60) as s:
+    s.sendall(b"read\n")
+    s.recv(16)
+    with open(os.path.join(os.environ["DOTS_OPS_BASE"], "dots.json"), encoding="utf-8") as fh:
+        off = any(x.get("dot_rules") is False for x in json.load(fh)["dots"])
+    s.sendall(b"off" if off else b"on")
+res = {"dot": "DOT-A", "state": "unchanged", "pin": "p", "sha": "s"}
+print(json.dumps({"v": 1, "dots": [res]}) if "--json" in sys.argv else "DOT_RULES DOT-A unchanged pin=p sha=s")
+'''
+
+
+def race_init_off(launch, base, env):
+    """Run `launch()` in a thread: a launcher whose writer (OLD_DOTS_PY, or the fake Aside with hold_at_write) stops
+    before its write and connects to $RACE_PORT. Then start `init --dot-rules DOT-A=off`, wait until it prints a
+    LOCK_WAIT line or ends, and let the writer go on. Returns (init waited for the lock, "on"/"off" in dots.json as
+    the writer goes on, init's exit code, init's stderr)."""
+    err, lines = queue.Queue(), []
+    with socket.create_server(("127.0.0.1", 0)) as srv, \
+            mock.patch.dict(os.environ, {"RACE_PORT": str(srv.getsockname()[1])}):
+        srv.settimeout(60)
+        launcher = threading.Thread(target=launch)
+        launcher.start()
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(60)
+                conn.recv(16)
+                init = subprocess.Popen(
+                    [sys.executable, SCRIPT, "init", "--yes", "--base", base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
+                    env=dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0", **env),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+                def pump():
+                    with init.stderr:
+                        for line in init.stderr:
+                            lines.append(line)
+                            err.put(line)
+                    err.put(None)
+
+                pumper = threading.Thread(target=pump, daemon=True)
+                pumper.start()
+                while True:
+                    line = err.get(timeout=60)
+                    if line is None or line.startswith("LOCK_WAIT "):
+                        waited = line is not None
+                        break
+                conn.sendall(b"go")
+                at_write = conn.recv(16).decode()
+        finally:
+            launcher.join(60)
+    rc = init.wait(timeout=60)
+    pumper.join(60)
+    return waited, at_write, rc, "".join(lines)
 
 
 class DotRulesTests(unittest.TestCase):
@@ -4431,6 +4502,49 @@ class DotRulesTests(unittest.TestCase):
         self.assertEqual(read(log).splitlines(), ["dot-rules --dot DOT-C"])
         states = {ln.split()[1]: ln.split()[2].rstrip(":") for ln in out.getvalue().splitlines()}
         self.assertEqual(states, {"DOT-A": "off", "DOT-B": "off", "DOT-C": "unchanged"})
+
+    def test_while_an_older_dots_py_from_an_update_runs_init_waits_to_set_a_dot_off(self):
+        # [r2-4] The new dots.py an update installed may be older than the setting (a pinned or rolled-back copy):
+        # it never checks dots.json again. The launcher holds the dots.json lock for its whole run.
+        child = os.path.join(self.tmp, "old_dots.py")
+        pathlib.Path(child).write_text(OLD_DOTS_PY, encoding="utf-8")
+        self.config(url=DOT_LINK)
+        out = io.StringIO()
+        waited, at_write, rc, err = race_init_off(
+            lambda: d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True),
+            self.base, {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
+        self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
+        self.assertEqual(out.getvalue(), "DOT_RULES DOT-A unchanged pin=p sha=s\n")
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+
+    def test_a_write_and_an_init_with_other_backup_folders_take_one_lock(self):
+        # [r2-4] $DOTS_DOT_RULES_DIR names where backups go, not the lock: a sync with one value and an init with
+        # another still exclude each other, so the write lands on the setting init has not changed yet.
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "hold_at_write": True}})
+        self.config(url=DOT_LINK)
+        res = {}
+        waited, at_write, rc, err = race_init_off(
+            lambda: res.update(p=self.dot_rules("--json")), self.base,
+            {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
+        self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
+        self.assertEqual(json.loads(res["p"].stdout)["dots"][0]["state"], "added", res["p"].stdout + res["p"].stderr)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        # Set off now: the next run reads and writes nothing.
+        again = self.dot_rules("--json")
+        self.assertEqual(json.loads(again.stdout)["dots"][0]["state"], "off")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_an_update_hands_its_lock_to_the_new_dots_py(self):
+        # [r2-4] The child a launcher starts while it holds the lock must not wait for that lock itself.
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": ""}})
+        self.config(url=DOT_LINK)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env):
+            d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(SCRIPT), linked_only=True)
+        self.assertTrue(out.getvalue().startswith("DOT_RULES DOT-A added "), out.getvalue())
+        self.assertEqual(self.text(), self.block + "\n")
 
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})

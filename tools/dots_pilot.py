@@ -1268,13 +1268,19 @@ def _verify_monitor_pin(cfg):
     return True, mon_abs, actual, None
 
 
-def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None, timeout=120):
+def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha256=None, timeout=120, lock_fd=None):
+    """Run dots.py with the ops folder. `lock_fd`, an open and locked <ops_base>/dots.json.lock, is handed down as
+    $DOTS_RULES_LOCK_FD: a current dots.py uses that lock instead of waiting for it."""
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DOTS_AUTO_UPDATE"] = "0"
     env["DOTS_OPS_BASE"] = ops_base
     if env_extra:
         env.update(env_extra)
+    extra_fds = ()
+    if lock_fd is not None:
+        env["DOTS_RULES_LOCK_FD"] = str(lock_fd)
+        extra_fds = (lock_fd,)
     if expected_sha256 is not None:
         if not isinstance(expected_sha256, str) or not HEX64_RE.fullmatch(expected_sha256):
             msg = "dots.py expected_sha256 missing or invalid"
@@ -1325,14 +1331,16 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
         cmd = [sys.executable, "-I", "-B", "-c", runner, str(fd), apath, expected_sha256] + list(args)
         try:
             proc = subprocess.run(
-                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, pass_fds=(fd,)
+                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                pass_fds=(fd,) + extra_fds
             )
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
     else:
         cmd = [sys.executable, dots_py] + list(args)
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                              pass_fds=extra_fds)
     if check and proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
     return proc
@@ -1901,6 +1909,38 @@ def _doctor_host_commands(cfg, add_check):
 
 _DOT_LINK_ACCOUNT_RE = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
                                   r"(?:~[0-9a-f]{8,64})?\Z")
+# One Aside call in dots.py (ASIDE_TIMEOUT 150 s) plus 30 s: how long a dot-rules write may hold the lock.
+DOTS_JSON_LOCK_WAIT_S = 180
+
+
+@contextlib.contextmanager
+def _dots_json_lock(ops_base):
+    """Hold <ops_base>/dots.json.lock, the lock dots.py takes to check "dot_rules" before a write and to change it in
+    `init`: while the pilot holds it, its off decision stays true and no init changes the setting. The first wait
+    prints one LOCK_WAIT line on stderr; a wait past DOTS_JSON_LOCK_WAIT_S raises OSError."""
+    path = os.path.join(os.path.abspath(ops_base), "dots.json.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise OSError(f"{path} is not a regular file of this user")
+        deadline = time.monotonic() + DOTS_JSON_LOCK_WAIT_S
+        waited = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError(f"{path} is held by a dot-rules run or init") from None
+                if not waited:
+                    waited = True
+                    print(f"LOCK_WAIT {path}: a dot-rules run or init holds it; waiting up to "
+                          f"{DOTS_JSON_LOCK_WAIT_S}s", file=sys.stderr, flush=True)
+                time.sleep(0.05)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _dot_rules_off_here(ops_base, dot):
@@ -1928,25 +1968,34 @@ def _dot_rules_off_here(ops_base, dot):
 def _doctor_dot_rules(cfg, dots_py, ops_base, add_check):
     """The pinned dots.py checks, and fixes, the assignment rule block in this pilot's dot's own custom
     instructions. Checked only when dots.json gives the dot a chat link: like the other checks, doctor looks at
-    what the config uses. A dot the owner keeps out is decided here, before the pinned dots.py runs, so an older
-    pinned dots.py that does not know the setting never reads or writes it."""
+    what the config uses. A dot the owner keeps out is decided here, before the pinned dots.py runs, under the
+    dots.json lock the pilot holds until that run ends: an older pinned dots.py that knows neither the setting nor
+    the lock never reads or writes a dot set off, and no `init --dot-rules` changes the setting meanwhile."""
     dot = cfg.get("dot")
     if not isinstance(dot, str):
         return
-    off, why = _dot_rules_off_here(ops_base, dot)
-    if why:
-        add_check("dot_rules", False, f"{dot}: {why}; fix its permissions, then run doctor again")
-        return
-    if off:
-        add_check("dot_rules", True, f"{dot} off (dots.json sets dot_rules false; its own instructions are not read "
-                  "or written)")
-        return
-    try:
-        proc = _run_dots(dots_py, ops_base, ["dot-rules", "--dot", dot, "--json"],
-                         expected_sha256=cfg.get("dots_sha256"), timeout=900)
-    except subprocess.TimeoutExpired:
-        add_check("dot_rules", False, f"{dot}: dots.py dot-rules gave no answer in 900s")
-        return
+    if not os.path.lexists(os.path.join(ops_base, "dots.json")):
+        return  # no dots.json, so no chat link: nothing to check
+    with contextlib.ExitStack() as held:
+        try:
+            lock_fd = held.enter_context(_dots_json_lock(ops_base))
+        except OSError as exc:
+            add_check("dot_rules", False, f"{dot}: cannot lock dots.json ({exc}); run doctor again")
+            return
+        off, why = _dot_rules_off_here(ops_base, dot)
+        if why:
+            add_check("dot_rules", False, f"{dot}: {why}; fix its permissions, then run doctor again")
+            return
+        if off:
+            add_check("dot_rules", True, f"{dot} off (dots.json sets dot_rules false; its own instructions are not "
+                      "read or written)")
+            return
+        try:
+            proc = _run_dots(dots_py, ops_base, ["dot-rules", "--dot", dot, "--json"],
+                             expected_sha256=cfg.get("dots_sha256"), timeout=900, lock_fd=lock_fd)
+        except subprocess.TimeoutExpired:
+            add_check("dot_rules", False, f"{dot}: dots.py dot-rules gave no answer in 900s")
+            return
     if proc.returncode == 2:  # the dot is not in dots.json
         return
     try:

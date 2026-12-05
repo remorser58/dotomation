@@ -221,6 +221,23 @@ class DotsPilotTests(unittest.TestCase):
         os.mkdir(dots_json)
         self.assertEqual(doctor(), ([("dot_rules", False)], 0))
 
+    def test_while_doctor_runs_an_older_pinned_dots_py_init_waits_to_set_a_dot_off(self):
+        # [r2-4] The pinned dots.py may be older than the setting and the lock. doctor holds the dots.json lock from
+        # its off check to the end of that run, so init cannot set the dot off while the old dots.py is writing.
+        from test_dots import DOT_LINK, OLD_DOTS_PY, race_init_off
+        pinned = os.path.join(self.tmp, "old_dots.py")
+        pathlib.Path(pinned).write_text(OLD_DOTS_PY, encoding="utf-8")
+        cfg = {"dot": "DOT-A", "dots_sha256": hashlib.sha256(pathlib.Path(pinned).read_bytes()).hexdigest()}
+        os.makedirs(self.ops_base)
+        _write_json(os.path.join(self.ops_base, "dots.json"), {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]})
+        checks = []
+        waited, at_write, rc, err = race_init_off(
+            lambda: dp._doctor_dot_rules(cfg, pinned, self.ops_base, lambda name, ok, detail: checks.append((name, ok))),
+            self.ops_base, {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
+        self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
+        self.assertEqual(checks, [("dot_rules", True)])
+        self.assertIs(_read_json(os.path.join(self.ops_base, "dots.json"))["dots"][0]["dot_rules"], False)
+
     def test_nonce_sentinel_rejects_forgery_and_once_dispatches_with_cooldown(self):
         chat_log = os.path.join(self.tmp, "chat.log")
         notify_log = os.path.join(self.tmp, "notify.log")

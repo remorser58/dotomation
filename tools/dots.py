@@ -403,24 +403,64 @@ def _dot_rules_folder() -> str:
     return folder
 
 
-@contextlib.contextmanager
-def dot_rules_lock():
-    """One lock for writing a dot's own instructions and for changing "dot_rules" in dots.json: a sync's last check of
-    the setting and its write happen while no `init --dot-rules` runs, so once init returns no sync still writes on
-    the old setting. A write holds it for at most one Aside call (ASIDE_TIMEOUT); a wait past that raises OSError."""
-    path = os.path.join(_dot_rules_folder(), ".lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+DOTS_RULES_LOCK_FD = "DOTS_RULES_LOCK_FD"
+
+
+def dots_json_lock_path(base: str) -> str:
+    """The one lock of a dots.json and of the dot-rules writes it governs, <base>/dots.json.lock. It does not
+    depend on $DOTS_DOT_RULES_DIR (backups only), so every process reading or changing this dots.json takes it."""
+    return os.path.join(os.path.abspath(base), "dots.json.lock")
+
+
+def _inherited_lock(path: str) -> Optional[int]:
+    """The lock on `path` that a launcher (an update, the pilot's doctor) holds for this whole run and handed down
+    as $DOTS_RULES_LOCK_FD, or None. Locking that shared open file again changes nothing while the launcher holds
+    it; None when the descriptor is not that file or another process holds the lock instead."""
+    raw = os.environ.get(DOTS_RULES_LOCK_FD, "")
+    if not raw.isdigit():
+        return None
+    fd = int(raw)
     try:
+        held, here = os.fstat(fd), os.lstat(path)
+        if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (here.st_dev, here.st_ino):
+            return None
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fd
+
+
+@contextlib.contextmanager
+def dot_rules_lock(base: str) -> Iterator[int]:
+    """Hold <base>/dots.json.lock. A sync's last check of "dot_rules" and its write, a launcher's check and the child
+    it starts, and init's change of dots.json never overlap, so once init returns nothing writes on the old setting.
+    Handed down by the launcher, it is already held. The first wait prints one LOCK_WAIT line on stderr; a wait past
+    one Aside call (ASIDE_TIMEOUT + 30 s) raises OSError."""
+    path = dots_json_lock_path(base)
+    fd = _inherited_lock(path)
+    if fd is not None:
+        yield fd   # the launcher's: it stays open and locked until the launcher lets go
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise OSError(f"{path} is not a regular file of this user")
         deadline = time.monotonic() + ASIDE_TIMEOUT + 30
+        waited = False
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise OSError(f"{path} is held by another dot-rules write") from None
+                    raise OSError(f"{path} is held by another dot-rules run or init") from None
+                if not waited:
+                    waited = True
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it; waiting up to "
+                          f"{ASIDE_TIMEOUT + 30}s", file=sys.stderr, flush=True)
                 time.sleep(0.05)
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -532,11 +572,11 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], d: Dict[st
                            f"shorten the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
     with contextlib.ExitStack() as held:
         try:
-            held.enter_context(dot_rules_lock())
+            held.enter_context(dot_rules_lock(base))
         except OSError as exc:
-            return _dot_action(res, "lock", f"cannot lock the dot-rules folder ({exc})",
-                               f"run `{rerun}` again once {dot_rules_dir()} is a private folder of yours that no other "
-                               "dot-rules run holds")
+            return _dot_action(res, "lock", f"cannot lock dots.json ({exc})",
+                               f"run `{rerun}` again once no other dot-rules run or init holds "
+                               f"{dots_json_lock_path(base)}")
         # The owner may have set the dot off (or linked it as another id that is off) while it was read: decide
         # again from dots.json as it is now, under the lock `init --dot-rules` takes to change it.
         cfg = load_json(os.path.join(base, "dots.json"))
@@ -751,40 +791,55 @@ def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
 def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
                             linked_only: bool = False) -> None:
     """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
-    freshly installed dots.py syncs in a child process, because this process still holds the old rule text. Dots the
-    owner keeps out are decided here, so the child is never asked about them."""
-    cfg = load_json(os.path.join(base, "dots.json")) or {}
-    dots = [x for x in configured(cfg, "dots")
-            if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+    freshly installed dots.py syncs in a child process, because this process still holds the old rule text. This
+    process holds the dots.json lock for the child's whole run, hands it down, and decides under it which dots the
+    owner keeps out: the child, even an older dots.py that knows neither, is never asked about them, and no
+    `init --dot-rules` changes the setting until the child is done."""
+    path = os.path.join(base, "dots.json")
+
+    def linked(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [x for x in configured(cfg, "dots")
+                if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+
+    dots = linked(load_json(path) or {})
     if not dots:
         return
     if updated_script is None:
-        lines = dot_rules_lines(sync_dot_rules(dots, base=base))
-    else:
-        block = dot_rules_block()
-        off = [x for x in dots if dot_rules_off(cfg, x)]
-        lines = dot_rules_lines([{"dot": x["id"], "pin": block["pin"], "sha": block["sha256"], "state": "off"} for x in off])
-        dots = [x for x in dots if x not in off]
-        for line in lines:
+        for line in dot_rules_lines(sync_dot_rules(dots, base=base)):
             print(line, file=stream, flush=True)
+        return
+    rerun = f"run `python3 {shlex.quote(str(updated_script))} dot-rules`"
+    with contextlib.ExitStack() as held:
+        try:
+            lock_fd = held.enter_context(dot_rules_lock(base))
+        except OSError as exc:
+            print(f"DOT_RULES sync after update failed ({_clean_oneline(str(exc))[:160]}); {rerun}", file=stream, flush=True)
+            return
+        cfg = load_json(path) or {}
+        dots = linked(cfg)
+        off = [x for x in dots if dot_rules_off(cfg, x)]
+        block = dot_rules_block()
+        for line in dot_rules_lines([{"dot": x["id"], "pin": block["pin"], "sha": block["sha256"], "state": "off"}
+                                     for x in off]):
+            print(line, file=stream, flush=True)
+        dots = [x for x in dots if x not in off]
         if not dots:
             return
-        lines = []
         args = [sys.executable, str(updated_script), "dot-rules"]
         for x in dots:
             args += ["--dot", x["id"]]
         try:
             p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               stdin=subprocess.DEVNULL, timeout=1800,
-                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
+                               stdin=subprocess.DEVNULL, timeout=1800, pass_fds=(lock_fd,),
+                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0",
+                                        **{DOTS_RULES_LOCK_FD: str(lock_fd)}))
             lines = p.stdout.splitlines()
             if p.returncode not in (0, 1) or not lines:
                 # A traceback also exits 1 but prints no DOT_RULES line; its last line names the error.
                 err = next((ln.strip() for ln in reversed(p.stderr.splitlines()) if ln.strip()), f"exit {p.returncode}")
-                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); "
-                             f"run `python3 {shlex.quote(str(updated_script))} dot-rules`")
+                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); {rerun}")
         except (OSError, subprocess.TimeoutExpired) as exc:
-            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); run `python3 {shlex.quote(str(updated_script))} dot-rules`"]
+            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); {rerun}"]
     for line in lines:
         print(line, file=stream, flush=True)
 
@@ -4125,7 +4180,7 @@ def init(a):
             # Changing "dot_rules" waits for a dot-rules write in progress, which checks the setting again under the
             # same lock: once init returns, no sync writes a dot's instructions on the old setting.
             try:
-                held.enter_context(dot_rules_lock())
+                held.enter_context(dot_rules_lock(base))
             except OSError as exc:
                 die(f"cannot change dot_rules now ({exc}); run the same init again")
         fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
