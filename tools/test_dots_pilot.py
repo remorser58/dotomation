@@ -153,26 +153,33 @@ class DotsPilotTests(unittest.TestCase):
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "kice", "--ops-base", self.ops_base,
                          "--preset", "research-3track"], self.pilot_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
-        doc = run_pilot(["doctor"], self.pilot_dir)
-        self.assertNotIn("dot_rules", doc.stdout)   # no chat link in dots.json: nothing to check
+        doc = run_pilot(["doctor", "--json"], self.pilot_dir)
+        # No chat link in dots.json: nothing to check.
+        self.assertNotIn("dot_rules", [c["check"] for c in json.loads(doc.stdout)["checks"]])
         _write_json(os.path.join(self.ops_base, "dots.json"), {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]})
         env = fake_aside(self.tmp, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "own words"}})
-        doc = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
-        self.assertIn("DOCTOR PASS dot_rules: DOT-A added ", doc.stdout)
+        doc = run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env)
+
+        def dot_rules_check(proc):
+            return [(c["ok"], c["detail"].split()[:2]) for c in json.loads(proc.stdout)["checks"] if c["check"] == "dot_rules"]
+
+        self.assertEqual(dot_rules_check(doc), [(True, ["DOT-A", "added"])])
         self.assertTrue(aside_state(env)["profiles"][PROFILE_A]["text"].startswith("own words\n\n"))
-        again = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
-        self.assertIn("DOCTOR PASS dot_rules: DOT-A unchanged ", again.stdout)
+        again = run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env)
+        self.assertEqual(dot_rules_check(again), [(True, ["DOT-A", "unchanged"])])
+        self.assertEqual(len([c for c in aside_state(env)["calls"] if c[1] == "write"]), 1)
         env["DOTS_ASIDE"] = os.path.join(self.tmp, "no-such-aside")
-        lost = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        lost = run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env)
         self.assertEqual(lost.returncode, 2, lost.stdout)
-        self.assertIn("DOCTOR FAIL dot_rules: DOT-A: ", lost.stdout)
-        # The owner keeps the dot out (dots.json "dot_rules": false): doctor passes and Aside is never called.
+        self.assertEqual([ok for ok, _ in dot_rules_check(lost)], [False])
+        # The owner keeps the dot out (dots.json "dot_rules": false): doctor passes and Aside is never called, not
+        # even to list its profiles.
         _write_json(os.path.join(self.ops_base, "dots.json"),
                     {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False}]})
         os.makedirs(os.path.join(self.tmp, "off"))
         env = fake_aside(os.path.join(self.tmp, "off"), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}})
-        off = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
-        self.assertIn("DOCTOR PASS dot_rules: DOT-A off ", off.stdout)
+        off = run_pilot(["doctor", "--json"], self.pilot_dir, env_extra=env)
+        self.assertEqual(dot_rules_check(off), [(True, ["DOT-A", "off"])])
         self.assertEqual((aside_state(env)["calls"], aside_state(env)["profiles"][PROFILE_A]["text"]), ([], "x"))
 
     def test_doctor_decides_a_dot_set_off_before_the_pinned_dots_py_runs(self):

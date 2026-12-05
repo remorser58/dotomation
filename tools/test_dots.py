@@ -4194,6 +4194,10 @@ with open(path, encoding="utf-8") as fh:
     st = json.load(fh)
 args = sys.argv[1:]
 if args[:2] == ["host", "profiles"]:
+    # Listing profiles is a call too: a dot that must not be touched shows none at all.
+    st["calls"].append(["-", "profiles"])
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
     print(json.dumps({"host": "local", "profiles": [
         {"profileId": pid, "label": pid[:4], "connected": p["connected"]} for pid, p in st["profiles"].items()]}))
     sys.exit(0)
@@ -4472,7 +4476,7 @@ class DotUsageTests(unittest.TestCase):
                                r"\d{4}-\d\d-\d\dT\d\d:\d\dZ\); action: wait for the reset or add credits at "
                                r"https://chatgpt\.com/settings/usage$")
         state = aside_state(self.env)
-        self.assertEqual({op for _, op in state["calls"]}, {"usage"})
+        self.assertEqual({op for _, op in state["calls"]}, {"profiles", "usage"})
         self.assertEqual([p["text"] for p in state["profiles"].values()], ["B", "A"])
         doc = json.loads(self.usage("--json").stdout)["dots"][0]
         self.assertEqual((doc["state"], doc["profile"], doc["credits"]), ("limit", PROFILE_A[:8], 0))

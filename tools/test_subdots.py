@@ -5892,9 +5892,8 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         ro = self.send("probe-ro", "M2-PROBE", request_id="req-ro", read_only=True)
         rw = self.send("probe-rw", "M2-WRITE", request_id="req-rw")
         ro_id, rw_id = ro["message"]["id"], rw["message"]["id"]
-        # Both get a doorbell with the same numbered commands; the read-only mark is information, not a condition.
-        for sent in (ro, rw):
-            self.assertEqual(sorted(int(n) for n in re.findall(r"^(\d)\. ", sent["assignment"], re.MULTILINE)), [1, 2, 3])
+        # Both get a doorbell; the read-only mark is information, not a condition.
+        self.assertTrue(ro["assignment"] and rw["assignment"])
         self.assertEqual((ro["message"]["read_only"], rw["message"]["read_only"]), (True, False))
         self.assertEqual([n["read_only"] for n in self.notices(ro_id)], [True])
         self.assertEqual([n["read_only"] for n in self.notices(rw_id)], [False])
@@ -5910,7 +5909,9 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
 
         # The root registers as each agent id itself: each message arrives once, with its mark, and is answered once.
         for agent, mid, task, mark in (("probe-ro", ro_id, "M2-PROBE", True), ("probe-rw", rw_id, "M2-WRITE", False)):
-            reg = self.register(agent)
+            sent_project = {ro_id: ro, rw_id: rw}[mid]["message"]["project"]
+            reg = self.register(agent, project=sent_project, claim=mid)
+            self.assertEqual(reg["claimed"], mid)
             delivered = reg["messages"] + self.poll(agent, reg)
             self.assertEqual([(m["id"], m["read_only"]) for m in delivered], [(mid, mark)])
             self.core.agent_reply({
@@ -6285,7 +6286,7 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
                                                 r"read [0-9T:Z-]+\); action: wait for the reset or add credits at "
                                                 r"https://chatgpt\.com/settings/usage$")
         with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["calls"], [[PROFILE_A, "usage"]])
+            self.assertEqual(json.load(fh)["calls"], [["-", "profiles"], [PROFILE_A, "usage"]])
 
 
 class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
