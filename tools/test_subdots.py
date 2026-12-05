@@ -5765,6 +5765,72 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         self.assertEqual(self.core.local_brief()["unassigned"], [])
 
+    def test_a_claimed_item_goes_to_one_session_and_is_never_handed_out_again(self):
+        sent = self.send("probe-c", "M2-PROBE", request_id="req-probe-c")
+        mid = sent["message"]["id"]
+        # Step 1 of the doorbell registers with the message's own project.
+        project = sent["message"]["project"]
+        first = self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(first["claimed"], mid)
+        self.assertEqual([m["id"] for m in first["messages"] + self.poll("probe-c", first)], [mid])
+
+        # A second session given the same doorbell is refused and takes nothing.
+        with self.assertRaises(sd.HubError) as taken:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(taken.exception.code, "CLAIM_TAKEN")
+
+        # The claimant's lease runs out before it answers: the item stays its own, with no new notice or doorbell.
+        notices = len(self.notices(mid))
+        self.now += 7200.0
+        self.core.watchdog_tick()
+        self.now += 7200.0
+        self.core.watchdog_tick()
+        self.assertEqual(len(self.notices(mid)), notices)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+        retry = self.send("probe-c", "M2-PROBE", request_id="req-probe-c")
+        self.assertTrue(retry["deduped"])
+        self.assertIsNone(retry["assignment"])
+        with self.assertRaises(sd.HubError) as lapsed:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(lapsed.exception.code, "CLAIM_TAKEN")
+
+        self.core.agent_reply({
+            "agent_id": "probe-c", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "M2-PROBE", "text": "probe done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("probe-c")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(self.delivery_state(mid), "answered")
+        with self.assertRaises(sd.HubError) as answered:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(answered.exception.code, "CLAIM_TAKEN")
+
+    def test_a_provisioned_session_claims_its_item_on_its_own_url(self):
+        # With --require-provision the main session provisions the agent id before step 1, which leaves a live row;
+        # the provisioned session registers on its per-agent URL and still claims the item, exactly once.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"), require_provision=True,
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0})
+        self.addCleanup(core.close)
+        sent = core.local_send({"agent_id": "probe-p", "kind": "task", "task": "M2-PROBE",
+                                "text": "read-only M2-PROBE", "dot": "DOT-A"})
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertTrue(sent["assignment"])
+        core.local_provision_agent({"agent_id": "probe-p", "dot": "DOT-A", "project": project})
+        params = {"agent_id": "probe-p", "dot": "DOT-A", "project": project, "claim": mid}
+        reg = core.agent_register(dict(params), bound_agent_id="probe-p")
+        self.assertEqual(reg["claimed"], mid)
+        with self.assertRaises(sd.HubError) as again:
+            core.agent_register(dict(params), bound_agent_id="probe-p")
+        self.assertEqual(again.exception.code, "CLAIM_TAKEN")
+        core.agent_reply({
+            "agent_id": "probe-p", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "kind": "result", "task": "M2-PROBE", "text": "probe done", "re_id": mid, "ack_ids": [mid],
+        }, bound_agent_id="probe-p")
+        replies = [m for m in core.local_inbox("probe-p")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
     def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
         self.register("owner-a")
         self.register("lapsed-b", lease_ttl_s=1.0)
@@ -5942,6 +6008,10 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         reg = run_step(commands[1])
         self.assertEqual(reg.returncode, 0, reg.stderr)
         self.assertIn(mid, reg.stdout)
+        # A second session given the same doorbell is refused at step 1 and takes nothing.
+        again = run_step(commands[1])
+        self.assertEqual(again.returncode, 2, again.stdout)
+        self.assertIn("CLAIM_TAKEN", again.stderr)
         rep = run_step(commands[3])
         self.assertEqual(rep.returncode, 0, rep.stderr)
 

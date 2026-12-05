@@ -2178,6 +2178,7 @@ _MESSAGE_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("last_assign_notice_at", "REAL"),
     ("last_assign_idle", "INTEGER NOT NULL DEFAULT 0"),
     ("read_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("claimed_epoch", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _MAX_EVENTS_RETENTION = 10000
@@ -2845,6 +2846,12 @@ class HubCore:
             return "lapsed"
         return "live"
 
+    @staticmethod
+    def _claim_held(msg: Dict[str, Any]) -> bool:
+        """True once a session took this item with `agent register --claim`: the item is that session's until it is
+        answered or cancelled, even after its lease lapses, so no doorbell hands it to a second session."""
+        return int(msg.get("claimed_epoch") or 0) > 0
+
     def _assignable_locked(self, conn: sqlite3.Connection, dot: str, exclude: str, now_ts: float) -> List[str]:
         """Idle sessions on this dot that can take main-session work now: a hub session holds them (in wait or
         lease unexpired), they are registered, waiting or done, and no main work is pending for them. A name
@@ -2872,7 +2879,8 @@ class HubCore:
         ][:16]
 
     def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
-        """Main-session work still queued or offered to an agent id no hub session holds, oldest first."""
+        """Main-session work still queued or offered to an agent id no hub session holds and no session claimed,
+        oldest first."""
         ph = ",".join("?" * len(MAIN_WORK_KINDS))
         rows = conn.execute(
             f"SELECT * FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
@@ -2882,6 +2890,8 @@ class HubCore:
         out: List[Dict[str, Any]] = []
         for raw in rows:
             m = dict(raw)
+            if self._claim_held(m):
+                continue
             ag_raw = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (m["agent_id"],)).fetchone()
             ag = dict(ag_raw) if ag_raw is not None else None
             session = self._session_state(ag, now_ts)
@@ -2937,7 +2947,9 @@ class HubCore:
                 "--brief` and hands that brief to the session."
             )
         lines += [
-            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg}` (its output shows {mid} and the task)",
+            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}` (its output "
+            f"shows {mid} and the task; CLAIM_TAKEN means the item is taken: if your own earlier step 1 took it, go "
+            "on with step 2, otherwise stop, it is not yours)",
             f"2. Do the task in {mid}.",
             f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid} --no-wait"
             f"{state_arg} --text \"<the result>\"`",
@@ -4234,6 +4246,12 @@ class HubCore:
             minimum=0.1,
             maximum=3600.0,
         )
+        raw_claim = params.get("claim")
+        claim_id: Optional[str] = None
+        if raw_claim not in (None, ""):
+            if not isinstance(raw_claim, str) or not MSG_ID_RE.fullmatch(raw_claim):
+                raise ValueError(f"claim must be a message id like m-YYYYMMDDTHHMMSSZ-xxxx, got {raw_claim!r}")
+            claim_id = raw_claim
         now_ts = utc_now_ts()
         session_token = secrets.token_hex(24)
         self._remember_secret(session_token)
@@ -4246,6 +4264,35 @@ class HubCore:
         with self.ledger.tx() as conn:
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
             contract = self._get_contract_locked(conn, agent_id)
+            if claim_id is not None:
+                # A doorbell can reach more than one session. The claim lets exactly one take the item: it must be
+                # unanswered, no session may have claimed an open item of the agent id (registering delivers all of
+                # its queued work), and an unbound register must find the agent id unheld. A per-agent URL from
+                # `provision` makes its caller this agent id's session, and provision leaves a live row before that
+                # session's first register, so a bound register skips the unheld check.
+                claimed = conn.execute(
+                    "SELECT delivery_state FROM messages WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
+                    (claim_id, agent_id),
+                ).fetchone()
+                if claimed is None:
+                    raise HubError("INVALID_CLAIM", f"no message {claim_id} for agent {agent_id}", status=404)
+                held_by = conn.execute(
+                    "SELECT id FROM messages WHERE agent_id = ? AND direction = 'to_agent' AND claimed_epoch > 0 "
+                    "AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') LIMIT 1",
+                    (agent_id,),
+                ).fetchone()
+                holder = self._session_state(dict(prev) if prev is not None else None, now_ts)
+                if (
+                    claimed["delivery_state"] not in ("queued", "offered")
+                    or held_by is not None
+                    or (bound_agent_id is None and holder not in UNHELD_SESSIONS)
+                ):
+                    raise HubError(
+                        "CLAIM_TAKEN",
+                        f"{claim_id} is taken: it was answered, another session holds agent {agent_id}, or a session "
+                        "claimed its work; stop, the item is not yours",
+                        status=409,
+                    )
             if prev is None:
                 dot = in_dot or "DOT"
                 project = in_project or "default"
@@ -4329,6 +4376,9 @@ class HubCore:
                     "WHERE agent_id = ? AND direction = 'to_agent' AND delivery_state = 'offered'",
                     (agent_id,),
                 )
+            if claim_id is not None:
+                conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, claim_id))
+                self.ledger.emit_event_locked(conn, agent_id, "message_claimed", {"id": claim_id, "epoch": epoch}, now_ts)
             self.ledger.emit_event_locked(
                 conn,
                 agent_id,
@@ -4376,6 +4426,8 @@ class HubCore:
             out["checkpoint"] = checkpoint
         if contract is not None:
             out["contract"] = contract
+        if claim_id is not None:
+            out["claimed"] = claim_id
         footer = format_steering_footer(
             messages,
             agent_row,
@@ -7437,6 +7489,7 @@ class HubCore:
                 kind in MAIN_WORK_KINDS
                 and session in UNHELD_SESSIONS
                 and msg_row["delivery_state"] in ("queued", "offered")
+                and not self._claim_held(msg_row)
             )
             # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
             # and gets the notice from the watchdog after assign_after_s.
@@ -8170,6 +8223,11 @@ def reverse_mcp_tools() -> List[Dict[str, Any]]:
                     "host": {"type": "string"},
                     "model": {"type": "string"},
                     "lease_ttl_s": {"type": "number"},
+                    "claim": {
+                        "type": "string",
+                        "description": "message id from a [SUBDOTS ASSIGN] doorbell: register only while that item "
+                        "is unanswered and no other session holds or claimed it; otherwise CLAIM_TAKEN",
+                    },
                 },
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -11312,6 +11370,7 @@ def cmd_agent_register(a: argparse.Namespace) -> int:
             "host": a.host or socket.gethostname(),
             "model": a.model,
             "lease_ttl_s": a.lease_ttl,
+            "claim": a.claim,
         },
     )
     save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"])
@@ -14172,6 +14231,9 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--host")
     ar.add_argument("--model", default=None)
     ar.add_argument("--lease-ttl", type=float, default=None)
+    ar.add_argument("--claim", default=None, metavar="MSG_ID",
+                    help="take this main-session item from its doorbell only while it is unanswered and no other "
+                         "session holds the agent id or claimed it; otherwise CLAIM_TAKEN and nothing changes")
 
     arm = ag_sub.add_parser("resume", help="re-attach worker with checkpoint & dead-end capsule")
     add_agent_conn_flags(arm)
