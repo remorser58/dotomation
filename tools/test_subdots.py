@@ -5929,6 +5929,131 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         replies = [m for m in core.local_inbox("can-a")["messages"] if m["re_id"] == second["message"]["id"]]
         self.assertEqual(len(replies), 1)
 
+    def test_a_late_claim_on_a_provisioned_url_does_not_take_work_its_session_already_started(self):
+        # [r2-1a] The provisioned session registers without a claim and starts the item. A delayed step 1 on the same
+        # agent-scoped URL is refused, changes no epoch and hands the item to nobody else; the one result lands.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"), require_provision=True,
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0})
+        self.addCleanup(core.close)
+        sent = core.local_send({"agent_id": "prov-a", "kind": "task", "task": "P-1", "text": "edit file", "dot": "DOT-A"})
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        core.local_provision_agent({"agent_id": "prov-a", "dot": "DOT-A", "project": project})
+        first = core.agent_register({"agent_id": "prov-a", "dot": "DOT-A", "project": project}, bound_agent_id="prov-a")
+        self.assertEqual([m["id"] for m in first["messages"]], [mid])
+        with self.assertRaises(sd.HubError) as late:
+            core.agent_register({"agent_id": "prov-a", "dot": "DOT-A", "project": project, "claim": mid},
+                                bound_agent_id="prov-a")
+        self.assertEqual(late.exception.code, "CLAIM_TAKEN")
+        self.assertEqual(core.local_agent_status("prov-a")["agent"]["epoch"], first["epoch"])
+        core.agent_reply({
+            "agent_id": "prov-a", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "P-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        }, bound_agent_id="prov-a")
+        replies = [m for m in core.local_inbox("prov-a")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_a_registration_without_claim_never_cuts_off_a_session_that_claimed_work(self):
+        # [r2-1b] While a claimed item is open, a registration without the claim and a provision are refused whether
+        # the claimant's lease is live or has run out (step 2 sends no heartbeat): both change nothing, and the
+        # claimant's one result lands.
+        sent = self.send("cl-b", "B-1", request_id="req-cl-b")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("cl-b", project=project, claim=mid, lease_ttl_s=60.0)
+        self.assertEqual([m["id"] for m in first["messages"]], [mid])
+        for advance in (0.0, 120.0):
+            self.now += advance
+            for refused in (
+                lambda: self.register("cl-b", project=project),
+                lambda: self.core.agent_resume({"agent_id": "cl-b", "dot": "DOT-A", "project": project}),
+                lambda: self.core.local_provision_agent({"agent_id": "cl-b", "dot": "DOT-A", "project": project}),
+            ):
+                with self.assertRaises(sd.HubError) as held:
+                    refused()
+                self.assertEqual(held.exception.code, "CLAIM_HELD")
+            self.assertEqual(self.core.local_agent_status("cl-b")["agent"]["epoch"], first["epoch"])
+        self.core.agent_reply({
+            "agent_id": "cl-b", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "B-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("cl-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+        # Answered, the claim no longer holds the agent id.
+        self.now += 120.0
+        self.assertGreater(self.register("cl-b", project=project)["epoch"], first["epoch"])
+
+    def test_the_owners_cancel_releases_a_claim_whose_session_went_away(self):
+        # [r2-1b] The claimant goes away without answering. The main session cancels the item; the next session
+        # registers, never gets the item, and the item ends cancelled. A late reply from the old session is fenced
+        # out, so no result for it lands.
+        sent = self.send("cl-c", "C-1")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("cl-c", project=project, claim=mid, lease_ttl_s=60.0)
+        self.now += 120.0
+        cancel = self.core.local_send({"agent_id": "cl-c", "kind": "cancel", "task": "C-1", "text": "drop C-1"})
+        nxt = self.register("cl-c", project=project)
+        delivered = [m["id"] for m in nxt["messages"] + self.poll("cl-c", nxt)]
+        self.assertNotIn(mid, delivered)
+        self.assertIn(cancel["message"]["id"], delivered)
+        self.assertEqual(self.delivery_state(mid), "cancelled")
+        with self.assertRaises(sd.HubError) as stale:
+            self.core.agent_reply({
+                "agent_id": "cl-c", "epoch": first["epoch"], "session_token": first["session_token"],
+                "kind": "result", "task": "C-1", "text": "late", "re_id": mid, "ack_ids": [mid],
+            })
+        self.assertEqual(stale.exception.code, "STALE_EPOCH")
+        self.assertEqual([m for m in self.core.local_inbox("cl-c")["messages"] if m["re_id"] == mid], [])
+
+    def test_other_work_for_a_claimed_agent_waits_for_the_claim_and_is_then_assigned_once(self):
+        # [r2-1b] A second item for the agent id of an open claim rings no doorbell its claim could not take. Once
+        # the claimant answers and its session ends, the watchdog tells the dot, and the one claimant answers it.
+        first_sent = self.send("cl-d", "D-1")
+        m1, project = first_sent["message"]["id"], first_sent["message"]["project"]
+        first = self.register("cl-d", project=project, claim=m1, lease_ttl_s=60.0)
+        self.now += 120.0
+        second = self.send("cl-d", "D-2")
+        m2 = second["message"]["id"]
+        self.assertIsNone(second["assignment"])
+        self.core.watchdog_tick()
+        self.assertEqual(self.notices(m2), [])
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+
+        self.core.agent_reply({
+            "agent_id": "cl-d", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "D-1", "text": "done", "re_id": m1, "ack_ids": [m1],
+        })
+        self.now += 120.0
+        self.core.watchdog_tick()
+        self.assertEqual([n["notice"] for n in self.notices(m2)], [1])
+        nxt = self.register("cl-d", project=project, claim=m2)
+        self.assertIn(m2, [m["id"] for m in nxt["messages"] + self.poll("cl-d", nxt)])
+        self.core.agent_reply({
+            "agent_id": "cl-d", "epoch": nxt["epoch"], "session_token": nxt["session_token"],
+            "kind": "result", "task": "D-2", "text": "done", "re_id": m2, "ack_ids": [m2],
+        })
+        inbox = self.core.local_inbox("cl-d")["messages"]
+        self.assertEqual([len([m for m in inbox if m["re_id"] == mid]) for mid in (m1, m2)], [1, 1])
+
+    def test_a_phoenix_resume_keeps_the_claimed_item_and_answers_it_once(self):
+        # [r2-1b] A claimant that hands over with checkpoint --ready-for-rollover passes its claimed item to the
+        # session that resumes it; the item is delivered once more there and answered once.
+        sent = self.send("phx-b", "X-1")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("phx-b", project=project, claim=mid)
+        self.core.agent_checkpoint({
+            "agent_id": "phx-b", "epoch": first["epoch"], "session_token": first["session_token"],
+            "task": "X-1", "phase": "half", "next_action": "finish", "ready_for_rollover": True,
+        })
+        resumed = self.core.agent_resume({"agent_id": "phx-b", "dot": "DOT-A", "project": project})
+        self.assertEqual([m["id"] for m in resumed["messages"] + self.poll("phx-b", resumed)], [mid])
+        self.core.agent_reply({
+            "agent_id": "phx-b", "epoch": resumed["epoch"], "session_token": resumed["session_token"],
+            "kind": "result", "task": "X-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("phx-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
     def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
         self.register("owner-a")
         self.register("lapsed-b", lease_ttl_s=1.0)

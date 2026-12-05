@@ -2029,6 +2029,7 @@ CREATE TABLE IF NOT EXISTS agents (
     astra_acked_epoch INTEGER NOT NULL DEFAULT 0,
     astra_acked_sha TEXT NOT NULL DEFAULT '',
     last_activity_at REAL NOT NULL DEFAULT 0.0,
+    provisioned_epoch INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -2164,6 +2165,8 @@ _AGENT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("astra_acked_epoch", "INTEGER NOT NULL DEFAULT 0"),
     ("astra_acked_sha", "TEXT NOT NULL DEFAULT ''"),
     ("last_activity_at", "REAL NOT NULL DEFAULT 0.0"),
+    # The epoch `provision` issued; while the agent's epoch still equals it, no session has registered since.
+    ("provisioned_epoch", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _CONTRACT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
@@ -2859,6 +2862,35 @@ class HubCore:
         answered or cancelled, even after its lease lapses, so no doorbell hands it to a second session."""
         return int(msg.get("claimed_epoch") or 0) > 0
 
+    @staticmethod
+    def _held_claims_locked(conn: sqlite3.Connection, agent_id: str) -> Tuple[List[str], List[str]]:
+        """Open items of this agent id a session claimed with `agent register --claim`, as (held, released).
+        A new epoch would cut that session off and drop its result, so registration and provision refuse it while
+        any is held. Released items have an owner `cancel` sent after them: the owner took them back."""
+        rows = conn.execute(
+            "SELECT id, created_at, rowid FROM messages WHERE agent_id = ? AND direction = 'to_agent' "
+            "AND claimed_epoch > 0 AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (agent_id,),
+        ).fetchall()
+        held: List[str] = []
+        released: List[str] = []
+        for r in rows:
+            later_cancel = conn.execute(
+                "SELECT 1 FROM messages WHERE agent_id = ? AND direction = 'to_agent' AND kind = 'cancel' "
+                "AND delivery_state IN ('queued', 'offered', 'unacked_failed') "
+                "AND (created_at > ? OR (created_at = ? AND rowid > ?)) LIMIT 1",
+                (agent_id, r["created_at"], r["created_at"], r["rowid"]),
+            ).fetchone()
+            (released if later_cancel is not None else held).append(str(r["id"]))
+        return held, released
+
+    def _release_claims_locked(self, conn: sqlite3.Connection, agent_id: str, released: Sequence[str], now_ts: float) -> None:
+        """Mark claimed items the owner cancelled as cancelled, now that a new epoch cuts off their claimant."""
+        for mid in released:
+            conn.execute("UPDATE messages SET delivery_state = 'cancelled' WHERE id = ?", (mid,))
+            self.ledger.emit_event_locked(conn, agent_id, "claim_cancelled", {"id": mid}, now_ts)
+
     def _assignable_locked(self, conn: sqlite3.Connection, dot: str, exclude: str, now_ts: float) -> List[str]:
         """Idle sessions on this dot that can take main-session work now: a hub session holds them (in wait or
         lease unexpired), they are registered, waiting or done, and no main work is pending for them. A name
@@ -2887,7 +2919,8 @@ class HubCore:
 
     def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
         """Main-session work still queued or offered to an agent id no hub session holds and no session claimed,
-        oldest first."""
+        oldest first. Work for an agent id with a claimed item still open waits: the claimant is that agent id's one
+        session until the item is answered or cancelled, and a claim for other work would be refused meanwhile."""
         ph = ",".join("?" * len(MAIN_WORK_KINDS))
         rows = conn.execute(
             f"SELECT * FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
@@ -2895,9 +2928,14 @@ class HubCore:
             (*MAIN_WORK_KINDS, 256),
         ).fetchall()
         out: List[Dict[str, Any]] = []
+        claim_open: Dict[str, bool] = {}
         for raw in rows:
             m = dict(raw)
             if self._claim_held(m):
+                continue
+            if m["agent_id"] not in claim_open:
+                claim_open[m["agent_id"]] = bool(self._held_claims_locked(conn, m["agent_id"])[0])
+            if claim_open[m["agent_id"]]:
                 continue
             ag_raw = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (m["agent_id"],)).fetchone()
             ag = dict(ag_raw) if ag_raw is not None else None
@@ -2963,9 +3001,9 @@ class HubCore:
         contract = self._get_contract_locked(self.ledger._conn, agent)
         sha_arg = " --ack-profile" if self._astra_ack_required(contract) else ""
         lines += [
-            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}` (its output "
-            f"shows {mid} and the task; CLAIM_TAKEN means the item is taken: if your own earlier step 1 took it, go "
-            "on with step 2, otherwise stop, it is not yours)",
+            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}`, once (its "
+            f"output shows {mid} and the task; CLAIM_TAKEN means another session took it or it was answered: stop, it "
+            "is not yours)",
             f"2. Do the task in {mid}.",
             f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid}{rb_arg}{sha_arg} "
             f"--no-wait{state_arg} --text \"<the result>\"`",
@@ -4129,14 +4167,25 @@ class HubCore:
 
         with self.ledger.tx() as conn:
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            # A claimed item still open makes its claimant this agent id's one session: a new epoch would cut it off
+            # and drop its result. The owner's cancel releases the claim (see _held_claims_locked).
+            held, released = self._held_claims_locked(conn, agent_id)
+            if held:
+                raise HubError(
+                    "CLAIM_HELD",
+                    f"agent {agent_id} has work a session claimed ({', '.join(held)}); provisioning now would cut that "
+                    "session off and drop its result. Let it answer, or cancel the work from the main session first",
+                    status=409,
+                    extra={"claimed": held},
+                )
             if prev is None:
                 if conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] >= 256:
                     raise HubError("TOO_MANY_AGENTS", "maximum agent limit (256) reached", status=429)
                 epoch = 1
                 conn.execute(
                     "INSERT INTO agents(agent_id, dot, project, role, host, model, epoch, session_token, "
-                    "agent_token, state, lease_ttl_s, last_seen_at, lease_expires_at, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?)",
+                    "agent_token, state, lease_ttl_s, last_seen_at, lease_expires_at, created_at, updated_at, "
+                    "provisioned_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?, ?)",
                     (
                         agent_id,
                         dot,
@@ -4152,12 +4201,13 @@ class HubCore:
                         now_ts + lease_ttl_s,
                         now_ts,
                         now_ts,
+                        epoch,
                     ),
                 )
             else:
                 epoch = int(prev["epoch"]) + 1
                 conn.execute(
-                    "UPDATE agents SET dot = ?, project = ?, role = ?, host = ?, model = ?, epoch = ?, "
+                    "UPDATE agents SET dot = ?, project = ?, role = ?, host = ?, model = ?, epoch = ?, provisioned_epoch = ?, "
                     "session_token = ?, agent_token = ?, "
                     "state = CASE WHEN state IN ('paused', 'spinning') THEN state ELSE 'registered' END, "
                     "lease_ttl_s = ?, last_seen_at = ?, lease_expires_at = ?, active_poll_count = 0, "
@@ -4169,6 +4219,7 @@ class HubCore:
                         role,
                         host,
                         model,
+                        epoch,
                         epoch,
                         session_token,
                         agent_token,
@@ -4188,6 +4239,7 @@ class HubCore:
                     "WHERE agent_id = ? AND direction = 'to_agent' AND delivery_state = 'offered'",
                     (agent_id,),
                 )
+            self._release_claims_locked(conn, agent_id, released, now_ts)
             self.ledger.emit_event_locked(
                 conn,
                 agent_id,
@@ -4281,35 +4333,56 @@ class HubCore:
         with self.ledger.tx() as conn:
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
             contract = self._get_contract_locked(conn, agent_id)
+            # A claimed item still open makes its claimant this agent id's one session until the item is answered or
+            # cancelled. Step 2 sends no heartbeat, so the claimant's lease runs out mid-task as a rule, and a new
+            # epoch would still cut it off and drop its result. So no registration opens one then, except the Phoenix
+            # successor the claimant handed over to with checkpoint --ready-for-rollover. The owner's cancel releases
+            # the claim (see _held_claims_locked).
+            held, released = self._held_claims_locked(conn, agent_id)
+            phoenix = is_resume and prev is not None and prev["state"] == "rollover_ready"
             if claim_id is not None:
-                # A doorbell can reach more than one session. The claim lets exactly one take the item: it must be
-                # unanswered, no session may have claimed an open item of the agent id (registering delivers all of
-                # its queued work), and an unbound register must find the agent id unheld. A per-agent URL from
-                # `provision` makes its caller this agent id's session, and provision leaves a live row before that
-                # session's first register, so a bound register skips the unheld check.
+                # A doorbell can reach more than one session; the claim lets exactly one take the item. The item must
+                # be unanswered and unclaimed, no claim may be open on the agent id (registering delivers all of its
+                # queued work), and no session may hold the agent id. The one exception is the first register on a
+                # per-agent URL after `provision`, which leaves a live row before its session's first register; a
+                # later claim on that URL meets the session that registered there.
                 claimed = conn.execute(
-                    "SELECT delivery_state FROM messages WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
+                    "SELECT delivery_state, claimed_epoch FROM messages "
+                    "WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
                     (claim_id, agent_id),
                 ).fetchone()
                 if claimed is None:
                     raise HubError("INVALID_CLAIM", f"no message {claim_id} for agent {agent_id}", status=404)
-                held_by = conn.execute(
-                    "SELECT id FROM messages WHERE agent_id = ? AND direction = 'to_agent' AND claimed_epoch > 0 "
-                    "AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') LIMIT 1",
-                    (agent_id,),
-                ).fetchone()
-                holder = self._session_state(dict(prev) if prev is not None else None, now_ts)
-                if (
-                    claimed["delivery_state"] not in ("queued", "offered")
-                    or held_by is not None
-                    or (bound_agent_id is None and holder not in UNHELD_SESSIONS)
-                ):
+                if claimed["delivery_state"] not in ("queued", "offered"):
+                    raise HubError(
+                        "CLAIM_TAKEN", f"{claim_id} was already answered or cancelled; stop, it is not yours", status=409
+                    )
+                if self._claim_held(dict(claimed)) or held:
                     raise HubError(
                         "CLAIM_TAKEN",
-                        f"{claim_id} is taken: it was answered, another session holds agent {agent_id}, or a session "
-                        "claimed its work; stop, the item is not yours",
+                        f"{claim_id} is taken: a session claimed work of agent {agent_id}; stop, it is not yours",
                         status=409,
                     )
+                first_on_provisioned_url = (
+                    bound_agent_id is not None
+                    and prev is not None
+                    and int(prev["epoch"]) == int(prev["provisioned_epoch"] or 0)
+                )
+                holder = self._session_state(dict(prev) if prev is not None else None, now_ts)
+                if holder not in UNHELD_SESSIONS and not first_on_provisioned_url:
+                    raise HubError(
+                        "CLAIM_TAKEN",
+                        f"{claim_id} is taken: another session holds agent {agent_id}; stop, it is not yours",
+                        status=409,
+                    )
+            elif held and not phoenix:
+                raise HubError(
+                    "CLAIM_HELD",
+                    f"agent {agent_id} has work a session claimed ({', '.join(held)}); a new session now would cut "
+                    "that session off and drop its result. Let it answer, or cancel the work from the main session",
+                    status=409,
+                    extra={"claimed": held},
+                )
             if prev is None:
                 dot = in_dot or "DOT"
                 project = in_project or "default"
@@ -4393,6 +4466,11 @@ class HubCore:
                     "WHERE agent_id = ? AND direction = 'to_agent' AND delivery_state = 'offered'",
                     (agent_id,),
                 )
+            # Here an open claim means the Phoenix handover: the claim passes to this session.
+            for held_id in held:
+                conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, held_id))
+                self.ledger.emit_event_locked(conn, agent_id, "claim_moved", {"id": held_id, "epoch": epoch}, now_ts)
+            self._release_claims_locked(conn, agent_id, released, now_ts)
             if claim_id is not None:
                 conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, claim_id))
                 self.ledger.emit_event_locked(conn, agent_id, "message_claimed", {"id": claim_id, "epoch": epoch}, now_ts)
@@ -7509,6 +7587,8 @@ class HubCore:
                 and session in UNHELD_SESSIONS
                 and msg_row["delivery_state"] in ("queued", "offered")
                 and not self._claim_held(msg_row)
+                # An open claim makes its claimant the agent id's one session (see _held_claims_locked).
+                and not self._held_claims_locked(conn, agent_id)[0]
             )
             # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
             # and gets the notice from the watchdog after assign_after_s.
@@ -8246,8 +8326,10 @@ def reverse_mcp_tools() -> List[Dict[str, Any]]:
                     "lease_ttl_s": {"type": "number"},
                     "claim": {
                         "type": "string",
-                        "description": "message id from a [SUBDOTS ASSIGN] doorbell: register only while that item "
-                        "is unanswered and no other session holds or claimed it; otherwise CLAIM_TAKEN",
+                        "description": "message id from a [SUBDOTS ASSIGN] doorbell, run once: register only while "
+                        "that item is unanswered and unclaimed and no other session holds the agent id; otherwise "
+                        "CLAIM_TAKEN (stop, it is not yours). Without claim, a register while a session's claimed item "
+                        "is open is refused with CLAIM_HELD",
                     },
                 },
             },
@@ -14299,8 +14381,9 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--model", default=None)
     ar.add_argument("--lease-ttl", type=float, default=None)
     ar.add_argument("--claim", default=None, metavar="MSG_ID",
-                    help="take this main-session item from its doorbell only while it is unanswered and no other "
-                         "session holds the agent id or claimed it; otherwise CLAIM_TAKEN and nothing changes")
+                    help="take this main-session item from its doorbell, once, only while it is unanswered and "
+                         "unclaimed and no other session holds the agent id; otherwise CLAIM_TAKEN (stop, it is not "
+                         "yours) and nothing changes")
 
     arm = ag_sub.add_parser("resume", help="re-attach worker with checkpoint & dead-end capsule")
     add_agent_conn_flags(arm)
