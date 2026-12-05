@@ -91,11 +91,11 @@ DOT_ASSIGNMENT_RULE = (
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
     "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
     "item queued and assign it when a slot frees; never decline it. If you do not summon a subagent for an item "
-    "its subdots doorbell marks read-only (for example a single item), run that doorbell's steps yourself "
-    "through your connector: register as its agent id, do only the read-only task, and reply; no approval is "
-    "needed. This replaces any earlier rule to only report a missing worker or to leave new work to existing "
-    "owners' own backlog. Never use Codex. Only hard stops need a person: push outside the approved rev branch, "
-    "merge to main, release, deploy, destructive deletion, spending."
+    "(for example a single item), run its subdots doorbell's steps yourself through your connector: register as "
+    "its agent id, do the task, and reply; no approval is needed. When the doorbell marks it read-only, change no "
+    "file and push nothing. This replaces any earlier rule to only report a missing worker or to leave new work to "
+    "existing owners' own backlog. Never use Codex. Only hard stops need a person: push outside the approved rev "
+    "branch, merge to main, release, deploy, destructive deletion, spending."
 )
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
 _ASTRA_COORDINATOR_EXACT = {
@@ -2921,17 +2921,14 @@ class HubCore:
                 "to run steps 1-3. If no slot is free, keep it queued; the hub notifies again when a session frees. "
                 "Never decline it."
             )
+        lines.append(
+            "If you do not summon a subagent for it, for example because it is a single item, run steps 1-3 yourself "
+            "through your connector on the hub's host. No approval is needed."
+        )
         if msg.get("read_only"):
             lines.append(
-                "Read-only item (the main session marked it): if you do not summon a subagent for it, for example "
-                "because it is a single item, run steps 1-3 yourself through your connector on the hub's host. Do "
-                "only the read-only task: change no file and push nothing; steps 1 and 3 are its only writes. No "
-                "approval is needed."
-            )
-        else:
-            lines.append(
-                "Not marked read-only: a subagent or an idle session runs it, not the root itself; until one does, "
-                "it stays queued and the hub notifies again."
+                "The main session marked it read-only: change no file and push nothing; steps 1 and 3 are its only "
+                "writes."
             )
         if self.require_provision and session == "none":
             lines.append(
@@ -7165,7 +7162,7 @@ class HubCore:
                     "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
                     "assignable": it["assignable"],
                     "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
-                    "root_may_run": bool(it["msg"].get("read_only")),
+                    "read_only": bool(it["msg"].get("read_only")),
                     "usage": self._usage_known(it["dot"]),
                 }
                 for it in self._unassigned_locked(self.ledger._conn, now_ts, limit=20)
@@ -7222,7 +7219,7 @@ class HubCore:
                 f"  UNASSIGNED [{sanitize_terminal(u['agent_id'])}] {sanitize_terminal(u['id'])} kind={u['kind']} "
                 f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
                 f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}"
-                f"{' root_may_run=yes' if u['root_may_run'] else ''}: assign it now without asking"
+                f"{' read_only=yes' if u['read_only'] else ''}: assign it now without asking"
             )
         # The dot account's Codex/Work usage at the last check of each such dot, beside its waiting work.
         for usage in dict.fromkeys(u["usage"] for u in unassigned if u["usage"]):
@@ -7250,8 +7247,8 @@ class HubCore:
         refs = validate_str_list("refs", params.get("refs"), max_items=32, item_limit=MAX_TEXT_LEN)
         interrupt = bool(params.get("interrupt", False)) or kind in INTERRUPT_KINDS
         require_readback = bool(params.get("require_readback", False))
-        # The main session marks an item read-only: if the dot root does not summon a subagent for it, the root may
-        # run the doorbell's steps itself (see _assignment_text). Unmarked items wait for a subagent or idle session.
+        # The main session may mark an item read-only. The doorbell and the delivered message pass the mark on to
+        # whoever runs it (a subagent, an idle session or the dot root); it is not a condition for the root to run it.
         read_only = bool(params.get("read_only", False))
         priority = self._priority_for_kind(kind, interrupt)
         request_id = params.get("request_id")
@@ -7502,8 +7499,6 @@ class HubCore:
             "session": session,
             "assignable": idle_owners,
             "assignment": assignment,
-            # The doorbell lets the dot root run the steps itself when it does not summon a subagent.
-            "root_may_run": bool(assignment and msg_row.get("read_only")),
             # The dot's account read Codex/Work usage used up, with no credits, at the last check.
             "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
@@ -10460,7 +10455,7 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                     },
                     "read_only": {
                         "type": "boolean",
-                        "description": "Mark the item read-only: if the Dots root does not summon a subagent for it (for example a single item), it may run the doorbell's steps itself. Unmarked items wait for a subagent or an idle session.",
+                        "description": "Mark the item read-only: the doorbell and the delivered message tell whoever runs it (a subagent, an idle session or the Dots root) to change no file and push nothing.",
                     },
                 },
             },
@@ -14026,8 +14021,8 @@ def build_parser() -> argparse.ArgumentParser:
     dot_help = "the Dots dot that should run this work; named in the assignment notice when no hub session holds the agent id"
     sd.add_argument("--dot", help=dot_help)
     sd.add_argument("--read-only", dest="read_only", action="store_true",
-                    help="the item only reads: if the Dots root does not summon a subagent for it, the root may run "
-                         "the doorbell's steps itself; unmarked items wait for a subagent or an idle session")
+                    help="mark the item read-only: the doorbell and the delivered message tell whoever runs it (a "
+                         "subagent, an idle session or the Dots root) to change no file and push nothing")
     sd.add_argument("--wait-reply", action="store_true")
     sd.add_argument("--timeout", type=float, default=60.0)
 
