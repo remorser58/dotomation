@@ -3223,6 +3223,10 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
             st = core.local_agent_status("leg-w")
             self.assertEqual(len(st["recent_messages"]), 1)
             self.assertEqual(st["recent_messages"][0]["require_readback"], 0)
+            # A message queued before the read-only mark existed reads as unmarked.
+            self.assertEqual(
+                core.ledger._conn.execute("SELECT read_only FROM messages WHERE agent_id = 'leg-w'").fetchall()[0][0], 0
+            )
             c_get = core.local_contract_get("leg-w")
             self.assertIsNone(c_get["contract"])
             # Also verify post-migration writes work (register + step + contract).
@@ -5712,10 +5716,12 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         )
         self.addCleanup(self.core.close)
 
-    def send(self, agent, task, request_id=None):
+    def send(self, agent, task, request_id=None, read_only=False):
         params = {"agent_id": agent, "kind": "task", "task": task, "text": f"read-only {task}", "dot": "DOT-A"}
         if request_id:
             params["request_id"] = request_id
+        if read_only:
+            params["read_only"] = True
         return self.core.local_send(params)
 
     def register(self, agent, dot="DOT-A", **extra):
@@ -5816,6 +5822,40 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         self.assertEqual(len(self.notices(mid)), 4)
         self.assertEqual(self.delivery_state(mid), "queued")
 
+    def test_the_root_runs_a_marked_or_unmarked_single_item_from_its_doorbell_and_the_mark_travels_with_it(self):
+        ro = self.send("probe-ro", "M2-PROBE", request_id="req-ro", read_only=True)
+        rw = self.send("probe-rw", "M2-WRITE", request_id="req-rw")
+        ro_id, rw_id = ro["message"]["id"], rw["message"]["id"]
+        # Both get a doorbell with the same numbered commands; the read-only mark is information, not a condition.
+        for sent in (ro, rw):
+            self.assertEqual(sorted(int(n) for n in re.findall(r"^(\d)\. ", sent["assignment"], re.MULTILINE)), [1, 2, 3])
+        self.assertEqual((ro["message"]["read_only"], rw["message"]["read_only"]), (True, False))
+        self.assertEqual([n["read_only"] for n in self.notices(ro_id)], [True])
+        self.assertEqual([n["read_only"] for n in self.notices(rw_id)], [False])
+        brief = {u["id"]: u["read_only"] for u in self.core.local_brief()["unassigned"]}
+        self.assertEqual(brief, {ro_id: True, rw_id: False})
+
+        # The mark is part of the request: the same request_id with it is a retry, without it a conflict.
+        retry = self.send("probe-ro", "M2-PROBE", request_id="req-ro", read_only=True)
+        self.assertEqual((retry["deduped"], retry["message"]["id"]), (True, ro_id))
+        with self.assertRaises(sd.HubError) as conflict:
+            self.send("probe-ro", "M2-PROBE", request_id="req-ro")
+        self.assertEqual(conflict.exception.code, "REQUEST_ID_CONFLICT")
+
+        # The root registers as each agent id itself: each message arrives once, with its mark, and is answered once.
+        for agent, mid, task, mark in (("probe-ro", ro_id, "M2-PROBE", True), ("probe-rw", rw_id, "M2-WRITE", False)):
+            reg = self.register(agent)
+            delivered = reg["messages"] + self.poll(agent, reg)
+            self.assertEqual([(m["id"], m["read_only"]) for m in delivered], [(mid, mark)])
+            self.core.agent_reply({
+                "agent_id": agent, "epoch": reg["epoch"], "session_token": reg["session_token"],
+                "kind": "result", "task": task, "text": "done", "re_id": mid, "ack_ids": [mid],
+            })
+            self.assertEqual(self.poll(agent, reg), [])
+            replies = [m for m in self.core.local_inbox(agent)["messages"] if m["re_id"] == mid]
+            self.assertEqual(len(replies), 1)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+
 
 class TestHubStartUnderLoad(unittest.TestCase):
     """`hub start` on a loaded host: a hub that is alive but slow to answer is waited for, not killed at a fixed
@@ -5911,6 +5951,28 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
+    def test_the_read_only_mark_reaches_the_hub_from_the_cli_and_from_mcp(self):
+        self.start_hub()
+        cli = cli_run(["send", "probe-cli", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                       "--read-only", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertTrue(json.loads(cli.stdout)["message"]["read_only"])
+        req = json.dumps({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "subdots_send", "arguments": {
+                "agent_id": "probe-mcp", "kind": "task", "task": "M2 PROBE", "text": "read-only probe",
+                "dot": "DOT-A", "read_only": True,
+            }},
+        }) + "\n"
+        mcp = cli_run(["mcp-stdio", "--state-dir", self.state_dir], self.state_dir, stdin_text=req)
+        self.assertEqual(mcp.returncode, 0, mcp.stderr)
+        by_id = {r["id"]: r for r in (json.loads(line) for line in mcp.stdout.splitlines() if line.strip())}
+        sent = json.loads(by_id[7]["result"]["content"][-1]["text"])
+        self.assertTrue(sent["message"]["read_only"])
+        brief = json.loads(cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual(sorted((u["agent_id"], u["read_only"]) for u in brief["unassigned"]),
+                         [("probe-cli", True), ("probe-mcp", True)])
 
 
 class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):

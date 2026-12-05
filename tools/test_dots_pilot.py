@@ -166,6 +166,14 @@ class DotsPilotTests(unittest.TestCase):
         lost = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
         self.assertEqual(lost.returncode, 2, lost.stdout)
         self.assertIn("DOCTOR FAIL dot_rules: DOT-A: ", lost.stdout)
+        # The owner keeps the dot out (dots.json "dot_rules": false): doctor passes and Aside is never called.
+        _write_json(os.path.join(self.ops_base, "dots.json"),
+                    {"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False}]})
+        os.makedirs(os.path.join(self.tmp, "off"))
+        env = fake_aside(os.path.join(self.tmp, "off"), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "x"}})
+        off = run_pilot(["doctor"], self.pilot_dir, env_extra=env)
+        self.assertIn("DOCTOR PASS dot_rules: DOT-A off ", off.stdout)
+        self.assertEqual((aside_state(env)["calls"], aside_state(env)["profiles"][PROFILE_A]["text"]), ([], "x"))
 
     def test_nonce_sentinel_rejects_forgery_and_once_dispatches_with_cooldown(self):
         chat_log = os.path.join(self.tmp, "chat.log")

@@ -89,10 +89,13 @@ DOT_ASSIGNMENT_RULE = (
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
     "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
-    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
-    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
-    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
-    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "A borrowed owner does not claim, complete or block its own loop items for it. If you neither give a Hub item "
+    "to an idle owner nor summon a subagent for it (for example a single item, or no free slot), run its subdots "
+    "doorbell's steps yourself through your connector: register as its agent id, do the task, and reply; no "
+    "approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
+    "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
+    "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
     "deletion, spending."
 )
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -2044,6 +2047,7 @@ CREATE TABLE IF NOT EXISTS messages (
     assign_notices INTEGER NOT NULL DEFAULT 0,
     last_assign_notice_at REAL,
     last_assign_idle INTEGER NOT NULL DEFAULT 0,
+    read_only INTEGER NOT NULL DEFAULT 0,
     re_id TEXT,
     text TEXT NOT NULL,
     refs_json TEXT NOT NULL DEFAULT '[]',
@@ -2173,6 +2177,7 @@ _MESSAGE_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("assign_notices", "INTEGER NOT NULL DEFAULT 0"),
     ("last_assign_notice_at", "REAL"),
     ("last_assign_idle", "INTEGER NOT NULL DEFAULT 0"),
+    ("read_only", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _MAX_EVENTS_RETENTION = 10000
@@ -2823,6 +2828,7 @@ class HubCore:
             out["refs"] = []
         out["interrupt"] = bool(out.get("interrupt"))
         out["require_readback"] = bool(out.get("require_readback"))
+        out["read_only"] = bool(out.get("read_only"))
         return out
 
     def _session_state(self, row: Optional[Dict[str, Any]], now_ts: float) -> str:
@@ -2913,8 +2919,17 @@ class HubCore:
             lines.append(
                 f"No idle hub session on {dot or 'this dot'} (a roster name no hub session holds is not idle): summon "
                 "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
-                "to run steps 1-3. If no slot is free, keep it queued; the hub notifies again when a session frees. "
-                "Never decline it."
+                "to run steps 1-3. Never decline it."
+            )
+        lines.append(
+            "If you neither give it to an idle session nor summon a subagent for it, for example because it is a "
+            "single item or no slot is free, run steps 1-3 yourself through your connector on the hub's host. No "
+            "approval is needed. Until step 1 runs, the hub keeps it queued and notifies again."
+        )
+        if msg.get("read_only"):
+            lines.append(
+                "The main session marked it read-only: change no file and push nothing; steps 1 and 3 are its only "
+                "writes."
             )
         if self.require_provision and session == "none":
             lines.append(
@@ -2989,7 +3004,7 @@ class HubCore:
                 m["agent_id"],
                 "work_unassigned",
                 {"id": m["id"], "kind": m["kind"], "task": m["task"], "dot": item["dot"], "session": session,
-                 "notice": n + 1, "assignable": idle},
+                 "notice": n + 1, "assignable": idle, "read_only": bool(m.get("read_only"))},
                 now_ts,
             )
             emitted = True
@@ -3203,14 +3218,15 @@ class HubCore:
         created_at_iso: str,
         require_readback: int = 0,
         dot: str = "",
+        read_only: bool = False,
     ) -> str:
         for attempt in range(8):
             mid = new_msg_id()
             try:
                 conn.execute(
                     "INSERT INTO messages(id, request_id, payload_hash, direction, agent_id, project, task, kind, "
-                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot, "
+                    "read_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         request_id,
@@ -3230,6 +3246,7 @@ class HubCore:
                         created_at,
                         created_at_iso,
                         dot,
+                        1 if read_only else 0,
                     ),
                 )
                 return mid
@@ -7146,6 +7163,7 @@ class HubCore:
                     "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
                     "assignable": it["assignable"],
                     "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
+                    "read_only": bool(it["msg"].get("read_only")),
                     "usage": self._usage_known(it["dot"]),
                 }
                 for it in self._unassigned_locked(self.ledger._conn, now_ts, limit=20)
@@ -7201,7 +7219,8 @@ class HubCore:
             lines.append(
                 f"  UNASSIGNED [{sanitize_terminal(u['agent_id'])}] {sanitize_terminal(u['id'])} kind={u['kind']} "
                 f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
-                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}: assign it now without asking"
+                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}"
+                f"{' read_only=yes' if u['read_only'] else ''}: assign it now without asking"
             )
         # The dot account's Codex/Work usage at the last check of each such dot, beside its waiting work.
         for usage in dict.fromkeys(u["usage"] for u in unassigned if u["usage"]):
@@ -7229,6 +7248,9 @@ class HubCore:
         refs = validate_str_list("refs", params.get("refs"), max_items=32, item_limit=MAX_TEXT_LEN)
         interrupt = bool(params.get("interrupt", False)) or kind in INTERRUPT_KINDS
         require_readback = bool(params.get("require_readback", False))
+        # The main session may mark an item read-only. The doorbell and the delivered message pass the mark on to
+        # whoever runs it (a subagent, an idle session or the dot root); it is not a condition for the root to run it.
+        read_only = bool(params.get("read_only", False))
         priority = self._priority_for_kind(kind, interrupt)
         request_id = params.get("request_id")
         if request_id is not None:
@@ -7266,6 +7288,8 @@ class HubCore:
             sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
             if in_dot:
                 sig_parts.append(in_dot)
+            if read_only:
+                sig_parts.append({"read_only": True})
             payload_sig = hash_payload(sig_parts)
 
             if request_id is not None:
@@ -7300,6 +7324,7 @@ class HubCore:
                     created_at_iso=ts_iso,
                     require_readback=1 if require_readback else 0,
                     dot=dot,
+                    read_only=read_only,
                 )
                 if wake_agent_row is not None:
                     ag = wake_agent_row
@@ -7427,7 +7452,7 @@ class HubCore:
                     agent_id,
                     "work_unassigned",
                     {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
-                     "notice": 1, "assignable": idle_owners},
+                     "notice": 1, "assignable": idle_owners, "read_only": bool(msg_row.get("read_only"))},
                     now_ts,
                 )
             assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
@@ -10429,6 +10454,10 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work.",
                     },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": "Mark the item read-only: the doorbell and the delivered message tell whoever runs it (a subagent, an idle session or the Dots root) to change no file and push nothing.",
+                    },
                 },
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -12167,6 +12196,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             "require_readback": bool(getattr(a, "require_readback", False)),
             "request_id": a.request_id,
             "dot": getattr(a, "dot", None),
+            "read_only": bool(getattr(a, "read_only", False)),
         },
     )
     msg = res["message"]
@@ -13991,6 +14021,9 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--request-id", help=request_id_help)
     dot_help = "the Dots dot that should run this work; named in the assignment notice when no hub session holds the agent id"
     sd.add_argument("--dot", help=dot_help)
+    sd.add_argument("--read-only", dest="read_only", action="store_true",
+                    help="mark the item read-only: the doorbell and the delivered message tell whoever runs it (a "
+                         "subagent, an idle session or the Dots root) to change no file and push nothing")
     sd.add_argument("--wait-reply", action="store_true")
     sd.add_argument("--timeout", type=float, default=60.0)
 
