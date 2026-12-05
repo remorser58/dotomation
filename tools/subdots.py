@@ -8138,16 +8138,18 @@ def format_piggyback_blocks(messages: Sequence[Dict[str, Any]]) -> str:
         parts.append(
             "AUTHORITY: OWNER-DELEGATED LOCAL SESSION (authenticated Hub) — execute directly; "
             "implied reversible local edits/tests/builds/rev-commits are pre-authorized unless hitting "
-            "a hard stop (remote push/PR, destructive wipe, prod deploy, spending, Codex, or contract forbids)."
+            "a hard stop (remote push/PR, destructive wipe, prod deploy, spending, Codex, or contract forbids) "
+            "or the message is marked [READ-ONLY] (then change no file and push nothing for it)."
         )
         for m in steering:
             retry_tag = f" (re-offer #{m['offer_count']})" if m.get("offer_count", 1) > 1 else ""
             intr_tag = " [INTERRUPT]" if m.get("interrupt") else ""
             rb_tag = " [READBACK REQUIRED]" if m.get("require_readback") else ""
+            ro_tag = " [READ-ONLY]" if m.get("read_only") else ""
             re_tag = f" re={sanitize_terminal(m['re_id'])}" if m.get("re_id") else ""
             refs = f" refs={sanitize_terminal(','.join(m['refs']))}" if m.get("refs") else ""
             parts.append(
-                f"• [{sanitize_terminal(m['id'])}] kind={sanitize_terminal(m['kind'])}{intr_tag}{rb_tag}{retry_tag} "
+                f"• [{sanitize_terminal(m['id'])}] kind={sanitize_terminal(m['kind'])}{intr_tag}{rb_tag}{ro_tag}{retry_tag} "
                 f"project={sanitize_terminal(m['project'])} task={sanitize_terminal(m['task'])}{re_tag}{refs}\n"
                 f"  {sanitize_terminal(m['text'])}"
             )
