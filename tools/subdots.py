@@ -2949,13 +2949,21 @@ class HubCore:
                 f"Before step 1 the main session runs `{cli} provision {agent}{dot_arg} --project {project}{state_arg} "
                 "--brief` and hands that brief to the session."
             )
+        # Step 3 carries what the hub's gates ask of that reply, so it lands as written: a readback when the message
+        # needs one, and the profile sha when an Astra ack is required (callers hold the ledger lock).
+        rb_arg = " --readback \"<one line: what you did>\"" if msg.get("require_readback") else ""
+        contract = self._get_contract_locked(self.ledger._conn, agent)
+        sha_arg = ""
+        if self._astra_ack_required(contract):
+            ag_raw = self.ledger._conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent,)).fetchone()
+            sha_arg = f" --profile-sha {self._agent_astra_bundle(dict(ag_raw) if ag_raw else None, contract)['sha256']}"
         lines += [
             f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}` (its output "
             f"shows {mid} and the task; CLAIM_TAKEN means the item is taken: if your own earlier step 1 took it, go "
             "on with step 2, otherwise stop, it is not yours)",
             f"2. Do the task in {mid}.",
-            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid} --no-wait"
-            f"{state_arg} --text \"<the result>\"`",
+            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid}{rb_arg}{sha_arg} "
+            f"--no-wait{state_arg} --text \"<the result>\"`",
             "Only hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, "
             "destructive deletion, spending.",
         ]

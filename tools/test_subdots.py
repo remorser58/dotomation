@@ -6064,6 +6064,32 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
 
+    def test_the_numbered_commands_pass_the_astra_ack_and_readback_gates(self):
+        self.start_hub(["--require-astra-ack"])
+        sent = cli_run(["send", "probe-gate", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                        "--require-readback", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        res = json.loads(sent.stdout)
+        mid = res["message"]["id"]
+        commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        fill = {"<the result>": "probe done", "<one line: what you did>": "read the probe, changed nothing"}
+
+        def run_step(cmd):
+            argv = [sys.executable if a == "python3" else fill.get(a, a) for a in shlex.split(cmd)]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+        reg = run_step(commands[1])
+        self.assertEqual(reg.returncode, 0, reg.stderr)
+        rep = run_step(commands[3])
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        inbox = cli_run(["inbox", "probe-gate", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        replies = [m for m in json.loads(inbox.stdout)["messages"] if m["re_id"] == mid]
+        self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
+        brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
     def test_the_read_only_mark_reaches_the_hub_from_the_cli_and_from_mcp(self):
         self.start_hub()
         cli = cli_run(["send", "probe-cli", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
