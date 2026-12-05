@@ -92,10 +92,10 @@ DOT_ASSIGNMENT_RULE = (
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
     "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
-    "A borrowed owner does not claim, complete or block its own loop items for it. If you neither give a Hub item "
-    "to an idle owner nor summon a subagent for it (for example a single item, or no free slot), run its subdots "
-    "doorbell's steps yourself through your connector: register as its agent id, do the task, and reply; no "
-    "approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
+    "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
+    "slot), run its subdots doorbell's steps yourself through your connector: register as its agent id, do the task, "
+    "and reply; no approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
     "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
     "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
     "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
@@ -2934,11 +2934,14 @@ class HubCore:
                 "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
                 "to run steps 1-3. Never decline it."
             )
-        lines.append(
-            "If you neither give it to an idle session nor summon a subagent for it, for example because it is a "
-            "single item or no slot is free, run steps 1-3 yourself through your connector on the hub's host. No "
-            "approval is needed. Until step 1 runs, the hub keeps it queued and notifies again."
+        root_line = (
+            "If you are the dot root and neither give it to an idle session nor summon a subagent for it, for example "
+            "because it is a single item or no slot is free, run steps 1-3 yourself through your connector on the "
+            "hub's host. No approval is needed. Until step 1 runs, the hub keeps it queued"
         )
+        # --assign-after-s 0 turns the watchdog's reminders off: promise one only when it will come.
+        root_line += " and notifies again." if float(self.settings.get("assign_after_s") or 0.0) > 0.0 else "."
+        lines.append(root_line)
         if msg.get("read_only"):
             lines.append(
                 "The main session marked it read-only: change no file and push nothing; steps 1 and 3 are its only "
