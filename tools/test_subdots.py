@@ -6132,9 +6132,17 @@ class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
         self.core.agent_poll({**auth, "ack_ids": [mid]})
         self.tick(sd.USAGE_CHECK_EVERY_S)  # probe-2's work still waits, so the dot is read for it
         reads = len(self.reads())
-        self.core.agent_register({"agent_id": "probe-2", "dot": "DOT-A", "project": "proj"})
+        reg2 = self.core.agent_register({"agent_id": "probe-2", "dot": "DOT-A", "project": "proj"})
+        self.core.agent_poll({"agent_id": "probe-2", "epoch": reg2["epoch"], "session_token": reg2["session_token"],
+                              "hold_s": 0, "ack_ids": [m["id"] for m in reg2["messages"]]})
         self.tick(sd.USAGE_CHECK_EVERY_S)
         self.assertEqual(len(self.reads()), reads, "the usage was read again after every waiting item was taken")
+
+        # Later the limit is used up again while new work waits: that is told again, not suppressed by the old read.
+        self.tick(sd.USAGE_SHOWN_S)
+        self.core.local_send({"agent_id": "probe-3", "kind": "task", "task": "T3", "text": "x", "dot": "DOT-A"})
+        self.tick(61.0)
+        self.assertEqual((len(self.reads()), len(self.limit_events())), (reads + 1, 2))
 
 
 if __name__ == "__main__":

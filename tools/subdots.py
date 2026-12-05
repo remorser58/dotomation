@@ -3057,9 +3057,12 @@ class HubCore:
                 state, line = self._usage_line(dot, rendered, rc, out or "")
                 with self._usage_lock:
                     prev = self._usage.get(dot)
-                    self._usage[dot] = {"state": state, "line": line, "at": utc_now_ts()}
-                # A refresh that finds the same state only updates the line: nobody is told twice about one limit.
-                if self.wake_hub.stop_event.is_set() or (prev is not None and prev["state"] == state):
+                    at = utc_now_ts()
+                    self._usage[dot] = {"state": state, "line": line, "at": at}
+                # A refresh that finds the state still shown only updates the line: nobody is told twice about one
+                # limit. A state that lapsed from view (no work waited for a while) is told again when read again.
+                told = prev is not None and prev["state"] == state and at - prev["at"] < USAGE_SHOWN_S
+                if self.wake_hub.stop_event.is_set() or told:
                     return
                 with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError):
                     with self.ledger.tx() as conn:

@@ -4538,6 +4538,58 @@ class DotOwnerScriptTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.owner(*pages), want)
 
+    def test_the_write_checks_the_account_before_it_fills_the_field(self):
+        req = {"op": "write", "home": d.DOT_HOME_URL, "dot_id": DOT_UUID, "settings": d.DOT_SETTINGS_URL,
+               "expect": "old text", "text": "new text"}
+        for account, status, filled in ((DOT_UUID, "saved", True), (OTHER_UUID, "owner", False)):
+            with self.subTest(account=account):
+                script = (WRITE_HARNESS.replace("__ACCOUNT__", json.dumps(account))
+                          .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
+                                   + d._DOT_JS_OWNER + d._DOT_JS_WRITE))
+                res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
+                            if ln.startswith("DOT_RULES_RESULT ")]
+                [calls] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines() if ln.startswith("CALLS ")]
+                self.assertEqual(result["status"], status)
+                self.assertEqual("fill" in calls, filled, calls)
+                self.assertEqual(result.get("readback"), "new text" if filled else None)
+
+
+# A settings page with one instructions field and one Save button, for the write script: the signed-in account
+# id on every page, and a log of what the script did to the field.
+WRITE_HARNESS = r'''
+const ACCOUNT = __ACCOUNT__;
+const calls = [];
+let fieldText = "old text";
+async function sleep() {}
+const button = { disabled: false, innerText: "Save", setAttribute: () => calls.push("mark-save") };
+const textarea = { parentElement: { querySelectorAll: (s) => (s === "button" ? [button] : []), parentElement: null } };
+function page() {
+  return {
+    readyState: "complete",
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" ? ACCOUNT : null) },
+    querySelectorAll: (s) => (s === "textarea" ? [{ value: fieldText, maxLength: 1500 }] : []),
+    querySelector: (s) => (s === "textarea" ? textarea : null),
+  };
+}
+async function openTab() {
+  return {
+    goto: async (url) => { calls.push("goto " + url); },
+    evaluate: async (fn, arg) => { globalThis.document = page(); return fn(arg); },
+    locator: (sel) => ({
+      fill: async (v) => { calls.push("fill"); fieldText = v; },
+      click: async () => { calls.push("click " + sel); },
+    }),
+    close: async () => {},
+  };
+}
+(async () => {
+__SCRIPT__
+console.log("CALLS " + JSON.stringify(calls));
+})();
+'''
+
 
 if __name__ == "__main__":
     unittest.main()

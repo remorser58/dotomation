@@ -87,13 +87,14 @@ Owner side (the dot root is not trusted):
 Self-driving multi-track loops (Mode 1 `dots-only`, zero external session):
   dots.py loop <init|enqueue|claim|progress|complete|block|pause|resume|status> ...
 
-Dot usage limit (read only):
+Dot account usage (read only):
   dots.py dot-usage [--dot ID]... [--json]
       Reads each dot's https://chatgpt.com/settings/usage through the Aside profile signed in to its
       account (the same profile check as dot-rules) and prints one line per dot: DOT_LIMIT when a
-      plan limit is at 0% with no credits (the dot cannot start new subagent work until it resets),
-      DOT_USAGE ok otherwise, or DOT_USAGE unreadable with the one action when the page cannot be
-      read. It never clicks anything: no credit purchase, reset or account switch.
+      Codex/Work plan limit is at 0% with no credits, DOT_USAGE ok otherwise, or DOT_USAGE unreadable
+      with the one action when the page cannot be read. Whether a used-up limit keeps a dot from
+      summoning a subagent is not established. It never clicks anything: no credit purchase, reset or
+      account switch.
 
 Setup (once per machine; idempotent, adds only):
   dots.py init [--mode 1|dots-only|2|sub-dots] [--base DIR] [--dot ID]... [--project ID=MAIN]...
