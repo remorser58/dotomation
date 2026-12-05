@@ -6382,6 +6382,24 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         self.assertEqual({name: "[READ-ONLY]" in heads[mid].split() for name, mid in ids.items()},
                          {"ro": True, "rw": False})
 
+    def test_a_live_worker_sees_the_read_only_mark_on_an_intervention_too(self):
+        # [r2-6] `send` accepts an intervention with --read-only. A worker that gets only that message through
+        # `agent wait` must see the mark on its line, not just the ack hint.
+        self.start_hub()
+        self.register_agent("live-i", dot="DOT-A", project="proj")
+        ids = {}
+        for name, extra in (("ro", ["--read-only"]), ("rw", [])):
+            sent = cli_run(["send", "live-i", "intervention", f"I-{name}", "--text", f"{name} intervention", *extra,
+                            "--state-dir", self.state_dir, "--json"], self.state_dir)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            ids[name] = json.loads(sent.stdout)["message"]["id"]
+        wait = cli_run(["agent", "wait", "live-i", "--timeout", "5", "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(wait.returncode, 0, wait.stdout + wait.stderr)
+        heads = {mid: line for mid in ids.values() for line in wait.stdout.splitlines() if line.startswith(f"• [{mid}]")}
+        self.assertEqual(sorted(heads), sorted(ids.values()), wait.stdout)
+        self.assertEqual({name: "[READ-ONLY]" in heads[mid].split() for name, mid in ids.items()},
+                         {"ro": True, "rw": False})
+
 
 class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
     """Main work that stays unassigned past its doorbell makes the hub read the dot's account usage, once per dot,

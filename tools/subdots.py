@@ -8228,8 +8228,10 @@ def format_piggyback_blocks(messages: Sequence[Dict[str, Any]]) -> str:
         parts.append("--- [HARNESS_INTERVENTION] ---")
         for m in interventions:
             rb_note = " --readback '<summary>'" if m.get("require_readback") else ""
+            # An intervention carries no authority line, so a marked one says what the mark means on its own line.
+            ro_tag = " [READ-ONLY] (change no file and push nothing for it)" if m.get("read_only") else ""
             parts.append(
-                f"• [{sanitize_terminal(m['id'])}] task={sanitize_terminal(m['task'])} "
+                f"• [{sanitize_terminal(m['id'])}]{ro_tag} task={sanitize_terminal(m['task'])} "
                 f"(ACK REQUIRED via --ack {sanitize_terminal(m['id'])}{rb_note})\n  {sanitize_terminal(m['text'])}"
             )
     if steering:
