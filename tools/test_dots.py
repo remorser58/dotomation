@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -4404,6 +4405,8 @@ class DotUsageTests(unittest.TestCase):
             ("left", [ln.replace("0% left", "35% left") for ln in USAGE_SPENT], "Weekly limit 35% left, 0 credits"),
             ("credits", [ln.replace("0 credits remaining", "1,200 credits remaining") for ln in USAGE_SPENT],
              "Weekly limit 0% left, 1200 credits"),
+            ("credits written short", [ln.replace("0 credits remaining", "1.2K credits left") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 1200 credits"),
         ]
         for name, lines, shown in cases:
             with self.subTest(name):
@@ -4421,6 +4424,9 @@ class DotUsageTests(unittest.TestCase):
             ("no_owner", {"url": DOT_LINK}, {PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"}}, {}),
             ("usage_page", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage_path": "/auth/login"}}, {}),
             ("usage_layout", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage": ["Usage", "Something new"]}}, {}),
+            # A used-up limit with a balance this reader cannot see: credits may still be keeping the dot working.
+            ("usage_credits", {"url": DOT_LINK},
+             {PROFILE_A: {**a, "usage": [ln for ln in USAGE_SPENT if ln != "0 credits remaining"]}}, {}),
         ]
         for code, dot, profiles, env in cases:
             with self.subTest(code=code):
@@ -4441,6 +4447,71 @@ class DotUsageTests(unittest.TestCase):
         self.assertEqual(parsed, {"limits": [{"name": "주간 한도", "left": 0, "resets": "6일 11시간 후 초기화"},
                                              {"name": "5-hour limit", "left": 60, "resets": "Resets in 2h"}],
                                   "credits": None})
+
+    def test_a_used_up_limit_on_a_korean_page_names_its_reset_in_plain_ascii(self):
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A",
+                                "usage": ["사용량", "주간 한도", "6일 11시간 후 초기화", "0% 남음", "크레딧 0개 남음"]}},
+                   url=DOT_LINK)
+        res = self.usage()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout.strip(), r"^DOT_LIMIT DOT-A resets in 6d 11h \(주간 한도 0% left, 0 credits, read "
+                                             r"[0-9T:Z-]+\); action: wait for the reset or add credits at "
+                                             r"https://chatgpt\.com/settings/usage$")
+
+
+# The page that dotOwner sees, one state per poll (the last one repeats): the signed-in account id on <html>, the
+# document's readyState and the dot ids its sidebar lists.
+OWNER_HARNESS = r'''
+const REQ = __REQ__;
+const PAGES = __PAGES__;
+const gotos = [];
+let n = 0;
+async function sleep() {}
+function page(p) {
+  return {
+    readyState: p.state,
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" && p.account) ? p.account : null },
+    querySelector: (sel) => p.sidebar.some((id) => sel.includes("builtin:orbit:" + id)) ? {} : null,
+    querySelectorAll: (sel) => sel.includes("data-sidebar-destination") ? p.sidebar.map(() => ({})) : [],
+  };
+}
+const t = {
+  goto: async (url) => { gotos.push(url); },
+  evaluate: async (fn, arg) => { globalThis.document = page(PAGES[Math.min(n++, PAGES.length - 1)]); return fn(arg); },
+};
+__OWNER__
+dotOwner(t).then((owner) => console.log(JSON.stringify({ owner, gotos })));
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
+class DotOwnerScriptTests(unittest.TestCase):
+    """The page script dot-rules and dot-usage use to decide whether an Aside profile is signed in to a dot's
+    account, run in node against page states. Only the signed-in account id counts, so a profile signed in to
+    another account is never read further or written, even when its sidebar lists the dot."""
+
+    def owner(self, *pages):
+        script = (OWNER_HARNESS.replace("__REQ__", json.dumps({"home": d.DOT_HOME_URL, "dot_id": DOT_UUID}))
+                  .replace("__PAGES__", json.dumps(pages)).replace("__OWNER__", d._DOT_JS_OWNER))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["gotos"], [d.DOT_HOME_URL])
+        return out["owner"]
+
+    def test_only_the_signed_in_account_decides(self):
+        loading = {"account": "", "state": "loading", "sidebar": []}
+        cases = [
+            ("signed in to the dot's account", [{"account": DOT_UUID, "state": "complete", "sidebar": [DOT_UUID]}], "match"),
+            ("the account id arrives after the page starts loading",
+             [loading, loading, {"account": DOT_UUID, "state": "complete", "sidebar": []}], "match"),
+            ("another account whose sidebar lists the dot",
+             [{"account": OTHER_UUID, "state": "complete", "sidebar": [DOT_UUID, OTHER_UUID]}], "other"),
+            ("a page that never names its account", [{"account": "", "state": "complete", "sidebar": [DOT_UUID]}], "none"),
+        ]
+        for name, pages, want in cases:
+            with self.subTest(name):
+                self.assertEqual(self.owner(*pages), want)
 
 
 if __name__ == "__main__":

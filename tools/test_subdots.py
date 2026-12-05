@@ -6002,6 +6002,53 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
             ev["payload"]["line"])
         self.assertIn(json.loads(cmd)[1], ev["payload"]["line"])
 
+    def test_a_reset_in_another_script_reaches_a_person_without_garbling(self):
+        line = ("DOT_LIMIT {dot} resets: 12월 11일 10:17에 초기화 (주간 한도 0% left, 0 credits, read 2026-12-05T01:34Z); "
+                "action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1",
+                        "--usage-cmd", self.usage_cmd(line), "--notify-cmd", self.notify_cmd()])
+        self.send("T1", "rq-ko-1")
+        [ev] = self.events(["dot_limit"], 1)
+        self.assertEqual(ev["payload"]["line"], line.format(dot="DOT-A"))
+        self.events(["notify_triggered"], 2)
+        limit = [n for n in pathlib.Path(self.notify_log).read_text().splitlines() if n.startswith("DOT_LIMIT")]
+        self.assertEqual(limit, ["DOT_LIMIT | DOT-A | DOT-A limit used up, the reset is in subdots.py brief, action: "
+                                 "wait for the reset or add credits at https://chatgpt.com/settings/usage"])
+        self.assertEqual([u["usage"] for u in self.brief()["unassigned"]], [line.format(dot="DOT-A")])
+
+    def test_hub_stop_ends_a_usage_check_still_running(self):
+        pid_file = os.path.join(self._tmp.name, "check.pid")
+        script = os.path.join(self._tmp.name, "slow_usage.py")
+        pathlib.Path(script).write_text(
+            "import os, sys, time\n"
+            "with open(sys.argv[1] + '.tmp', 'w') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+            "time.sleep(120)\n", encoding="utf-8")
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1",
+                        "--usage-cmd", json.dumps([sys.executable, script, pid_file])])
+        self.send("T1", "rq-slow-1")
+        self.assertTrue(wait_until(lambda: os.path.exists(pid_file), timeout=20.0))
+        pid = int(pathlib.Path(pid_file).read_text())
+
+        def kill_check():
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+        self.addCleanup(kill_check)
+
+        def alive():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        self.assertTrue(alive())
+        stop = cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir, timeout=30)
+        self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
+        self.assertTrue(wait_until(lambda: not alive(), timeout=10.0), f"usage check {pid} outlived the hub")
+
     def test_by_default_the_hub_reads_the_usage_page_with_the_dots_py_beside_it(self):
         from test_dots import DOT_LINK, DOT_UUID, PROFILE_A, USAGE_SPENT, fake_aside
         ops = os.path.join(self._tmp.name, "ops")

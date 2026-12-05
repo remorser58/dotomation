@@ -2605,10 +2605,12 @@ class HubCore:
         self.wake_cmd = wake_cmd
         self.notify_cmd = notify_cmd
         self.usage_cmd = usage_cmd
-        # The last usage check per dot (state, line, at) and the dots being checked now; see _check_dot_usage.
+        # The last usage check per dot (state, line, at), the dots being checked now and their running check
+        # processes (killed by close(), so no check outlives the hub); see _check_dot_usage.
         self._usage_lock = threading.Lock()
         self._usage: Dict[str, Dict[str, Any]] = {}
         self._usage_running: Set[str] = set()
+        self._usage_procs: Dict[str, "subprocess.Popen[str]"] = {}
         self.public_host = public_host
         self.http_url = ""
         self.mcp_url = ""
@@ -2648,6 +2650,11 @@ class HubCore:
 
     def close(self) -> None:
         self.wake_hub.stop_all()
+        with self._usage_lock:
+            procs = list(self._usage_procs.values())
+        for proc in procs:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         with self._action_lock:
             threads = list(self._action_pool)
         for th in threads:
@@ -3019,8 +3026,13 @@ class HubCore:
                     proc = subprocess.Popen(rendered, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                             env=env, start_new_session=True)
+                    with self._usage_lock:
+                        self._usage_procs[dot] = proc
+                        # close() sets the stop event before it kills the recorded checks: one started after that
+                        # is killed here at once.
+                        stopping = self.wake_hub.stop_event.is_set()
                     try:
-                        out, _ = proc.communicate(timeout=USAGE_CHECK_TIMEOUT_S)
+                        out, _ = proc.communicate(timeout=0 if stopping else USAGE_CHECK_TIMEOUT_S)
                         rc = proc.returncode
                     except subprocess.TimeoutExpired:
                         rc = "timeout"
@@ -3028,6 +3040,9 @@ class HubCore:
                             os.killpg(proc.pid, signal.SIGKILL)
                         with contextlib.suppress(subprocess.SubprocessError, ValueError):
                             proc.communicate(timeout=2.0)
+                    finally:
+                        with self._usage_lock:
+                            self._usage_procs.pop(dot, None)
                 except OSError as exc:
                     rc = f"error {exc.__class__.__name__}"
                 state, line = self._usage_line(dot, rendered, rc, out or "")
@@ -3042,7 +3057,11 @@ class HubCore:
                     self.wake_hub.wake_events()
                 if state == "limit" and self.notify_cmd:
                     # {task} keeps only [A-Za-z0-9._:/@+,=-] and spaces: drop the details in parentheses, ";" -> ",".
+                    # A reset the page words in another script would come out as "_"; point to brief instead.
                     brief = re.sub(r"\s*\([^)]*\)", "", line.split(" ", 1)[1]).replace("; ", ", ")
+                    if not re.fullmatch(r"[A-Za-z0-9._:/@+,=\s-]*", brief):
+                        brief = (f"{dot} limit used up, the reset is in subdots.py brief, action: wait for the reset "
+                                 f"or add credits at https://chatgpt.com/settings/usage")
                     self._spawn_cmd_hook(self.notify_cmd, {**values, "why": "DOT_LIMIT", "state": "limit", "task": brief},
                                          "notify_triggered", values["agent"])
             finally:

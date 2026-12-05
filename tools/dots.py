@@ -202,7 +202,8 @@ def merge_dot_rules(current: str) -> Tuple[str, str]:
 # instructions field). The automatic route is a browser already signed in to the dot's account, driven through the
 # Aside CLI (`aside repl --profile`). dots.json gives each dot its chat link (`url`) and optionally the Aside profile
 # (`aside_profile`). A profile is read further or written only after its pages show it is signed in to that dot's
-# account, so a profile signed in to another account is never touched; the block text never comes from dots.json.
+# account (the dot's id is its account's id), so a profile signed in to another account is never touched; the block
+# text never comes from dots.json.
 DOT_URL = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
                      r"(?:~[0-9a-f]{8,64})?\Z")
 ASIDE_PROFILE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
@@ -234,18 +235,17 @@ async function dotField(t) {
 _DOT_JS_OWNER = r'''
 async function dotOwner(t) {
   // Which account this profile is signed in to. ChatGPT tags each page with the signed-in account's id
-  // (<html data-theme-account-id>), which is the id in the dot's link, and lists the dot in the sidebar as
-  // builtin:orbit:<id>. The dot link itself only redirects to the home page (seen 2026-12-05), so read both
-  // there: "match" when either names this dot, "other" once the page has settled with its sidebar loaded for
-  // another account, else "none".
+  // (<html data-theme-account-id>), which is the id in the dot's link. The dot link itself only redirects to the
+  // home page (seen 2026-12-05), so read it there: "match" when it is this dot's id, "other" once a loaded page has
+  // shown another id for 1 s, else "none". Only the signed-in account counts: a sidebar entry naming this dot
+  // could belong to a dot shared with another account.
   await t.goto(REQ.home, { waitUntil: "commit" }).catch(() => {});
   let settled = 0;
   for (let i = 0; i < 100; i++) {
-    const s = await t.evaluate((id) => [document.documentElement.getAttribute("data-theme-account-id") || "",
-      !!document.querySelector('[data-sidebar-destination^="builtin:orbit:' + id + '"]'), document.readyState,
-      document.querySelectorAll("[data-sidebar-destination]").length], REQ.dot_id).catch(() => ["", false, "", 0]);
-    if (s[1] || s[0] === REQ.dot_id) return "match";
-    settled = (s[0] && s[2] === "complete" && s[3] > 0) ? settled + 1 : 0;
+    const s = await t.evaluate(() => [document.documentElement.getAttribute("data-theme-account-id") || "",
+      document.readyState]).catch(() => ["", ""]);
+    if (s[0] === REQ.dot_id) return "match";
+    settled = (s[0] && s[1] === "complete") ? settled + 1 : 0;
     if (settled >= 4) return "other";
     await sleep(250);
   }
@@ -514,7 +514,12 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict
 # reset phrase and "N% left", plus the credit balance; credits keep work going past a limit. It is only read.
 _USAGE_PCT = re.compile(r"^(\d{1,3})\s?%\s*(left|remaining|남음|used|사용됨)$", re.IGNORECASE)
 _USAGE_RESET = re.compile(r"^resets?\b|초기화|재설정", re.IGNORECASE)
-_USAGE_CREDITS = re.compile(r"^([\d,]+)\s+credits?\s+remaining$|^크레딧\s*([\d,]+)\s*개?\s*남음$", re.IGNORECASE)
+_USAGE_CREDITS = re.compile(r"^(\d[\d,]*(?:\.\d+)?)\s*([km])?\s+credits?\s+(?:remaining|left|available)$"
+                            r"|^크레딧\s*(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*개?\s*남음$", re.IGNORECASE)
+# A reset phrase that is only a duration ("Resets in 5d 23h", "6일 11시간 후 초기화") is written as "resets in 5d 23h",
+# so the line keeps it in plain ASCII wherever it goes (a notify command's {task} keeps only ASCII).
+_USAGE_SPAN = re.compile(r"(\d+)\s*(days?|d|일|hours?|hrs?|h|시간|minutes?|mins?|m|분)(?![A-Za-z])", re.IGNORECASE)
+_USAGE_SPAN_FILLER = re.compile(r"\b(?:resets?|in)\b|후|초기화|재설정|에|[\s,.:]", re.IGNORECASE)
 
 
 def parse_dot_usage(lines: List[str]) -> Dict[str, Any]:
@@ -542,7 +547,8 @@ def parse_dot_usage(lines: List[str]) -> Dict[str, Any]:
     for ln in lines:
         c = _USAGE_CREDITS.match(ln)
         if c:
-            credits = int((c.group(1) or c.group(2)).replace(",", ""))
+            num, unit = (c.group(1), c.group(2)) if c.group(1) else (c.group(3), c.group(4))
+            credits = int(float(num.replace(",", "")) * {"k": 1_000, "m": 1_000_000}.get((unit or "").lower(), 1))
             break
     return {"limits": limits, "credits": credits}
 
@@ -551,6 +557,10 @@ def _usage_resets(lim: Dict[str, Any]) -> str:
     phrase = lim.get("resets")
     if not phrase:
         return "resets at a time the usage page does not show"
+    spans = _USAGE_SPAN.findall(phrase)
+    if spans and not _USAGE_SPAN_FILLER.sub("", _USAGE_SPAN.sub("", phrase)):
+        unit = {"h": "h", "시": "h", "m": "m", "분": "m"}
+        return "resets in " + " ".join(f"{int(n)}{unit.get(u[0].lower(), 'd')}" for n, u in spans)
     return phrase[0].lower() + phrase[1:] if phrase.lower().startswith("reset") else f"resets: {phrase}"
 
 
@@ -570,9 +580,13 @@ def _usage_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: st
     credit_text = "credits not shown" if credits is None else f"{credits} credits"
     used_up = [lim for lim in parsed["limits"] if lim["left"] == 0]
     res.update(limits=parsed["limits"], credits=credits, read_at=stamp)
-    if used_up and not credits:
+    details = ", ".join(f"{lim['name']} 0% left" for lim in used_up)
+    if used_up and credits is None:
+        # Credits keep work going past a limit; a balance this reader cannot see is not a used-up dot.
+        return _dot_action(res, "usage_credits", f"the usage page shows {details} but no credit balance this reader knows",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]} and check the credit balance there")
+    if used_up and credits == 0:
         res["state"] = "limit"
-        details = ", ".join(f"{lim['name']} 0% left" for lim in used_up)
         res["line"] = (f"DOT_LIMIT {dot} {' / '.join(_usage_resets(lim) for lim in used_up)} ({details}, {credit_text}, "
                        f"read {stamp}); action: wait for the reset or add credits at {DOT_USAGE_URL}")
     else:

@@ -10,7 +10,7 @@ Read-only activity observer ([monitoring](workflows/monitoring.md)) comparing li
 
 ## The second exception: `tools/dots.py`
 
-Single-file Python 3.9+ stdlib helper ([direct mail](workflows/direct-mail.md#steering-send-wait-reply), [Mode 1 README](modes/dots-only/README.md)) implementing `tick`, `board`, `memo`, `send`, `inbox`, `read`, `reply`, `wait`, `init`, `watch`, `prompt`, `loop` (`init|enqueue|claim|ack|progress|complete|block|pause|resume|status`), `dot-rules` (the assignment-rule block in each dot's own custom instructions, through the owner's Aside CLI), and release `update`. Keeps `memory-v1.schema.json` untouched while compiling and enforcing `[ASTRA_HARNESS_PROFILE v2]` (`ASTRA_SOURCE_PIN = "93982d9f"`) inside `prompt` and `loop`. `SECRET` redaction covers PEM/PGP private key blocks and quoted secret assignments.
+Single-file Python 3.9+ stdlib helper ([direct mail](workflows/direct-mail.md#steering-send-wait-reply), [Mode 1 README](modes/dots-only/README.md)) implementing `tick`, `board`, `memo`, `send`, `inbox`, `read`, `reply`, `wait`, `init`, `watch`, `prompt`, `loop` (`init|enqueue|claim|ack|progress|complete|block|pause|resume|status`), `dot-rules` (the assignment-rule block in each dot's own custom instructions, through the owner's Aside CLI), `dot-usage` (read-only check of each dot account's Codex/Work limit: one `DOT_LIMIT`/`DOT_USAGE` line per dot), and release `update`. Keeps `memory-v1.schema.json` untouched while compiling and enforcing `[ASTRA_HARNESS_PROFILE v2]` (`ASTRA_SOURCE_PIN = "93982d9f"`) inside `prompt` and `loop`. `SECRET` redaction covers PEM/PGP private key blocks and quoted secret assignments.
 
 ## The third exception: `tools/subdots.py` (Mode 2: `sub-dots`)
 
