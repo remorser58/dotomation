@@ -5884,6 +5884,51 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         replies = [m for m in self.core.local_inbox("done-b")["messages"] if m["re_id"] == mid]
         self.assertEqual(len(replies), 1)
 
+    def test_a_cancelled_claimed_item_whose_offers_ran_out_no_longer_blocks_the_next_claim(self):
+        # [r2-3] A claimed item runs out its offers (unacked_failed); the owner cancels it and the session acks the
+        # cancel. Nothing is open any more, so the next item's doorbell is claimed and answered once.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"),
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 60.0, "reoffer_s": 1.0, "max_offers": 1})
+        self.addCleanup(core.close)
+
+        def send(task):
+            return core.local_send({"agent_id": "can-a", "kind": "task", "task": task, "text": task, "dot": "DOT-A"})
+
+        def poll(reg, ack_ids=()):
+            return core.agent_poll({"agent_id": "can-a", "epoch": reg["epoch"], "session_token": reg["session_token"],
+                                    "hold_s": 0, "ack_ids": list(ack_ids)})["messages"]
+
+        first = send("C-1")["message"]
+        reg = core.agent_register({"agent_id": "can-a", "dot": "DOT-A", "project": first["project"],
+                                   "claim": first["id"]})
+        self.assertEqual([m["id"] for m in reg["messages"]], [first["id"]])
+        self.now += 2.0
+        poll(reg)
+        state = core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (first["id"],)).fetchone()[0]
+        self.assertEqual(state, "unacked_failed")
+        cancel = core.local_send({"agent_id": "can-a", "kind": "cancel", "task": "C-1", "text": "drop C-1"})["message"]
+        self.assertEqual([m["id"] for m in poll(reg)], [cancel["id"]])
+        poll(reg, ack_ids=[cancel["id"]])
+        state = core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (first["id"],)).fetchone()[0]
+        self.assertEqual(state, "cancelled")
+
+        self.now += 120.0
+        second = send("C-2")
+        self.assertTrue(second["assignment"])
+        nxt = core.agent_register({"agent_id": "can-a", "dot": "DOT-A", "project": second["message"]["project"],
+                                   "claim": second["message"]["id"]})
+        self.assertEqual(nxt["claimed"], second["message"]["id"])
+        self.assertEqual([m["id"] for m in nxt["messages"]], [second["message"]["id"]])
+        core.agent_reply({
+            "agent_id": "can-a", "epoch": nxt["epoch"], "session_token": nxt["session_token"],
+            "kind": "result", "task": "C-2", "text": "done", "re_id": second["message"]["id"],
+            "ack_ids": [second["message"]["id"]],
+        })
+        replies = [m for m in core.local_inbox("can-a")["messages"] if m["re_id"] == second["message"]["id"]]
+        self.assertEqual(len(replies), 1)
+
     def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
         self.register("owner-a")
         self.register("lapsed-b", lease_ttl_s=1.0)

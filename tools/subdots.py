@@ -3350,11 +3350,12 @@ class HubCore:
                 self.ledger.emit_event_locked(conn, agent_id, "message_acked", {"id": mid}, now_ts)
             acked.append(mid)
             if row["kind"] == "cancel":
-                # Acknowledging a cancel clears earlier unanswered work, leaving newer messages intact.
+                # Acknowledging a cancel clears earlier unanswered work, including work whose offers ran out
+                # (unacked_failed), leaving newer messages intact.
                 conn.execute(
                     "UPDATE messages SET delivery_state = 'cancelled' "
                     "WHERE agent_id = ? AND direction = 'to_agent' AND id != ? "
-                    "AND delivery_state IN ('queued', 'offered', 'acked') "
+                    "AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') "
                     "AND (created_at < ? OR (created_at = ? AND rowid <= ?))",
                     (agent_id, mid, row["created_at"], row["created_at"], row["rowid"]),
                 )
