@@ -77,6 +77,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 VERSION = "1.6.0"
 PROTOCOL_VERSION = 1
+# What this hub honours beyond PROTOCOL_VERSION; `hub.status` lists it, and a main session checks it before a send
+# that needs one, so an older hub never takes such a send without it.
+HUB_FEATURES = ("read_only",)
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 ASTRA_PROFILE_VERSION = "astra-v2"
@@ -9546,6 +9549,7 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
             return {
                 "ok": True,
                 "version": VERSION,
+                "features": list(HUB_FEATURES),
                 "pid": os.getpid(),
                 "started_at": core.started_at,
                 "state_dir": core.state_dir,
@@ -10022,6 +10026,22 @@ def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any
             f"the hub did not come up ({exc}); run {_hub_start_command(state_dir, recorded=True)} to see why",
             status=503,
         ) from exc
+
+
+def main_send(state_dir: str, params: Dict[str, Any]) -> Any:
+    """`message.send` for the main session. A read-only mark the running hub would drop is refused before anything is
+    sent: a hub older than this tool ignores `read_only` and would queue, and dedupe, the item unmarked."""
+    if params.get("read_only"):
+        st = main_control_rpc(state_dir, "hub.status")
+        if "read_only" not in (st.get("features") or ()):
+            raise HubError(
+                "HUB_OUTDATED",
+                f"the running hub (v{st.get('version', '?')}) does not keep the read-only mark, so nothing was sent; "
+                f"restart it on this version: python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir "
+                f"{shlex.quote(state_dir)} && {_hub_start_command(state_dir, recorded=True)}",
+                status=409,
+            )
+    return main_control_rpc(state_dir, "message.send", params)
 
 
 def run_hub_foreground(a: argparse.Namespace) -> int:
@@ -10754,12 +10774,12 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                             {"agent_id": args.get("agent_id", ""), "id": args.get("id", "")},
                         )
                     elif name == "subdots_send":
-                        out = main_control_rpc(state_dir, "message.send", args)
+                        out = main_send(state_dir, args)
                     elif name == "subdots_steer":
                         p = dict(args)
                         p["kind"] = "interrupt" if p.get("interrupt") else "steer"
                         p.setdefault("task", "steer")
-                        out = main_control_rpc(state_dir, "message.send", p)
+                        out = main_send(state_dir, p)
                     elif name == "subdots_await_reply":
                         raw_tout = args.get("timeout_s")
                         tout = validate_finite_float(
@@ -12242,9 +12262,8 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if getattr(a, "wait_reply", False):
         tout = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
     text_body = a.text if a.text is not None else sys.stdin.read()
-    res = main_control_rpc(
+    res = main_send(
         state_dir,
-        "message.send",
         {
             "agent_id": a.agent,
             "project": a.project,

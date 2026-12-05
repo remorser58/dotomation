@@ -5984,6 +5984,48 @@ class TestHubStartUnderLoad(unittest.TestCase):
         self.assertTrue(proc.terminated)
 
 
+class TestReadOnlySendNeedsAHubThatKeepsIt(unittest.TestCase):
+    """A hub older than this tool ignores `read_only` and would queue the item unmarked, so a marked send to it is
+    refused with one line naming the restart, and nothing is sent; a hub that lists the feature gets the send."""
+
+    def run_send(self, status, argv_extra=(), mcp=False):
+        calls = []
+
+        def fake_rpc(state_dir, method, params=None, timeout=None, **kw):
+            calls.append(method)
+            if method == "hub.status":
+                return status
+            return {"message": {"id": "m-20261205T000000Z-0001", "read_only": True}, "deduped": False,
+                    "agent_listening": False, "session": "none"}
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sd, "control_rpc", side_effect=fake_rpc), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            st = os.path.join(td, "st")
+            if mcp:
+                try:
+                    res, exc = sd.main_send(st, {"agent_id": "w", "kind": "steer", "task": "steer", "text": "x",
+                                                 "read_only": True}), None
+                except sd.HubError as e:
+                    res, exc = None, e
+                return calls, res, exc
+            rc = sd.main(["send", "w", "task", "T", "--text", "x", "--state-dir", st, *argv_extra])
+        return calls, rc, err.getvalue() + out.getvalue()
+
+    def test_a_marked_send_to_an_older_hub_sends_nothing(self):
+        old = {"ok": True, "version": "1.6.0", "pid": 1}
+        calls, rc, text = self.run_send(old, ["--read-only"])
+        self.assertEqual((calls, rc), (["hub.status"], 2))
+        self.assertIn("HUB_OUTDATED", text)
+        self.assertIn("--recorded", text)
+        calls, res, exc = self.run_send(old, mcp=True)
+        self.assertEqual((calls, res, exc.code), (["hub.status"], None, "HUB_OUTDATED"))
+
+    def test_a_hub_that_keeps_the_mark_gets_the_send_and_unmarked_sends_skip_the_check(self):
+        new = {"ok": True, "version": sd.VERSION, "features": ["read_only"], "pid": 1}
+        self.assertEqual(self.run_send(new, ["--read-only"])[:2], (["hub.status", "message.send"], 0))
+        self.assertEqual(self.run_send({"ok": True, "version": "1.6.0"})[:2], (["message.send"], 0))
+
+
 class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
     """The Dots root may read only the doorbell, so its numbered commands must work as written from a fresh shell
     (no hub environment), deliver the message on registration, and land exactly one result for that message."""
