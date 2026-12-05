@@ -5918,8 +5918,8 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
     and a used-up Codex/Work limit reaches the main session and a person as one DOT_LIMIT line with the reset and
     the action. The work stays queued; nothing is bought, reset or switched."""
 
-    LIMIT = ("DOT_LIMIT {dot} resets in 5d 23h (Weekly limit 0% left, 0 credits, read 2026-12-05T01:34Z); "
-             "action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
+    LIMIT = ("DOT_LIMIT {dot} Codex/Work usage used up, resets in 5d 23h (Weekly limit 0% left, 0 credits, "
+             "read 2026-12-05T01:34Z); action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
 
     def usage_cmd(self, line):
         """A usage command that logs each run and prints one other line, then `line` with {dot} filled (if any)."""
@@ -5968,7 +5968,7 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
         self.assertEqual((ev["payload"]["dot"], ev["payload"]["line"], ev["payload"]["id"]), ("DOT-A", line, first["message"]["id"]))
         # The DOT_LIMIT notice, and the third doorbell's WORK_UNASSIGNED: the usage page was read once for both.
         self.events(["notify_triggered"], 2)
-        self.assertIn("DOT_LIMIT | DOT-A | DOT-A resets in 5d 23h, action: wait for the reset or add credits at "
+        self.assertIn("DOT_LIMIT | DOT-A | DOT-A Codex/Work usage used up, resets in 5d 23h, action: wait for the reset or add credits at "
                       "https://chatgpt.com/settings/usage", pathlib.Path(self.notify_log).read_text().splitlines())
         self.assertEqual(pathlib.Path(self.usage_log).read_text().splitlines(), ["DOT-A"])
         brief = self.brief()
@@ -6003,7 +6003,8 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
         self.assertIn(json.loads(cmd)[1], ev["payload"]["line"])
 
     def test_a_reset_in_another_script_reaches_a_person_without_garbling(self):
-        line = ("DOT_LIMIT {dot} resets: 12월 11일 10:17에 초기화 (주간 한도 0% left, 0 credits, read 2026-12-05T01:34Z); "
+        line = ("DOT_LIMIT {dot} Codex/Work usage used up, resets: 12월 11일 10:17에 초기화 (주간 한도 0% left, 0 credits, "
+                "read 2026-12-05T01:34Z); "
                 "action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
         self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1",
                         "--usage-cmd", self.usage_cmd(line), "--notify-cmd", self.notify_cmd()])
@@ -6012,8 +6013,8 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
         self.assertEqual(ev["payload"]["line"], line.format(dot="DOT-A"))
         self.events(["notify_triggered"], 2)
         limit = [n for n in pathlib.Path(self.notify_log).read_text().splitlines() if n.startswith("DOT_LIMIT")]
-        self.assertEqual(limit, ["DOT_LIMIT | DOT-A | DOT-A limit used up, the reset is in subdots.py brief, action: "
-                                 "wait for the reset or add credits at https://chatgpt.com/settings/usage"])
+        self.assertEqual(limit, ["DOT_LIMIT | DOT-A | DOT-A Codex/Work usage used up, the reset is in subdots.py brief, "
+                                 "action: wait for the reset or add credits at https://chatgpt.com/settings/usage"])
         self.assertEqual([u["usage"] for u in self.brief()["unassigned"]], [line.format(dot="DOT-A")])
 
     def test_hub_stop_ends_a_usage_check_still_running(self):
@@ -6062,11 +6063,78 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.send("T1", "rq-default-1")
         [ev] = self.events(["dot_limit"], 1)
-        self.assertRegex(ev["payload"]["line"], r"^DOT_LIMIT DOT-A resets in 5d 23h \(Weekly limit 0% left, 0 credits, "
+        self.assertRegex(ev["payload"]["line"], r"^DOT_LIMIT DOT-A Codex/Work usage used up, resets in 5d 23h "
+                                                r"\(Weekly limit 0% left, 0 credits, "
                                                 r"read [0-9T:Z-]+\); action: wait for the reset or add credits at "
                                                 r"https://chatgpt\.com/settings/usage$")
         with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["calls"], [[PROFILE_A, "usage"]])
+
+
+class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
+    """The dot's usage line stays beside its main work for as long as the work waits unassigned: the hub reads it
+    again at most every USAGE_CHECK_EVERY_S after its notices end, tells no one again while the state is the same,
+    and stops reading once the work is taken."""
+
+    LINE = ("DOT_LIMIT DOT-A Codex/Work usage used up, resets in 5d 23h (Weekly limit 0% left, 0 credits, read x); "
+            "action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = 1_900_000_000.0
+        clock = mock.patch.object(sd, "utc_now_ts", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.log = os.path.join(tmp.name, "usage.log")
+        script = os.path.join(tmp.name, "usage.py")
+        pathlib.Path(script).write_text(
+            f"import sys\nopen({self.log!r}, 'a').write(sys.argv[1] + '\\n')\nprint({self.LINE!r})\n", encoding="utf-8")
+        self.core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"),
+                               settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0},
+                               usage_cmd=[sys.executable, script, "{dot}"])
+        self.addCleanup(self.core.close)
+
+    def tick(self, advance):
+        """Advance the clock, run one watchdog pass and wait for the usage checks it started (each bounded)."""
+        self.now += advance
+        self.core.watchdog_tick()
+        for th in list(self.core._action_pool):
+            th.join(timeout=30.0)
+            self.assertFalse(th.is_alive(), "a usage check did not finish")
+
+    def reads(self):
+        return pathlib.Path(self.log).read_text().splitlines() if os.path.exists(self.log) else []
+
+    def shown(self):
+        return [u["usage"] for u in self.core.local_brief({})["unassigned"]]
+
+    def limit_events(self):
+        return [e for e in self.core.local_events(limit=1000)["events"] if e["event_type"] == "dot_limit"]
+
+    def test_the_line_stays_while_the_work_waits_and_is_told_once(self):
+        mid = self.core.local_send({"agent_id": "probe-1", "kind": "task", "task": "M2-PROBE", "text": "read-only",
+                                    "dot": "DOT-A"})["message"]["id"]
+        self.tick(61.0)  # the second notice: the doorbell went unanswered, so the usage is read
+        self.tick(120.0)  # the third and last notice, within the 30 minutes: not read again
+        self.assertEqual((self.reads(), self.shown(), len(self.limit_events())), (["DOT-A"], [self.LINE], 1))
+        for n in (2, 3):  # the notices are over, the work still waits: read again every 30 minutes, past an hour
+            self.tick(sd.USAGE_CHECK_EVERY_S)
+            self.assertEqual((len(self.reads()), self.shown()), (n, [self.LINE]))
+        self.assertEqual(len(self.limit_events()), 1)
+        self.assertEqual(self.core.local_send({"agent_id": "probe-2", "kind": "task", "task": "T2", "text": "x",
+                                               "dot": "DOT-A"})["dot_limit"], self.LINE)
+
+        reg = self.core.agent_register({"agent_id": "probe-1", "dot": "DOT-A", "project": "proj"})
+        auth = {"agent_id": "probe-1", "epoch": reg["epoch"], "session_token": reg["session_token"], "hold_s": 0}
+        delivered = reg["messages"] + self.core.agent_poll({**auth, "ack_ids": []})["messages"]
+        self.assertEqual([m["id"] for m in delivered], [mid])
+        self.core.agent_poll({**auth, "ack_ids": [mid]})
+        self.tick(sd.USAGE_CHECK_EVERY_S)  # probe-2's work still waits, so the dot is read for it
+        reads = len(self.reads())
+        self.core.agent_register({"agent_id": "probe-2", "dot": "DOT-A", "project": "proj"})
+        self.tick(sd.USAGE_CHECK_EVERY_S)
+        self.assertEqual(len(self.reads()), reads, "the usage was read again after every waiting item was taken")
 
 
 if __name__ == "__main__":

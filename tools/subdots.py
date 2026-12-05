@@ -165,11 +165,14 @@ INTERRUPT_KINDS = ("interrupt", "pause", "cancel", "intervention")
 MAIN_WORK_KINDS = ("task", "steer", "interrupt", "question", "review")
 UNHELD_SESSIONS = ("none", "lapsed")
 MAX_ASSIGN_NOTICES = 3
-# Main work still unassigned when the watchdog tells the dot again means the doorbell went unanswered. One reason
-# the dot cannot act is its account's Codex/Work usage limit: it can still chat but cannot start a subagent until
-# the limit resets. The hub then runs usage_cmd for that dot (read only) at most this often, with this timeout.
+# Main work still unassigned when the watchdog tells the dot again means the doorbell went unanswered. The hub then
+# reads that dot account's Codex/Work usage (usage_cmd, read only) so it shows beside the waiting work, at most this
+# often per dot, with this timeout. Whether a used-up limit keeps a dot from summoning a subagent is not established.
 USAGE_CHECK_EVERY_S = 1800.0
 USAGE_CHECK_TIMEOUT_S = 600
+# A dot's last usage line stays in `brief` and `send` this long. While its main work stays unassigned the watchdog
+# reads it again every USAGE_CHECK_EVERY_S, so the line does not lapse while the work is still waiting.
+USAGE_SHOWN_S = 2 * USAGE_CHECK_EVERY_S
 LIVE_STATES = ("start", "step", "blocked", "done")
 ACTIONABLE_EVENT_TYPES = (
     "agent_reply",
@@ -2953,8 +2956,8 @@ class HubCore:
         """Tell the dot again about main work no hub session holds: first after assign_after_s, then with doubling
         waits up to MAX_ASSIGN_NOTICES, and once more whenever an idle session frees on its dot. Work queued before
         `queued_before` (this hub's start) is told once more at once: the hub that took it stopped before anyone
-        took the work. The work stays queued throughout; nothing here fails or drops it. Each dot told again is
-        added to `usage_checks`: the doorbell went unanswered, and _check_dot_usage asks the dot's account why."""
+        took the work. The work stays queued throughout; nothing here fails or drops it. Each dot told again, and each
+        dot whose usage line is shown while its work still waits, is added to `usage_checks` (see _check_dot_usage)."""
         base_s = float(self.settings.get("assign_after_s") or 0.0)
         if base_s <= 0.0:
             return False
@@ -2971,6 +2974,11 @@ class HubCore:
                 due = n < MAX_ASSIGN_NOTICES and now_ts - float(m["last_assign_notice_at"] or 0.0) >= base_s * (2 ** (n - 1))
                 freed = len(idle) > int(m.get("last_assign_idle") or 0)
             if not (due or freed):
+                # The doorbell went unanswered before and the work is still waiting: keep the dot's usage line
+                # current while it waits (_check_dot_usage reads at most once per USAGE_CHECK_EVERY_S per dot).
+                if usage_checks is not None and item["dot"] and self._usage_known(item["dot"]) is not None:
+                    state = item["agent"]["state"] if item["agent"] else "unregistered"
+                    usage_checks.append((item["dot"], self._assign_hook_values(m, item["dot"], now_ts, state)))
                 continue
             conn.execute(
                 "UPDATE messages SET assign_notices = ?, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
@@ -2997,23 +3005,24 @@ class HubCore:
         return emitted
 
     def _check_dot_usage(self, dot: str, values: Dict[str, Any]) -> None:
-        """Main work on `dot` stayed unassigned past its doorbell. One reason is the dot's account having used up
-        its Codex/Work limit: the dot can still chat but cannot start a subagent until the limit resets. Run
-        usage_cmd (by default `dots.py dot-usage --dot <dot>` beside this file, which only reads the account's usage
+        """Main work on `dot` stayed unassigned past its doorbell: show the dot account's Codex/Work usage beside it.
+        Run usage_cmd (by default `dots.py dot-usage --dot <dot>` beside this file, which only reads the account's usage
         page) at most once per dot per USAGE_CHECK_EVERY_S, in the background. Its line for this dot is kept for
-        `brief` and later sends and emitted as an event: `dot_limit` (actionable) when the limit is used up, which
-        also runs notify_cmd with why=DOT_LIMIT, else `dot_usage`. Nothing here buys credits, uses a reset or
-        switches accounts."""
+        `brief` and later sends; a state other than the last one is emitted as an event: `dot_limit` (actionable) when
+        the usage is used up with no credits, which also runs notify_cmd with why=DOT_LIMIT, else `dot_usage`. Nothing
+        here buys credits, uses a reset or switches accounts."""
         if not self.usage_cmd or self.wake_hub.stop_event.is_set():
-            return
-        rendered = render_argv(self.usage_cmd, {**values, "why": "USAGE_CHECK"}, scrubber=self._scrub_hook_text)
-        if not rendered:
             return
         with self._usage_lock:
             last = self._usage.get(dot)
             if dot in self._usage_running or (last is not None and utc_now_ts() - last["at"] < USAGE_CHECK_EVERY_S):
                 return
             self._usage_running.add(dot)
+        rendered = render_argv(self.usage_cmd, {**values, "why": "USAGE_CHECK"}, scrubber=self._scrub_hook_text)
+        if not rendered:
+            with self._usage_lock:
+                self._usage_running.discard(dot)
+            return
         env = dict(os.environ, DOTS_AUTO_UPDATE="0")
         if self.mirror.ops_base:
             env["DOTS_OPS_BASE"] = self.mirror.ops_base
@@ -3047,8 +3056,10 @@ class HubCore:
                     rc = f"error {exc.__class__.__name__}"
                 state, line = self._usage_line(dot, rendered, rc, out or "")
                 with self._usage_lock:
+                    prev = self._usage.get(dot)
                     self._usage[dot] = {"state": state, "line": line, "at": utc_now_ts()}
-                if self.wake_hub.stop_event.is_set():
+                # A refresh that finds the same state only updates the line: nobody is told twice about one limit.
+                if self.wake_hub.stop_event.is_set() or (prev is not None and prev["state"] == state):
                     return
                 with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError):
                     with self.ledger.tx() as conn:
@@ -3060,8 +3071,8 @@ class HubCore:
                     # A reset the page words in another script would come out as "_"; point to brief instead.
                     brief = re.sub(r"\s*\([^)]*\)", "", line.split(" ", 1)[1]).replace("; ", ", ")
                     if not re.fullmatch(r"[A-Za-z0-9._:/@+,=\s-]*", brief):
-                        brief = (f"{dot} limit used up, the reset is in subdots.py brief, action: wait for the reset "
-                                 f"or add credits at https://chatgpt.com/settings/usage")
+                        brief = (f"{dot} Codex/Work usage used up, the reset is in subdots.py brief, action: wait for "
+                                 f"the reset or add credits at https://chatgpt.com/settings/usage")
                     self._spawn_cmd_hook(self.notify_cmd, {**values, "why": "DOT_LIMIT", "state": "limit", "task": brief},
                                          "notify_triggered", values["agent"])
             finally:
@@ -3087,10 +3098,10 @@ class HubCore:
                               f"(exit {rc}); action: run `{shlex.join(self._scrub_hook_argv(argv))}` to see why")
 
     def _usage_known(self, dot: str, states: Sequence[str] = ("limit", "ok", "unreadable")) -> Optional[str]:
-        """The line of the last usage check for `dot` within USAGE_CHECK_EVERY_S, when its state is in `states`."""
+        """The line of the last usage check for `dot` within USAGE_SHOWN_S, when its state is in `states`."""
         with self._usage_lock:
             last = self._usage.get(dot) if dot else None
-        if last is None or last["state"] not in states or utc_now_ts() - last["at"] >= USAGE_CHECK_EVERY_S:
+        if last is None or last["state"] not in states or utc_now_ts() - last["at"] >= USAGE_SHOWN_S:
             return None
         return last["line"]
 
@@ -7189,7 +7200,7 @@ class HubCore:
                 f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
                 f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}: assign it now without asking"
             )
-        # Why a dot may not be taking that work: the last usage check of each such dot (DOT_LIMIT names the reset).
+        # The dot account's Codex/Work usage at the last check of each such dot, beside its waiting work.
         for usage in dict.fromkeys(u["usage"] for u in unassigned if u["usage"]):
             lines.append(f"  {usage}")
         return {
@@ -7461,7 +7472,7 @@ class HubCore:
             "session": session,
             "assignable": idle_owners,
             "assignment": assignment,
-            # The dot's account used up its Codex/Work limit at the last check: it cannot start a subagent yet.
+            # The dot's account read Codex/Work usage used up, with no credits, at the last check.
             "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
 

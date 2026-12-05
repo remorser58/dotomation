@@ -4214,6 +4214,10 @@ elif req["op"] == "read":
     if out["dot"] == "match":
         out.update(text=prof["text"], maxlength=prof.get("maxlength", -1))
         prof["text"] += prof.get("edit_after_read", "")
+        # The browser profile is signed in to another account by the time the write runs.
+        prof["dot"] = prof.get("account_after_read", prof["dot"])
+elif "dot_id" in req and prof["dot"] != req["dot_id"]:
+    out = {"op": "write", "status": "owner"}
 elif prof["text"] != req["expect"]:
     out = {"op": "write", "status": "changed"}
 else:
@@ -4350,6 +4354,15 @@ class DotRulesTests(unittest.TestCase):
         self.assertIn("DOT_RULES DOT-A added ", res.stdout, res.stdout + res.stderr)
         self.assertEqual(self.text(), own + "\n\n" + self.block + "\n")
 
+    def test_a_profile_that_changed_account_since_the_read_is_not_written(self):
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "account_after_read": OTHER_UUID}})
+        self.config(url=DOT_LINK, aside_profile=PROFILE_A)
+        res = self.dot_rules("--json")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["code"], "write")
+        self.assertEqual(self.text(), own)
+
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})
         res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
@@ -4365,9 +4378,9 @@ USAGE_SPENT = ["Usage", "Track your usage and check your limits", "Plan limits",
 
 
 class DotUsageTests(unittest.TestCase):
-    """`dots.py dot-usage` reads a dot's account usage page and says in one line whether the dot can start new
-    subagent work: DOT_LIMIT with the reset and the action when a limit is used up and no credits are left, DOT_USAGE
-    ok otherwise, DOT_USAGE unreadable with one action when the page cannot be read. It only reads."""
+    """`dots.py dot-usage` reads a dot's account usage page and says in one line whether the account's Codex/Work
+    usage is used up: DOT_LIMIT with the reset and the action when a limit is used up and no credits are left,
+    DOT_USAGE ok otherwise, DOT_USAGE unreadable with one action when the page cannot be read. It only reads."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -4390,7 +4403,7 @@ class DotUsageTests(unittest.TestCase):
         res = self.usage()
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         [line] = res.stdout.splitlines()
-        self.assertRegex(line, r"^DOT_LIMIT DOT-A resets in 5d 23h \(Weekly limit 0% left, 0 credits, read "
+        self.assertRegex(line, r"^DOT_LIMIT DOT-A Codex/Work usage used up, resets in 5d 23h \(Weekly limit 0% left, 0 credits, read "
                                r"\d{4}-\d\d-\d\dT\d\d:\d\dZ\); action: wait for the reset or add credits at "
                                r"https://chatgpt\.com/settings/usage$")
         state = aside_state(self.env)
@@ -4407,6 +4420,8 @@ class DotUsageTests(unittest.TestCase):
              "Weekly limit 0% left, 1200 credits"),
             ("credits written short", [ln.replace("0 credits remaining", "1.2K credits left") for ln in USAGE_SPENT],
              "Weekly limit 0% left, 1200 credits"),
+            ("credits below one", [ln.replace("0 credits remaining", "0.5 credits remaining") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 0.5 credits"),
         ]
         for name, lines, shown in cases:
             with self.subTest(name):
@@ -4448,13 +4463,20 @@ class DotUsageTests(unittest.TestCase):
                                              {"name": "5-hour limit", "left": 60, "resets": "Resets in 2h"}],
                                   "credits": None})
 
+    def test_a_reset_under_one_percentage_is_not_given_to_the_next_limit(self):
+        parsed = d.parse_dot_usage(["5-hour limit", "80% left", "Resets in 2h",
+                                    "A plan limit whose name runs past forty characters", "0% left", "Resets in 6d"])
+        self.assertEqual([(lim["left"], lim["resets"]) for lim in parsed["limits"]],
+                         [(80, "Resets in 2h"), (0, "Resets in 6d")])
+
     def test_a_used_up_limit_on_a_korean_page_names_its_reset_in_plain_ascii(self):
         self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A",
                                 "usage": ["사용량", "주간 한도", "6일 11시간 후 초기화", "0% 남음", "크레딧 0개 남음"]}},
                    url=DOT_LINK)
         res = self.usage()
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertRegex(res.stdout.strip(), r"^DOT_LIMIT DOT-A resets in 6d 11h \(주간 한도 0% left, 0 credits, read "
+        self.assertRegex(res.stdout.strip(), r"^DOT_LIMIT DOT-A Codex/Work usage used up, resets in 6d 11h \(주간 한도 0% left, "
+                                             r"0 credits, read "
                                              r"[0-9T:Z-]+\); action: wait for the reset or add credits at "
                                              r"https://chatgpt\.com/settings/usage$")
 
@@ -4508,6 +4530,9 @@ class DotOwnerScriptTests(unittest.TestCase):
             ("another account whose sidebar lists the dot",
              [{"account": OTHER_UUID, "state": "complete", "sidebar": [DOT_UUID, OTHER_UUID]}], "other"),
             ("a page that never names its account", [{"account": "", "state": "complete", "sidebar": [DOT_UUID]}], "none"),
+            ("a loading page shows the dot's id, then another account settles",
+             [{"account": DOT_UUID, "state": "loading", "sidebar": []},
+              {"account": OTHER_UUID, "state": "complete", "sidebar": []}], "other"),
         ]
         for name, pages, want in cases:
             with self.subTest(name):

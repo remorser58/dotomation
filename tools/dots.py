@@ -236,17 +236,17 @@ _DOT_JS_OWNER = r'''
 async function dotOwner(t) {
   // Which account this profile is signed in to. ChatGPT tags each page with the signed-in account's id
   // (<html data-theme-account-id>), which is the id in the dot's link. The dot link itself only redirects to the
-  // home page (seen 2026-12-05), so read it there: "match" when it is this dot's id, "other" once a loaded page has
-  // shown another id for 1 s, else "none". Only the signed-in account counts: a sidebar entry naming this dot
-  // could belong to a dot shared with another account.
+  // home page (seen 2026-12-05), so read it there, and decide only once a loaded page has shown the same id for 1 s:
+  // "match" when it is this dot's id, "other" when it is another, "none" when no id settles. Only the signed-in
+  // account counts: a sidebar entry naming this dot could belong to a dot shared with another account.
   await t.goto(REQ.home, { waitUntil: "commit" }).catch(() => {});
-  let settled = 0;
+  let last = "", settled = 0;
   for (let i = 0; i < 100; i++) {
     const s = await t.evaluate(() => [document.documentElement.getAttribute("data-theme-account-id") || "",
       document.readyState]).catch(() => ["", ""]);
-    if (s[0] === REQ.dot_id) return "match";
-    settled = (s[0] && s[1] === "complete") ? settled + 1 : 0;
-    if (settled >= 4) return "other";
+    settled = (s[0] && s[1] === "complete" && s[0] === last) ? settled + 1 : 0;
+    last = s[0];
+    if (settled >= 3) return s[0] === REQ.dot_id ? "match" : "other";
     await sleep(250);
   }
   return "none";
@@ -293,8 +293,14 @@ _DOT_JS_WRITE = r'''
 const out = { op: "write", status: "missing" };
 let t = await openTab("about:blank");
 try {
-  await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
-  const f = await dotField(t);
+  // The write runs in its own browser session: check the signed-in account again right before it.
+  const owner = await dotOwner(t);
+  let f = null;
+  if (owner !== "match") out.status = "owner";
+  else {
+    await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
+    f = await dotField(t);
+  }
   if (f && f.text !== REQ.expect) out.status = "changed";
   else if (f) {
     await t.locator("textarea").fill(REQ.text);
@@ -479,14 +485,15 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, 
     except OSError as exc:
         return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
                            f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
-    doc, err = _aside_page(aside, prof, {"op": "write", "settings": DOT_SETTINGS_URL, "expect": current,
-                                         "text": merged}, _DOT_JS_WRITE)
+    doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                         "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
     status = doc.get("status") if doc else None
     if status == "saved" and doc.get("readback") == merged:
         res["state"] = change
         return
     why = {"changed": "the instructions changed while syncing", "missing": "the instructions field did not load",
-           "no_save": "the Save button was not found", "saved": "the saved text did not read back the same"}
+           "no_save": "the Save button was not found", "saved": "the saved text did not read back the same",
+           "owner": f"Aside profile {prof[:8]} was no longer signed in to this dot's account, so nothing was written"}
     _dot_action(res, "write", f"{why.get(status, err)}; the text before is in {res['backup']}", f"run `{rerun}` again")
 
 
@@ -508,10 +515,10 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict
     return results
 
 
-# A dot that has used up its account's Codex/Work limit can still chat, but it cannot start new tasks in other
-# threads (a summoned subagent is one) until the limit resets: it then refuses or ignores main-session work and
-# nobody is told why. The usage page (https://chatgpt.com/settings/usage) lists each plan limit as its name, a
-# reset phrase and "N% left", plus the credit balance; credits keep work going past a limit. It is only read.
+# The account's plan limits (shared across Codex, Work, Workspace Agents and ChatGPT for Excel) and its credit
+# balance, as the usage page (https://chatgpt.com/settings/usage) lists them: each limit as its name, a reset phrase
+# and "N% left"; credits keep Work and Codex going past a limit. It is only read. Whether a used-up limit keeps a dot
+# from summoning a subagent is not established (OpenAI documents that a dot's own daily limit does).
 _USAGE_PCT = re.compile(r"^(\d{1,3})\s?%\s*(left|remaining|남음|used|사용됨)$", re.IGNORECASE)
 _USAGE_RESET = re.compile(r"^resets?\b|초기화|재설정", re.IGNORECASE)
 _USAGE_CREDITS = re.compile(r"^(\d[\d,]*(?:\.\d+)?)\s*([km])?\s+credits?\s+(?:remaining|left|available)$"
@@ -533,22 +540,29 @@ def parse_dot_usage(lines: List[str]) -> Dict[str, Any]:
         pct = int(m.group(1))
         left = 100 - pct if m.group(2).lower() in ("used", "사용됨") else pct
         name = resets = None
-        for prev in reversed(lines[max(0, i - 3):i]):
-            if resets is None and _USAGE_RESET.search(prev):
-                resets = prev
-            elif not _USAGE_PCT.match(prev) and len(prev) <= 40:
+        for j in range(i - 1, max(-1, i - 4), -1):
+            prev = lines[j]
+            if _USAGE_PCT.match(prev):
+                break  # what comes before it belongs to the limit above
+            if _USAGE_RESET.search(prev):
+                # A reset right under a percentage belongs to that limit ("80% left", "Resets in 2h").
+                if resets is None and not (j > 0 and _USAGE_PCT.match(lines[j - 1])):
+                    resets = prev
+            elif len(prev) <= 40:
                 name = prev
                 break
         if resets is None and i + 1 < len(lines) and _USAGE_RESET.search(lines[i + 1]):
             resets = lines[i + 1]
         limits.append({"name": _clean_oneline(name or "plan limit")[:60], "left": left,
                        "resets": _clean_oneline(resets)[:80] if resets else None})
-    credits = None
+    credits: Optional[float] = None
     for ln in lines:
         c = _USAGE_CREDITS.match(ln)
         if c:
             num, unit = (c.group(1), c.group(2)) if c.group(1) else (c.group(3), c.group(4))
-            credits = int(float(num.replace(",", "")) * {"k": 1_000, "m": 1_000_000}.get((unit or "").lower(), 1))
+            value = float(num.replace(",", "")) * {"k": 1_000, "m": 1_000_000}.get((unit or "").lower(), 1)
+            # Exact, never rounded: any balance above 0 keeps the dot working past a used-up limit.
+            credits = int(value) if value.is_integer() else value
             break
     return {"limits": limits, "credits": credits}
 
@@ -587,8 +601,8 @@ def _usage_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: st
                            f"open {DOT_USAGE_URL} in Aside profile {prof[:8]} and check the credit balance there")
     if used_up and credits == 0:
         res["state"] = "limit"
-        res["line"] = (f"DOT_LIMIT {dot} {' / '.join(_usage_resets(lim) for lim in used_up)} ({details}, {credit_text}, "
-                       f"read {stamp}); action: wait for the reset or add credits at {DOT_USAGE_URL}")
+        res["line"] = (f"DOT_LIMIT {dot} Codex/Work usage used up, {' / '.join(_usage_resets(lim) for lim in used_up)} "
+                       f"({details}, {credit_text}, read {stamp}); action: wait for the reset or add credits at {DOT_USAGE_URL}")
     else:
         res["state"] = "ok"
         shown = ", ".join(f"{lim['name']} {lim['left']}% left" for lim in parsed["limits"])
