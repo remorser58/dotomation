@@ -4216,6 +4216,12 @@ elif req["op"] == "read":
         prof["text"] += prof.get("edit_after_read", "")
         # The browser profile is signed in to another account by the time the write runs.
         prof["dot"] = prof.get("account_after_read", prof["dot"])
+        # A command run while the read is done and before any write: what a person does at that moment.
+        hook = prof.pop("run_after_read", None)
+        if hook:
+            import subprocess
+            p = subprocess.run(hook, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            st["after_read"] = {"rc": p.returncode, "out": p.stdout + p.stderr}
 elif "dot_id" in req and prof["dot"] != req["dot_id"]:
     out = {"op": "write", "status": "owner"}
 elif prof["text"] != req["expect"]:
@@ -4378,6 +4384,49 @@ class DotRulesTests(unittest.TestCase):
         on = self.install("--dot-rules", "DOT-A=on")
         self.assertIn("DOT_RULES DOT-A added ", on.stdout, on.stdout + on.stderr)
         self.assertEqual((len(self.writes()), self.text()), (1, own + "\n" + self.block + "\n"))
+
+    def test_a_sync_under_way_when_the_dot_is_set_off_writes_nothing(self):
+        own = "Mine; set off while dot-rules reads it.\n"
+        self.config(url=DOT_LINK)
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "run_after_read": [
+            sys.executable, SCRIPT, "init", "--yes", "--base", self.base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"]}})
+        res = self.dot_rules("--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = aside_state(self.env)["after_read"]
+        self.assertEqual(after["rc"], 0, after["out"])
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((self.writes(), self.text()), ([], own))
+
+    def test_another_id_linked_to_the_account_of_a_dot_set_off_is_off_too(self):
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False},
+                                        {"id": "DOT-B", "url": f"https://chatgpt.com/dots/{DOT_UUID}"}]}, fh)
+        res = self.dot_rules("--dot", "DOT-B", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+
+    def test_after_an_update_dots_set_off_are_decided_before_the_new_dots_py_runs(self):
+        log = os.path.join(self.tmp, "child.log")
+        child = os.path.join(self.tmp, "new_dots.py")
+        with open(child, "w", encoding="utf-8") as fh:
+            fh.write("import sys\n"
+                     f"open({log!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                     "print('DOT_RULES DOT-C unchanged pin=p sha=s')\n")
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False},
+                                        {"id": "DOT-B", "url": f"https://chatgpt.com/dots/{DOT_UUID}"},
+                                        {"id": "DOT-C", "url": f"https://chatgpt.com/dots/{OTHER_UUID}"}]}, fh)
+        out = io.StringIO()
+        d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True)
+        self.assertEqual(read(log).splitlines(), ["dot-rules --dot DOT-C"])
+        states = {ln.split()[1]: ln.split()[2].rstrip(":") for ln in out.getvalue().splitlines()}
+        self.assertEqual(states, {"DOT-A": "off", "DOT-B": "off", "DOT-C": "unchanged"})
 
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})

@@ -392,13 +392,58 @@ def dot_rules_dir() -> str:
     return os.path.expanduser(os.environ.get("DOTS_DOT_RULES_DIR") or "~/.dotomation/dot-rules")
 
 
-def _backup_dot_text(dot: str, text: str) -> str:
+def _dot_rules_folder() -> str:
+    """dot_rules_dir(), created if missing and checked to be a private folder of this user."""
     folder = dot_rules_dir()
     os.makedirs(folder, mode=0o700, exist_ok=True)
     st = os.lstat(folder)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise OSError(f"{folder} is not a folder of this user")
     os.chmod(folder, 0o700)
+    return folder
+
+
+@contextlib.contextmanager
+def dot_rules_lock():
+    """One lock for writing a dot's own instructions and for changing "dot_rules" in dots.json: a sync's last check of
+    the setting and its write happen while no `init --dot-rules` runs, so once init returns no sync still writes on
+    the old setting. A write holds it for at most one Aside call (ASIDE_TIMEOUT); a wait past that raises OSError."""
+    path = os.path.join(_dot_rules_folder(), ".lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + ASIDE_TIMEOUT + 30
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError(f"{path} is held by another dot-rules write") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _dot_link_account(d: Dict[str, Any]) -> Optional[str]:
+    """The account id in a dot's chat link (a dot's id is its account's id), or None without a valid link."""
+    url = d.get("url")
+    m = DOT_URL.fullmatch(url) if isinstance(url, str) else None
+    return m.group(1) if m else None
+
+
+def dot_rules_off(cfg: Dict[str, Any], d: Dict[str, Any]) -> bool:
+    """True when the owner keeps this dot's own instructions out of dot-rules: its entry sets "dot_rules": false, or
+    another entry whose link names the same account does (two local ids for one dot are one set of instructions)."""
+    acct = _dot_link_account(d)
+    for x in configured(cfg, "dots"):
+        if x.get("dot_rules") is False and (x.get("id") == d.get("id") or (acct and _dot_link_account(x) == acct)):
+            return True
+    return False
+
+
+def _backup_dot_text(dot: str, text: str) -> str:
+    folder = _dot_rules_folder()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = os.path.join(folder, f"{dot}-{stamp}.txt")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -460,8 +505,9 @@ def _owner_page(res: Dict[str, Any], aside: str, candidates: List[str], req: Dic
     return None
 
 
-def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
-    dot = res["dot"]
+def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], d: Dict[str, Any], check: bool, rerun: str,
+              base: str) -> None:
+    dot, url = res["dot"], d["url"]
     found = _owner_page(res, aside, candidates, {"op": "read", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
                                                   "settings": DOT_SETTINGS_URL}, _DOT_JS_READ, rerun)
     if found is None:
@@ -484,13 +530,31 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, 
     if isinstance(limit, int) and limit > 0 and len(merged.encode("utf-16-le")) // 2 > limit:
         return _dot_action(res, "too_long", f"with the block the instructions exceed the field's {limit} characters",
                            f"shorten the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
-    try:
-        res["backup"] = _backup_dot_text(dot, current)
-    except OSError as exc:
-        return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
-                           f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
-    doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
-                                         "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(dot_rules_lock())
+        except OSError as exc:
+            return _dot_action(res, "lock", f"cannot lock the dot-rules folder ({exc})",
+                               f"run `{rerun}` again once {dot_rules_dir()} is a private folder of yours that no other "
+                               "dot-rules run holds")
+        # The owner may have set the dot off (or linked it as another id that is off) while it was read: decide
+        # again from dots.json as it is now, under the lock `init --dot-rules` takes to change it.
+        cfg = load_json(os.path.join(base, "dots.json"))
+        if cfg is None:
+            return _dot_action(res, "config", "dots.json could not be read again before writing, so nothing was written",
+                               f"check {os.path.join(base, 'dots.json')}, then run `{rerun}`")
+        if dot_rules_off(cfg, d):
+            for k in ("chars", "profile"):
+                res.pop(k, None)
+            res["state"] = "off"
+            return
+        try:
+            res["backup"] = _backup_dot_text(dot, current)
+        except OSError as exc:
+            return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
+                               f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
+        doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                             "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
     status = doc.get("status") if doc else None
     if status == "saved" and doc.get("readback") == merged:
         res["state"] = change
@@ -501,26 +565,30 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, 
     _dot_action(res, "write", f"{why.get(status, err)}; the text before is in {res['backup']}", f"run `{rerun}` again")
 
 
-def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict[str, Any]]:
+def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False, base: Optional[str] = None) -> List[Dict[str, Any]]:
     """Check, and unless `check` fix, the rule block in each dot's own custom instructions. One result per dot:
-    `state` is unchanged/added/updated, missing/stale (check only), or action (a person must act; one reason and
-    one action). Nothing outside the block changes, and the text before a write is backed up first."""
+    `state` is unchanged/added/updated, missing/stale (check only), off (the owner keeps it out), or action (a person
+    must act; one reason and one action). Nothing outside the block changes, and the text before a write is backed
+    up first. `base` is the ops folder whose dots.json decides which dots are off (default: this tool's)."""
+    base = BASE if base is None else base
+    cfg = load_json(os.path.join(base, "dots.json")) or {}
     block = dot_rules_block()
     script = shlex.quote(os.path.abspath(__file__))
     ctx: Dict[str, Any] = {}
     results = []
     for d in dots:
         res = {"dot": d["id"], "pin": block["pin"], "sha": block["sha256"]}
-        if d.get("dot_rules") is False:
-            # The owner keeps this dot's own instructions out of dot-rules (dots.json "dot_rules": false): nothing
-            # opens Aside, reads the instructions or writes them, on any path (init, update, doctor, by hand).
+        if d.get("dot_rules") is False or dot_rules_off(cfg, d):
+            # The owner keeps this dot's own instructions out of dot-rules (dots.json "dot_rules": false, on this id
+            # or on another id linked to the same account): nothing opens Aside, reads the instructions or writes
+            # them, on any path (init, update, doctor, by hand).
             res["state"] = "off"
             results.append(res)
             continue
         rerun = f"python3 {script} dot-rules --dot {d['id']}"
         candidates = _dot_reach(d, res, rerun, ctx)
         if candidates is not None:
-            _sync_dot(res, ctx["aside"], candidates, d["url"], check, rerun)
+            _sync_dot(res, ctx["aside"], candidates, d, check, rerun, base)
         results.append(res)
     return results
 
@@ -683,14 +751,25 @@ def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
 def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
                             linked_only: bool = False) -> None:
     """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
-    freshly installed dots.py syncs in a child process, because this process still holds the old rule text."""
-    dots = [x for x in configured(load_json(os.path.join(base, "dots.json")) or {}, "dots")
+    freshly installed dots.py syncs in a child process, because this process still holds the old rule text. Dots the
+    owner keeps out are decided here, so the child is never asked about them."""
+    cfg = load_json(os.path.join(base, "dots.json")) or {}
+    dots = [x for x in configured(cfg, "dots")
             if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
     if not dots:
         return
     if updated_script is None:
-        lines = dot_rules_lines(sync_dot_rules(dots))
+        lines = dot_rules_lines(sync_dot_rules(dots, base=base))
     else:
+        block = dot_rules_block()
+        off = [x for x in dots if dot_rules_off(cfg, x)]
+        lines = dot_rules_lines([{"dot": x["id"], "pin": block["pin"], "sha": block["sha256"], "state": "off"} for x in off])
+        dots = [x for x in dots if x not in off]
+        for line in lines:
+            print(line, file=stream, flush=True)
+        if not dots:
+            return
+        lines = []
         args = [sys.executable, str(updated_script), "dot-rules"]
         for x in dots:
             args += ["--dot", x["id"]]
@@ -4041,16 +4120,24 @@ def init(a):
     path = os.path.join(base, "dots.json")
     data = json.dumps(cfg, ensure_ascii=False, indent=1) + "\n"
     current = None
-    fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
-    if fd is not None:
-        try:
-            with os.fdopen(fd, "rb") as raw:
-                blob = raw.read(MAX_JSON_BYTES + 1)
-                current = blob.decode("utf-8") if len(blob) <= MAX_JSON_BYTES else None
-        except (OSError, UnicodeDecodeError):
-            current = None
-    if current != data:
-        write_atomic(path, data)
+    with contextlib.ExitStack() as held:
+        if rules_specs:
+            # Changing "dot_rules" waits for a dot-rules write in progress, which checks the setting again under the
+            # same lock: once init returns, no sync writes a dot's instructions on the old setting.
+            try:
+                held.enter_context(dot_rules_lock())
+            except OSError as exc:
+                die(f"cannot change dot_rules now ({exc}); run the same init again")
+        fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
+        if fd is not None:
+            try:
+                with os.fdopen(fd, "rb") as raw:
+                    blob = raw.read(MAX_JSON_BYTES + 1)
+                    current = blob.decode("utf-8") if len(blob) <= MAX_JSON_BYTES else None
+            except (OSError, UnicodeDecodeError):
+                current = None
+        if current != data:
+            write_atomic(path, data)
     print(f"INIT base={base}")
     if os.path.abspath(base) != os.path.abspath(default_base()):
         print(f"INIT export DOTS_OPS_BASE={shlex.quote(base)} (every other command resolves this folder)")

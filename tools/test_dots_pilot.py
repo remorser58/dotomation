@@ -175,6 +175,45 @@ class DotsPilotTests(unittest.TestCase):
         self.assertIn("DOCTOR PASS dot_rules: DOT-A off ", off.stdout)
         self.assertEqual((aside_state(env)["calls"], aside_state(env)["profiles"][PROFILE_A]["text"]), ([], "x"))
 
+    def test_doctor_decides_a_dot_set_off_before_the_pinned_dots_py_runs(self):
+        from test_dots import DOT_LINK, DOT_UUID, OTHER_UUID
+        log = os.path.join(self.tmp, "pinned.log")
+        pinned = os.path.join(self.tmp, "pinned_dots.py")
+        pathlib.Path(pinned).write_text(
+            "import json, sys\n"
+            f"open({log!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "print(json.dumps({'v': 1, 'dots': [{'dot': 'DOT-A', 'state': 'added', 'pin': 'p', 'sha': 's'}]}))\n",
+            encoding="utf-8")
+        cfg = {"dot": "DOT-A", "dots_sha256": hashlib.sha256(pathlib.Path(pinned).read_bytes()).hexdigest()}
+        os.makedirs(self.ops_base)
+        dots_json = os.path.join(self.ops_base, "dots.json")
+
+        def doctor():
+            checks = []
+            dp._doctor_dot_rules(cfg, pinned, self.ops_base, lambda name, ok, detail: checks.append((name, ok)))
+            runs = pathlib.Path(log).read_text(encoding="utf-8").splitlines() if os.path.exists(log) else []
+            if os.path.exists(log):
+                os.remove(log)
+            return checks, len(runs)
+
+        alias = f"https://chatgpt.com/dots/{DOT_UUID}"
+        cases = [
+            ("own id off", [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False}], ([("dot_rules", True)], 0)),
+            ("same account off", [{"id": "DOT-X", "url": alias, "dot_rules": False}, {"id": "DOT-A", "url": DOT_LINK}],
+             ([("dot_rules", True)], 0)),
+            ("on", [{"id": "DOT-A", "url": DOT_LINK},
+                    {"id": "DOT-Y", "url": f"https://chatgpt.com/dots/{OTHER_UUID}", "dot_rules": False}],
+             ([("dot_rules", True)], 1)),
+        ]
+        for name, dots, expected in cases:
+            with self.subTest(name):
+                _write_json(dots_json, {"v": 1, "dots": dots})
+                self.assertEqual(doctor(), expected)
+        # A dots.json the pilot cannot read: the check fails and the pinned dots.py does not run.
+        os.remove(dots_json)
+        os.mkdir(dots_json)
+        self.assertEqual(doctor(), ([("dot_rules", False)], 0))
+
     def test_nonce_sentinel_rejects_forgery_and_once_dispatches_with_cooldown(self):
         chat_log = os.path.join(self.tmp, "chat.log")
         notify_log = os.path.join(self.tmp, "notify.log")

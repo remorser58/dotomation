@@ -1899,12 +1899,47 @@ def _doctor_host_commands(cfg, add_check):
         add_check("daemon_heal_cmd", False, "heal is on without heal_cmd and launchctl exists only on macOS; set daemon_health.heal_cmd")
 
 
+_DOT_LINK_ACCOUNT_RE = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+                                  r"(?:~[0-9a-f]{8,64})?\Z")
+
+
+def _dot_rules_off_here(ops_base, dot):
+    """(off, why) from ops_base/dots.json as the pilot reads it itself: off when the dot's entry, or another entry
+    whose chat link names the same account, sets "dot_rules": false. A dots.json that exists but cannot be read
+    gives `why` (nothing is written on a setting the pilot cannot see)."""
+    path = os.path.join(ops_base, "dots.json")
+    try:
+        doc = _load_private_json(path, ops_base, default={}, require_strict_mode=False)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        return True, f"cannot read {path} ({exc.__class__.__name__}), so dot-rules did not run"
+    entries = [x for x in (doc.get("dots") if isinstance(doc, dict) else None) or [] if isinstance(x, dict)]
+
+    def account(x):
+        m = _DOT_LINK_ACCOUNT_RE.fullmatch(x["url"]) if isinstance(x.get("url"), str) else None
+        return m.group(1) if m else None
+
+    acct = next((a for a in (account(x) for x in entries if x.get("id") == dot) if a), None)
+    for x in entries:
+        if x.get("dot_rules") is False and (x.get("id") == dot or (acct and account(x) == acct)):
+            return True, None
+    return False, None
+
+
 def _doctor_dot_rules(cfg, dots_py, ops_base, add_check):
     """The pinned dots.py checks, and fixes, the assignment rule block in this pilot's dot's own custom
     instructions. Checked only when dots.json gives the dot a chat link: like the other checks, doctor looks at
-    what the config uses."""
+    what the config uses. A dot the owner keeps out is decided here, before the pinned dots.py runs, so an older
+    pinned dots.py that does not know the setting never reads or writes it."""
     dot = cfg.get("dot")
     if not isinstance(dot, str):
+        return
+    off, why = _dot_rules_off_here(ops_base, dot)
+    if why:
+        add_check("dot_rules", False, f"{dot}: {why}; fix its permissions, then run doctor again")
+        return
+    if off:
+        add_check("dot_rules", True, f"{dot} off (dots.json sets dot_rules false; its own instructions are not read "
+                  "or written)")
         return
     try:
         proc = _run_dots(dots_py, ops_base, ["dot-rules", "--dot", dot, "--json"],
