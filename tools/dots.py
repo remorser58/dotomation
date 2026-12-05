@@ -87,6 +87,14 @@ Owner side (the dot root is not trusted):
 Self-driving multi-track loops (Mode 1 `dots-only`, zero external session):
   dots.py loop <init|enqueue|claim|progress|complete|block|pause|resume|status> ...
 
+Dot usage limit (read only):
+  dots.py dot-usage [--dot ID]... [--json]
+      Reads each dot's https://chatgpt.com/settings/usage through the Aside profile signed in to its
+      account (the same profile check as dot-rules) and prints one line per dot: DOT_LIMIT when a
+      plan limit is at 0% with no credits (the dot cannot start new subagent work until it resets),
+      DOT_USAGE ok otherwise, or DOT_USAGE unreadable with the one action when the page cannot be
+      read. It never clicks anything: no credit purchase, reset or account switch.
+
 Setup (once per machine; idempotent, adds only):
   dots.py init [--mode 1|dots-only|2|sub-dots] [--base DIR] [--dot ID]... [--project ID=MAIN]...
       [--host LABEL=PURPOSE]... [--wake-cmd ARGV-JSON] [--notify-cmd ARGV-JSON] [--yes]
@@ -193,12 +201,14 @@ def merge_dot_rules(current: str) -> Tuple[str, str]:
 # The dot's own custom instructions have no API: ChatGPT edits them at Settings > Personalization (the dot custom
 # instructions field). The automatic route is a browser already signed in to the dot's account, driven through the
 # Aside CLI (`aside repl --profile`). dots.json gives each dot its chat link (`url`) and optionally the Aside profile
-# (`aside_profile`). A profile is written only after that link opens the same dot in it, so a profile signed in to
-# another account is never touched; the block text itself never comes from dots.json.
+# (`aside_profile`). A profile is read further or written only after its pages show it is signed in to that dot's
+# account, so a profile signed in to another account is never touched; the block text never comes from dots.json.
 DOT_URL = re.compile(r"^https://chatgpt\.com/dots/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
                      r"(?:~[0-9a-f]{8,64})?\Z")
 ASIDE_PROFILE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+DOT_HOME_URL = "https://chatgpt.com/"
 DOT_SETTINGS_URL = "https://chatgpt.com/settings/personalization?instructions=dot"
+DOT_USAGE_URL = "https://chatgpt.com/settings/usage"
 DOT_SAVE_LABELS = ("저장", "Save", "保存", "儲存", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva", "Сохранить")
 DOT_RULES_FINE = ("unchanged", "added", "updated")
 ASIDE_TIMEOUT = 150
@@ -221,28 +231,60 @@ async function dotField(t) {
   return null;
 }
 '''
+_DOT_JS_OWNER = r'''
+async function dotOwner(t) {
+  // Which account this profile is signed in to. ChatGPT tags each page with the signed-in account's id
+  // (<html data-theme-account-id>), which is the id in the dot's link, and lists the dot in the sidebar as
+  // builtin:orbit:<id>. The dot link itself only redirects to the home page (seen 2026-12-05), so read both
+  // there: "match" when either names this dot, "other" once the page has settled with its sidebar loaded for
+  // another account, else "none".
+  await t.goto(REQ.home, { waitUntil: "commit" }).catch(() => {});
+  let settled = 0;
+  for (let i = 0; i < 100; i++) {
+    const s = await t.evaluate((id) => [document.documentElement.getAttribute("data-theme-account-id") || "",
+      !!document.querySelector('[data-sidebar-destination^="builtin:orbit:' + id + '"]'), document.readyState,
+      document.querySelectorAll("[data-sidebar-destination]").length], REQ.dot_id).catch(() => ["", false, "", 0]);
+    if (s[1] || s[0] === REQ.dot_id) return "match";
+    settled = (s[0] && s[2] === "complete" && s[3] > 0) ? settled + 1 : 0;
+    if (settled >= 4) return "other";
+    await sleep(250);
+  }
+  return "none";
+}
+'''
 _DOT_JS_READ = r'''
 const out = { op: "read", dot: "none" };
 const t = await openTab("about:blank");
 try {
-  await t.goto(REQ.url, { waitUntil: "commit" }).catch(() => {});
-  // A link to a dot this account does not own redirects to the account's own dot, so wait until the path
-  // has stayed the same for 0.75 s with the page loaded and its composer shown.
-  let prev = null, same = 0;
-  for (let i = 0; i < 100 && same < 3; i++) {
-    const s = await t.evaluate(() => [location.pathname, document.readyState,
-      !!document.querySelector("[role=textbox], textarea, [contenteditable=true]")]).catch(() => ["", "", false]);
-    same = (s[1] === "complete" && s[2] && s[0] === prev) ? same + 1 : 0;
-    prev = s[0];
-    await sleep(250);
-  }
-  // Only a path that settled counts: a page stuck at the requested link must not pass for its owner.
-  const m = same >= 3 ? /^\/dots\/([0-9a-f-]{36})(~|$)/.exec(prev || "") : null;
-  if (m) out.dot = m[1] === REQ.dot_id ? "match" : "other";
+  out.dot = await dotOwner(t);
   if (out.dot === "match") {
     await t.goto(REQ.settings, { waitUntil: "commit" }).catch(() => {});
     const f = await dotField(t);
     if (f) { out.text = f.text; out.maxlength = f.maxlength; }
+  }
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''
+_DOT_JS_USAGE = r'''
+const out = { op: "usage", dot: "none" };
+const t = await openTab("about:blank");
+try {
+  out.dot = await dotOwner(t);
+  if (out.dot === "match") {
+    // Read only: open the account's usage page and take its visible text once it shows a percentage and has
+    // stayed the same for 1.5 s (at most 30 s). Nothing on the page is clicked.
+    await t.goto(REQ.usage, { waitUntil: "commit" }).catch(() => {});
+    let prev = -1, same = 0, r = ["", ""];
+    for (let i = 0; i < 120; i++) {
+      r = await t.evaluate(() => [location.pathname, (document.body && document.body.innerText) || "",
+        document.readyState]).catch(() => ["", "", ""]);
+      same = (r[2] === "complete" && r[1].length > 0 && r[1].length === prev) ? same + 1 : 0;
+      prev = r[1].length;
+      if (same >= 6 && /\d\s?%/.test(r[1])) break;
+      await sleep(250);
+    }
+    out.path = r[0];
+    out.lines = r[1].split("\n").map(x => x.trim()).filter(Boolean).slice(0, 400).map(x => x.slice(0, 200));
   }
 } finally { await t.close().catch(() => {}); }
 console.log("DOT_RULES_RESULT " + JSON.stringify(out));
@@ -307,7 +349,7 @@ def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tup
 
 
 def _aside_page(aside: str, profile: str, req: Dict[str, Any], body: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    script = "const REQ = " + json.dumps(req, ensure_ascii=True) + ";\n" + _DOT_JS_FIELD + body
+    script = "const REQ = " + json.dumps(req, ensure_ascii=True) + ";\n" + _DOT_JS_FIELD + _DOT_JS_OWNER + body
     rc, out, err = _aside_run(aside, ["repl", "--profile", profile, "--file", "-"], script)
     # Split on "\n" only: JSON.stringify leaves U+2028, U+2029 and U+0085 raw, and splitlines() would cut there.
     for line in reversed(out.split("\n") if rc == 0 else []):
@@ -359,24 +401,62 @@ def _dot_action(res: Dict[str, Any], code: str, reason: str, action: str) -> Non
     res.update(state="action", code=code, reason=reason, action=action)
 
 
-def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
-    dot = res["dot"]
-    found, seen = None, []
+def _dot_reach(d: Dict[str, Any], res: Dict[str, Any], rerun: str, ctx: Dict[str, Any]) -> Optional[List[str]]:
+    """The connected Aside profiles that may own dot `d` (its pinned profile, else every connected one), or None
+    once `res` names the one action a person must take. `ctx` keeps the Aside CLI and its profile list across dots."""
+    dot, url, pinned = d["id"], d.get("url"), d.get("aside_profile")
+    script = shlex.quote(os.path.abspath(__file__))
+    if not (isinstance(url, str) and DOT_URL.fullmatch(url)):
+        _dot_action(res, "no_link", "dots.json has no chat link for this dot",
+                    f"run `python3 {script} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
+        return None
+    if pinned is not None and not (isinstance(pinned, str) and ASIDE_PROFILE.fullmatch(pinned)):
+        _dot_action(res, "bad_profile", "aside_profile is not an Aside profile id",
+                    f"run `python3 {script} init --yes --aside-profile {dot}=<id from aside host profiles>`")
+        return None
+    if "aside" not in ctx:
+        ctx["aside"] = aside_bin() or ""
+        ctx["connected"], ctx["perr"] = _aside_connected(ctx["aside"]) if ctx["aside"] else (None, "")
+    if not ctx["aside"]:
+        _dot_action(res, "no_aside", "the Aside CLI is not on this computer",
+                    f"run `{rerun}` on the computer where Aside is signed in to {dot}'s ChatGPT account")
+        return None
+    if ctx["connected"] is None:
+        _dot_action(res, "profiles", f"cannot list Aside profiles ({ctx['perr']})", f"start Aside, then run `{rerun}`")
+        return None
+    if pinned and pinned not in ctx["connected"]:
+        _dot_action(res, "not_connected", f"Aside profile {pinned[:8]} is not connected",
+                    f"open that Aside Browser profile, then run `{rerun}`")
+        return None
+    return [pinned] if pinned else ctx["connected"]
+
+
+def _owner_page(res: Dict[str, Any], aside: str, candidates: List[str], req: Dict[str, Any], body: str,
+                rerun: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """(profile, page result) from the first candidate profile in which the dot's link opens that dot itself, so a
+    profile signed in to another account is never read further or written; None once `res` names the action."""
+    seen = []
     for prof in candidates:
-        doc, err = _aside_page(aside, prof, {"op": "read", "url": url, "dot_id": DOT_URL.fullmatch(url).group(1),
-                                             "settings": DOT_SETTINGS_URL}, _DOT_JS_READ)
+        doc, err = _aside_page(aside, prof, req, body)
         if doc is None:
             seen.append(f"{prof[:8]}: {err}")
         elif doc.get("dot") == "match":
-            found = (prof, doc)
-            break
+            res["profile"] = prof[:8]
+            return prof, doc
         else:
             seen.append(f"{prof[:8]} opens {'another dot' if doc.get('dot') == 'other' else 'no dot'}")
+    _dot_action(res, "no_owner", "no connected Aside profile opens this dot (" + "; ".join(seen or ["none connected"]) + ")",
+                f"sign {res['dot']}'s ChatGPT account in to an Aside Browser profile, then run `{rerun}`")
+    return None
+
+
+def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
+    dot = res["dot"]
+    found = _owner_page(res, aside, candidates, {"op": "read", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                                  "settings": DOT_SETTINGS_URL}, _DOT_JS_READ, rerun)
     if found is None:
-        return _dot_action(res, "no_owner", "no connected Aside profile opens this dot (" + "; ".join(seen or ["none connected"]) + ")",
-                           f"sign {dot}'s ChatGPT account in to an Aside Browser profile, then run `{rerun}`")
+        return
     prof, doc = found
-    res["profile"] = prof[:8]
     current = doc.get("text")
     if not isinstance(current, str):
         return _dot_action(res, "field", "the dot custom instructions field did not load",
@@ -416,34 +496,136 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict
     one action). Nothing outside the block changes, and the text before a write is backed up first."""
     block = dot_rules_block()
     script = shlex.quote(os.path.abspath(__file__))
-    aside, connected, perr, results = None, None, "", []
+    ctx: Dict[str, Any] = {}
+    results = []
     for d in dots:
-        dot, url, pinned = d["id"], d.get("url"), d.get("aside_profile")
-        res = {"dot": dot, "pin": block["pin"], "sha": block["sha256"]}
-        rerun = f"python3 {script} dot-rules --dot {dot}"
-        if not (isinstance(url, str) and DOT_URL.fullmatch(url)):
-            _dot_action(res, "no_link", "dots.json has no chat link for this dot",
-                        f"run `python3 {script} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
-        elif pinned is not None and not (isinstance(pinned, str) and ASIDE_PROFILE.fullmatch(pinned)):
-            _dot_action(res, "bad_profile", "aside_profile is not an Aside profile id",
-                        f"run `python3 {script} init --yes --aside-profile {dot}=<id from aside host profiles>`")
-        else:
-            if aside is None:
-                aside = aside_bin() or ""
-                if aside:
-                    connected, perr = _aside_connected(aside)
-            if not aside:
-                _dot_action(res, "no_aside", "the Aside CLI is not on this computer",
-                            f"run `{rerun}` on the computer where Aside is signed in to {dot}'s ChatGPT account")
-            elif connected is None:
-                _dot_action(res, "profiles", f"cannot list Aside profiles ({perr})", f"start Aside, then run `{rerun}`")
-            elif pinned and pinned not in connected:
-                _dot_action(res, "not_connected", f"Aside profile {pinned[:8]} is not connected",
-                            f"open that Aside Browser profile, then run `{rerun}`")
-            else:
-                _sync_dot(res, aside, [pinned] if pinned else connected, url, check, rerun)
+        res = {"dot": d["id"], "pin": block["pin"], "sha": block["sha256"]}
+        rerun = f"python3 {script} dot-rules --dot {d['id']}"
+        candidates = _dot_reach(d, res, rerun, ctx)
+        if candidates is not None:
+            _sync_dot(res, ctx["aside"], candidates, d["url"], check, rerun)
         results.append(res)
     return results
+
+
+# A dot that has used up its account's Codex/Work limit can still chat, but it cannot start new tasks in other
+# threads (a summoned subagent is one) until the limit resets: it then refuses or ignores main-session work and
+# nobody is told why. The usage page (https://chatgpt.com/settings/usage) lists each plan limit as its name, a
+# reset phrase and "N% left", plus the credit balance; credits keep work going past a limit. It is only read.
+_USAGE_PCT = re.compile(r"^(\d{1,3})\s?%\s*(left|remaining|남음|used|사용됨)$", re.IGNORECASE)
+_USAGE_RESET = re.compile(r"^resets?\b|초기화|재설정", re.IGNORECASE)
+_USAGE_CREDITS = re.compile(r"^([\d,]+)\s+credits?\s+remaining$|^크레딧\s*([\d,]+)\s*개?\s*남음$", re.IGNORECASE)
+
+
+def parse_dot_usage(lines: List[str]) -> Dict[str, Any]:
+    """The plan limits and credit balance in the usage page's visible text: each limit's name, percent left and
+    reset phrase as the page words it (no clock is assumed), and the credits remaining (None when not shown)."""
+    limits = []
+    for i, ln in enumerate(lines):
+        m = _USAGE_PCT.match(ln)
+        if not m or int(m.group(1)) > 100:
+            continue
+        pct = int(m.group(1))
+        left = 100 - pct if m.group(2).lower() in ("used", "사용됨") else pct
+        name = resets = None
+        for prev in reversed(lines[max(0, i - 3):i]):
+            if resets is None and _USAGE_RESET.search(prev):
+                resets = prev
+            elif not _USAGE_PCT.match(prev) and len(prev) <= 40:
+                name = prev
+                break
+        if resets is None and i + 1 < len(lines) and _USAGE_RESET.search(lines[i + 1]):
+            resets = lines[i + 1]
+        limits.append({"name": _clean_oneline(name or "plan limit")[:60], "left": left,
+                       "resets": _clean_oneline(resets)[:80] if resets else None})
+    credits = None
+    for ln in lines:
+        c = _USAGE_CREDITS.match(ln)
+        if c:
+            credits = int((c.group(1) or c.group(2)).replace(",", ""))
+            break
+    return {"limits": limits, "credits": credits}
+
+
+def _usage_resets(lim: Dict[str, Any]) -> str:
+    phrase = lim.get("resets")
+    if not phrase:
+        return "resets at a time the usage page does not show"
+    return phrase[0].lower() + phrase[1:] if phrase.lower().startswith("reset") else f"resets: {phrase}"
+
+
+def _usage_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: str) -> None:
+    dot = res["dot"]
+    path = doc.get("path") if isinstance(doc.get("path"), str) else ""
+    if not path.startswith("/settings/usage"):
+        return _dot_action(res, "usage_page", f"the usage page did not open (it went to {_clean_oneline(path)[:60] or 'nothing'}, "
+                           "so the account may be signed out)",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]}, sign in if it asks, then run `{rerun}`")
+    parsed = parse_dot_usage([x for x in doc.get("lines") or [] if isinstance(x, str)])
+    if not parsed["limits"]:
+        return _dot_action(res, "usage_layout", "the usage page shows no plan limit this reader knows",
+                           f"open {DOT_USAGE_URL} in Aside profile {prof[:8]} and read the limits there")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    credits = parsed["credits"]
+    credit_text = "credits not shown" if credits is None else f"{credits} credits"
+    used_up = [lim for lim in parsed["limits"] if lim["left"] == 0]
+    res.update(limits=parsed["limits"], credits=credits, read_at=stamp)
+    if used_up and not credits:
+        res["state"] = "limit"
+        details = ", ".join(f"{lim['name']} 0% left" for lim in used_up)
+        res["line"] = (f"DOT_LIMIT {dot} {' / '.join(_usage_resets(lim) for lim in used_up)} ({details}, {credit_text}, "
+                       f"read {stamp}); action: wait for the reset or add credits at {DOT_USAGE_URL}")
+    else:
+        res["state"] = "ok"
+        shown = ", ".join(f"{lim['name']} {lim['left']}% left" for lim in parsed["limits"])
+        res["line"] = f"DOT_USAGE {dot} ok ({shown}, {credit_text}, read {stamp})"
+
+
+def read_dot_usage(dots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Read each dot's usage page through the Aside profile its link opens. One result per dot, with `state`
+    limit (a plan limit at 0% and no credits), ok, or action (the page could not be read; one reason and one
+    action), and `line`, the one line to print."""
+    script = shlex.quote(os.path.abspath(__file__))
+    ctx: Dict[str, Any] = {}
+    results = []
+    for d in dots:
+        res = {"dot": d["id"]}
+        rerun = f"python3 {script} dot-usage --dot {d['id']}"
+        candidates = _dot_reach(d, res, rerun, ctx)
+        found = None if candidates is None else _owner_page(
+            res, ctx["aside"], candidates,
+            {"op": "usage", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(d["url"]).group(1), "usage": DOT_USAGE_URL},
+            _DOT_JS_USAGE, rerun)
+        if found is not None:
+            _usage_result(res, found[1], found[0], rerun)
+        if res["state"] == "action":
+            res["line"] = f"DOT_USAGE {res['dot']} unreadable: {res['reason']}; action: {res['action']}"
+        results.append(res)
+    return results
+
+
+def dot_usage_command(a) -> int:
+    dots = {x["id"]: x for x in configured(config(), "dots") if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"])}
+    want = list(dict.fromkeys(token("dot", x) for x in a.dot)) if a.dot else list(dots)
+    if not want:
+        die("no dots in dots.json; run `dots.py init --dot ID --dot-url ID=LINK` first")
+    read = {r["dot"]: r for r in read_dot_usage([dots[w] for w in want if w in dots])}
+    script = shlex.quote(os.path.abspath(__file__))
+    results = []
+    for w in want:
+        res = read.get(w)
+        if res is None:
+            res = {"dot": w}
+            _dot_action(res, "not_configured", "this dot is not in dots.json",
+                        f"run `python3 {script} init --yes --dot {w} --dot-url {w}=https://chatgpt.com/dots/<id>`")
+            res["line"] = f"DOT_USAGE {w} unreadable: {res['reason']}; action: {res['action']}"
+        results.append(res)
+    if a.json:
+        print(json.dumps({"v": 1, "dots": results}, ensure_ascii=False))
+    else:
+        for res in results:
+            print(res["line"], flush=True)
+    return 0 if all(r["state"] == "ok" for r in results) else 1
 
 
 def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
@@ -5657,14 +5839,18 @@ def main(argv):
     dr.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
     dr.add_argument("--check", action="store_true", help="report missing or stale blocks without writing")
     dr.add_argument("--json", action="store_true")
+    du = sub.add_parser("dot-usage", help="read each dot's Codex/Work usage limit (read only) and name the action when it is used up")
+    du.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
+    du.add_argument("--json", action="store_true")
     u = sub.add_parser("update", help="check for or install the latest release now")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
     announce_rules(a)
     code = {"tick": tick, "board": board, "memo": memo, "send": send, "inbox": inbox, "read": read,
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
-            "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt", "dot-rules"):
+            "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command,
+            "dot-usage": dot_usage_command}[a.cmd](a)
+    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage"):
         try:
             auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
         except (Exception, KeyboardInterrupt):

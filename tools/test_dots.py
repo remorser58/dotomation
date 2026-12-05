@@ -4184,8 +4184,8 @@ class UnattendedLoopTests(Base):
         self.assertIn("loop enqueue DOT-A b --title '[a] make it'", line)
 
 
-# An Aside CLI stand-in: each profile's dot and its custom instructions live in a JSON file, and it answers the
-# read and write requests dots.py sends the page (the `const REQ = {...};` first line of the script).
+# An Aside CLI stand-in: each profile's dot, its custom instructions and its usage page text live in a JSON file,
+# and it answers the read, write and usage requests dots.py sends the page (the `const REQ = {...};` first line).
 FAKE_ASIDE = r'''
 import json, os, re, sys
 path = os.environ["FAKE_ASIDE_STATE"]
@@ -4204,7 +4204,11 @@ if not prof or not prof["connected"]:
     sys.exit(1)
 req = json.loads(re.match(r"const REQ = (.*);\n", script).group(1))
 st["calls"].append([pid, req["op"]])
-if req["op"] == "read":
+if req["op"] == "usage":
+    out = {"op": "usage", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
+    if out["dot"] == "match":
+        out.update(path=prof.get("usage_path", "/settings/usage"), lines=prof.get("usage", []))
+elif req["op"] == "read":
     out = {"op": "read", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
     if out["dot"] == "match":
         out.update(text=prof["text"], maxlength=prof.get("maxlength", -1))
@@ -4350,6 +4354,93 @@ class DotRulesTests(unittest.TestCase):
         res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
         self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.base, "dots.json")))
+
+
+# The usage page's visible text, line by line, in the layout ChatGPT showed on 2026-12-05 (values made up).
+USAGE_SPENT = ["Usage", "Track your usage and check your limits", "Plan limits",
+               "Shared across Codex, Work, Workspace Agents, and ChatGPT for Excel. Chat conversations are not included.",
+               "Weekly limit", "Resets in 5d 23h", "0% left", "Usage limit resets", "Available", "0",
+               "Credits", "0 credits remaining", "Current balance"]
+
+
+class DotUsageTests(unittest.TestCase):
+    """`dots.py dot-usage` reads a dot's account usage page and says in one line whether the dot can start new
+    subagent work: DOT_LIMIT with the reset and the action when a limit is used up and no credits are left, DOT_USAGE
+    ok otherwise, DOT_USAGE unreadable with one action when the page cannot be read. It only reads."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        os.makedirs(self.base)
+
+    def setup(self, profiles, **dot):
+        self.env = fake_aside(self.tmp, profiles)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def usage(self, *extra):
+        return run(["dot-usage", *extra], self.base, env=self.env, timeout=60)
+
+    def test_a_used_up_limit_is_one_line_with_its_reset_and_action_and_nothing_is_written(self):
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B", "usage": ["99% left"]},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A", "usage": USAGE_SPENT}}, url=DOT_LINK)
+        res = self.usage()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        [line] = res.stdout.splitlines()
+        self.assertRegex(line, r"^DOT_LIMIT DOT-A resets in 5d 23h \(Weekly limit 0% left, 0 credits, read "
+                               r"\d{4}-\d\d-\d\dT\d\d:\d\dZ\); action: wait for the reset or add credits at "
+                               r"https://chatgpt\.com/settings/usage$")
+        state = aside_state(self.env)
+        self.assertEqual({op for _, op in state["calls"]}, {"usage"})
+        self.assertEqual([p["text"] for p in state["profiles"].values()], ["B", "A"])
+        doc = json.loads(self.usage("--json").stdout)["dots"][0]
+        self.assertEqual((doc["state"], doc["profile"], doc["credits"]), ("limit", PROFILE_A[:8], 0))
+        self.assertEqual(doc["limits"], [{"name": "Weekly limit", "left": 0, "resets": "Resets in 5d 23h"}])
+
+    def test_usage_left_or_credits_left_keep_the_dot_working(self):
+        cases = [
+            ("left", [ln.replace("0% left", "35% left") for ln in USAGE_SPENT], "Weekly limit 35% left, 0 credits"),
+            ("credits", [ln.replace("0 credits remaining", "1,200 credits remaining") for ln in USAGE_SPENT],
+             "Weekly limit 0% left, 1200 credits"),
+        ]
+        for name, lines, shown in cases:
+            with self.subTest(name):
+                self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A", "usage": lines}},
+                           url=DOT_LINK, aside_profile=PROFILE_A)
+                res = self.usage()
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertRegex(res.stdout.strip(), rf"^DOT_USAGE DOT-A ok \({shown}, read [0-9T:Z-]+\)$")
+
+    def test_a_page_it_cannot_read_gets_one_unreadable_line_with_one_action(self):
+        a = {"connected": True, "dot": DOT_UUID, "text": "A", "usage": USAGE_SPENT}
+        cases = [
+            ("no_link", {}, {PROFILE_A: a}, {}),
+            ("no_aside", {"url": DOT_LINK}, {PROFILE_A: a}, {"DOTS_ASIDE": os.path.join(self.tmp, "no-such-aside")}),
+            ("no_owner", {"url": DOT_LINK}, {PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"}}, {}),
+            ("usage_page", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage_path": "/auth/login"}}, {}),
+            ("usage_layout", {"url": DOT_LINK}, {PROFILE_A: {**a, "usage": ["Usage", "Something new"]}}, {}),
+        ]
+        for code, dot, profiles, env in cases:
+            with self.subTest(code=code):
+                self.setup(profiles, **dot)
+                self.env.update(env)
+                res = self.usage()
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                [line] = res.stdout.splitlines()
+                self.assertRegex(line, r"^DOT_USAGE DOT-A unreadable: .+; action: .+$")
+                self.assertEqual(json.loads(self.usage("--json").stdout)["dots"][0]["code"], code)
+        self.setup({PROFILE_A: a}, url=DOT_LINK)
+        res = self.usage("--dot", "DOT-Z")
+        self.assertEqual((res.returncode, res.stdout.split(":")[0]), (1, "DOT_USAGE DOT-Z unreadable"))
+
+    def test_other_wordings_of_a_limit_are_read(self):
+        parsed = d.parse_dot_usage(["주간 한도", "6일 11시간 후 초기화", "0% 남음", "5-hour limit", "40% used",
+                                    "Resets in 2h"])
+        self.assertEqual(parsed, {"limits": [{"name": "주간 한도", "left": 0, "resets": "6일 11시간 후 초기화"},
+                                             {"name": "5-hour limit", "left": 60, "resets": "Resets in 2h"}],
+                                  "credits": None})
 
 
 if __name__ == "__main__":

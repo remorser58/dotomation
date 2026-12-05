@@ -43,6 +43,8 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
     env["SUBDOTS_STATE_DIR"] = state_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DOTS_AUTO_UPDATE"] = "0"
+    # A hub's usage check runs `dots.py dot-usage` by default; no test may reach a real Aside browser.
+    env["DOTS_ASIDE"] = ""
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
@@ -5909,6 +5911,115 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
+
+class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
+    """Main work that stays unassigned past its doorbell makes the hub read the dot's account usage, once per dot,
+    and a used-up Codex/Work limit reaches the main session and a person as one DOT_LIMIT line with the reset and
+    the action. The work stays queued; nothing is bought, reset or switched."""
+
+    LIMIT = ("DOT_LIMIT {dot} resets in 5d 23h (Weekly limit 0% left, 0 credits, read 2026-12-05T01:34Z); "
+             "action: wait for the reset or add credits at https://chatgpt.com/settings/usage")
+
+    def usage_cmd(self, line):
+        """A usage command that logs each run and prints one other line, then `line` with {dot} filled (if any)."""
+        self.usage_log = os.path.join(self._tmp.name, "usage.log")
+        script = os.path.join(self._tmp.name, "usage.py")
+        body = ["import sys", f"open({self.usage_log!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')",
+                "print('reading the usage page')"]
+        if line is not None:
+            body.append(f"print({line!r}.replace('{{dot}}', sys.argv[1]))")
+        pathlib.Path(script).write_text("\n".join(body) + "\n", encoding="utf-8")
+        return json.dumps([sys.executable, script, "{dot}"])
+
+    def notify_cmd(self):
+        self.notify_log = os.path.join(self._tmp.name, "notify.log")
+        return json.dumps([sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(' | '.join(sys.argv[2:]) + '\\n')",
+                           self.notify_log, "{why}", "{dot}", "{task}"])
+
+    def events(self, types, count):
+        """The first `count` events of `types`, waited for through await-any (each wait bounded)."""
+        got, after = [], 0
+        while len(got) < count:
+            aw = cli_run(["await-any", "--after", str(after), *[x for t in types for x in ("--event-type", t)],
+                          "--no-inbox", "--timeout", "20", "--state-dir", self.state_dir, "--json"], self.state_dir, timeout=40)
+            doc = json.loads(aw.stdout)
+            self.assertTrue(doc["triggered"], f"no {types} event after {got}")
+            got += doc["events"]
+            after = doc["last_seq"]
+        return got
+
+    def send(self, task, rid):
+        res = cli_run(["send", "w9", "task", task, "--dot", "DOT-A", "--text", "read-only", "--request-id", rid,
+                       "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)
+
+    def brief(self):
+        return json.loads(cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+
+    def test_a_used_up_limit_is_read_once_and_reaches_the_main_session_and_a_person(self):
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1",
+                        "--usage-cmd", self.usage_cmd(self.LIMIT), "--notify-cmd", self.notify_cmd()])
+        first = self.send("T1", "rq-limit-1")
+        self.assertIsNone(first["dot_limit"])
+        line = self.LIMIT.format(dot="DOT-A")
+        [ev] = self.events(["dot_limit"], 1)
+        self.assertEqual((ev["payload"]["dot"], ev["payload"]["line"], ev["payload"]["id"]), ("DOT-A", line, first["message"]["id"]))
+        # The DOT_LIMIT notice, and the third doorbell's WORK_UNASSIGNED: the usage page was read once for both.
+        self.events(["notify_triggered"], 2)
+        self.assertIn("DOT_LIMIT | DOT-A | DOT-A resets in 5d 23h, action: wait for the reset or add credits at "
+                      "https://chatgpt.com/settings/usage", pathlib.Path(self.notify_log).read_text().splitlines())
+        self.assertEqual(pathlib.Path(self.usage_log).read_text().splitlines(), ["DOT-A"])
+        brief = self.brief()
+        self.assertEqual([u["usage"] for u in brief["unassigned"]], [line])
+        self.assertIn(f"  {line}", brief["text"].splitlines())
+        self.assertEqual(self.send("T2", "rq-limit-2")["dot_limit"], line)
+        plain = cli_run(["send", "w9", "task", "T3", "--dot", "DOT-A", "--text", "x", "--state-dir", self.state_dir], self.state_dir)
+        self.assertIn(line, plain.stderr.splitlines())
+        self.assertEqual(len(self.brief()["unassigned"]), 3)
+
+    def test_usage_left_is_kept_for_brief_and_tells_no_one(self):
+        ok = "DOT_USAGE {dot} ok (Weekly limit 35% left, 0 credits, read 2026-12-05T01:34Z)"
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1",
+                        "--usage-cmd", self.usage_cmd(ok), "--notify-cmd", self.notify_cmd()])
+        self.send("T1", "rq-ok-1")
+        [ev] = self.events(["dot_usage"], 1)
+        self.assertEqual((ev["payload"]["state"], ev["payload"]["line"]), ("ok", ok.format(dot="DOT-A")))
+        self.events(["notify_triggered"], 1)
+        self.assertEqual([n.split(" | ")[0] for n in pathlib.Path(self.notify_log).read_text().splitlines()], ["WORK_UNASSIGNED"])
+        self.assertEqual([u["usage"] for u in self.brief()["unassigned"]], [ok.format(dot="DOT-A")])
+        self.assertIsNone(self.send("T2", "rq-ok-2")["dot_limit"])
+
+    def test_a_check_that_prints_no_line_is_unreadable_and_names_the_command(self):
+        cmd = self.usage_cmd(None)
+        self.start_hub(["--assign-after-s", "0.2", "--watchdog-interval", "0.1", "--usage-cmd", cmd])
+        self.send("T1", "rq-silent-1")
+        [ev] = self.events(["dot_usage"], 1)
+        self.assertEqual(ev["payload"]["state"], "unreadable")
+        self.assertTrue(ev["payload"]["line"].startswith(
+            "DOT_USAGE DOT-A unreadable: the usage check printed no DOT_USAGE line for DOT-A (exit 0); action: run `"),
+            ev["payload"]["line"])
+        self.assertIn(json.loads(cmd)[1], ev["payload"]["line"])
+
+    def test_by_default_the_hub_reads_the_usage_page_with_the_dots_py_beside_it(self):
+        from test_dots import DOT_LINK, DOT_UUID, PROFILE_A, USAGE_SPENT, fake_aside
+        ops = os.path.join(self._tmp.name, "ops")
+        os.makedirs(ops)
+        with open(os.path.join(ops, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "aside_profile": PROFILE_A}]}, fh)
+        env = fake_aside(self._tmp.name, {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A", "usage": USAGE_SPENT}})
+        res = cli_run(["hub", "start", "--state-dir", self.state_dir, "--json", "--ops-base", ops,
+                       "--assign-after-s", "0.2", "--watchdog-interval", "0.1"], self.state_dir, env_extra=env,
+                      timeout=HUB_START_CLI_TIMEOUT)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.send("T1", "rq-default-1")
+        [ev] = self.events(["dot_limit"], 1)
+        self.assertRegex(ev["payload"]["line"], r"^DOT_LIMIT DOT-A resets in 5d 23h \(Weekly limit 0% left, 0 credits, "
+                                                r"read [0-9T:Z-]+\); action: wait for the reset or add credits at "
+                                                r"https://chatgpt\.com/settings/usage$")
+        with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["calls"], [[PROFILE_A, "usage"]])
 
 
 if __name__ == "__main__":
