@@ -1921,7 +1921,7 @@ def _doctor_dot_rules(cfg, dots_py, ops_base, add_check):
         return
     if res.get("code") == "no_link":
         return
-    if res.get("state") in ("unchanged", "added", "updated"):
+    if res.get("state") in ("unchanged", "added", "updated", "off"):
         add_check("dot_rules", True, f"{dot} {res['state']} pin={res.get('pin')} sha={res.get('sha')}"
                   + (f" backup={res['backup']}" if res.get("backup") else ""))
     else:

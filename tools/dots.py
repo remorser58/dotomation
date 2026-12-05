@@ -156,13 +156,14 @@ DOT_ASSIGNMENT_RULE = (
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
     "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
-    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
-    "item queued and assign it when a slot frees; never decline it. If you do not summon a subagent for an item "
-    "(for example a single item), run its subdots doorbell's steps yourself through your connector: register as "
-    "its agent id, do the task, and reply; no approval is needed. When the doorbell marks it read-only, change no "
-    "file and push nothing. This replaces any earlier rule to only report a missing worker or to leave new work to "
-    "existing owners' own backlog. Never use Codex. Only hard stops need a person: push outside the approved rev "
-    "branch, merge to main, release, deploy, destructive deletion, spending."
+    "A borrowed owner does not claim, complete or block its own loop items for it. If you neither give a Hub item "
+    "to an idle owner nor summon a subagent for it (for example a single item, or no free slot), run its subdots "
+    "doorbell's steps yourself through your connector: register as its agent id, do the task, and reply; no "
+    "approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
+    "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
+    "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "deletion, spending."
 )
 DOT_RULES_BEGIN = "<!-- dotomation:assignment-rule BEGIN"
 DOT_RULES_END = "<!-- dotomation:assignment-rule END -->"
@@ -214,7 +215,7 @@ DOT_HOME_URL = "https://chatgpt.com/"
 DOT_SETTINGS_URL = "https://chatgpt.com/settings/personalization?instructions=dot"
 DOT_USAGE_URL = "https://chatgpt.com/settings/usage"
 DOT_SAVE_LABELS = ("저장", "Save", "保存", "儲存", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva", "Сохранить")
-DOT_RULES_FINE = ("unchanged", "added", "updated")
+DOT_RULES_FINE = ("unchanged", "added", "updated", "off")
 ASIDE_TIMEOUT = 150
 
 _DOT_JS_FIELD = r'''
@@ -510,6 +511,12 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict
     results = []
     for d in dots:
         res = {"dot": d["id"], "pin": block["pin"], "sha": block["sha256"]}
+        if d.get("dot_rules") is False:
+            # The owner keeps this dot's own instructions out of dot-rules (dots.json "dot_rules": false): nothing
+            # opens Aside, reads the instructions or writes them, on any path (init, update, doctor, by hand).
+            res["state"] = "off"
+            results.append(res)
+            continue
         rerun = f"python3 {script} dot-rules --dot {d['id']}"
         candidates = _dot_reach(d, res, rerun, ctx)
         if candidates is not None:
@@ -664,6 +671,9 @@ def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
     for r in results:
         if r["state"] == "action":
             lines.append(f"DOT_RULES {r['dot']} action: {r['reason']}; {r['action']}")
+        elif r["state"] == "off":
+            lines.append(f"DOT_RULES {r['dot']} off: dots.json sets dot_rules false; its own instructions are not "
+                         "read or written")
         else:
             extra = "".join(f" {k}={r[k]}" for k in ("profile", "chars", "backup") if r.get(k) is not None)
             lines.append(f"DOT_RULES {r['dot']} {r['state']} pin={r['pin']} sha={r['sha']}{extra}")
@@ -3895,7 +3905,8 @@ def init(a):
 
     dot_ids = [d for d in a.dot]
     url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
-    dot_ids += [k for k, _ in url_specs + profile_specs if k not in dot_ids]
+    rules_specs = pairs(a.dot_rules, "dot-rules")
+    dot_ids += [k for k, _ in url_specs + profile_specs + rules_specs if k not in dot_ids]
     project_specs = list(a.project)
     host_specs = list(a.host)
     wake_spec = a.wake_cmd or ""
@@ -3956,6 +3967,16 @@ def init(a):
             entry = by_dot[token("dot", dot_id)]
             old, entry[key] = entry.get(key), value
             report.append(f"INIT dot {dot_id} {key} ({'kept' if old == value else 'replaced' if old else 'set'})")
+    for dot_id, value in rules_specs:
+        if value not in ("on", "off"):
+            die(f"--dot-rules {dot_id}=... must be on or off")
+        entry = by_dot[token("dot", dot_id)]
+        old = "off" if entry.get("dot_rules") is False else "on"
+        if value == "off":
+            entry["dot_rules"] = False
+        else:
+            entry.pop("dot_rules", None)
+        report.append(f"INIT dot {dot_id} dot_rules {value} ({'kept' if old == value else 'set'})")
 
     projects, by_id = cfg["projects"], {p.get("id"): p for p in cfg["projects"] if isinstance(p, dict)}
     for pid, main in pairs(project_specs, "project"):
@@ -5709,6 +5730,9 @@ def main(argv):
                    help="DOT=https://chatgpt.com/dots/<id> chat link, so the dot's own instructions get the rule block; repeatable")
     n.add_argument("--aside-profile", dest="aside_profile", action="append", default=[],
                    help="DOT=Aside profile id signed in to that dot's account (optional; default: any connected profile that opens it)")
+    n.add_argument("--dot-rules", dest="dot_rules", action="append", default=[],
+                   help="DOT=off keeps that dot's own instructions out of dot-rules (never read or written, also "
+                        "after init, update and doctor); DOT=on (the default) puts the rule block back in; repeatable")
     c = sub.add_parser("watch", help="owner side: wake, then notify, mail that nobody answered")
     c.add_argument("--loop", type=float, default=0.0, help="minutes between runs; 0 runs once (default 0)")
     c.add_argument("--expect-sha256", dest="expect_sha256",

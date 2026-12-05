@@ -4363,6 +4363,22 @@ class DotRulesTests(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout)["dots"][0]["code"], "write")
         self.assertEqual(self.text(), own)
 
+    def test_a_dot_set_off_is_never_read_or_written_until_set_on_again(self):
+        own = "Mine; no rule block here.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}", "--dot-rules", "DOT-A=off")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("DOT_RULES DOT-A off", res.stdout)
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        by_hand = self.dot_rules("--json")
+        self.assertEqual(by_hand.returncode, 0, by_hand.stdout + by_hand.stderr)
+        self.assertEqual(json.loads(by_hand.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+        # Set on again, the next install adds the block once.
+        on = self.install("--dot-rules", "DOT-A=on")
+        self.assertIn("DOT_RULES DOT-A added ", on.stdout, on.stdout + on.stderr)
+        self.assertEqual((len(self.writes()), self.text()), (1, own + "\n" + self.block + "\n"))
+
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})
         res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
