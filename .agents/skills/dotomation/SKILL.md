@@ -3,7 +3,7 @@ name: dotomation
 description: "Route approved Dots goal, SUPER/ULW/WISH, Superstack, plan, run, loop, research and specialist work through compiled Astra v2 harness enforcement, pinned peer handoffs, live records and checked evidence."
 ---
 
-# Dotomation (닷동화) · handoff-v1 (`v1.6`)
+# Dotomation (닷동화) · handoff-v1 (`v1.7`)
 
 ## Mode selection (1: `dots-only` vs 2: `sub-dots`)
 
@@ -19,7 +19,7 @@ Start at [dispatch](../../../workflows/dispatch.md#confirm-the-run-and-target) f
 
 ## Start with the observable outcome
 
-Name a coordinator (one `ultra` agent; the root only assigns, relays and checks), one writer per output, and a separate read-only reviewer (`--astra-role reviewer --read-only` in Mode 2; `--astra-role reviewer` in Mode 1). Keep one `work_id` per approved intent; owner corrections increment `revision`. Include the fixed **kit commit**, authorized action/surface, exclusions, deliverable, named participants, compiled Astra v2 role/SHA, and mandatory gates (`EXECUTED` vs `TRACED` vs `Not verified`).
+Name a coordinator (one `ultra` agent; the root only assigns, relays and checks, except that it runs a main-session item from its subdots doorbell itself when it neither gives it to an idle session nor summons a subagent for it), one writer per output, and a separate read-only reviewer (`--astra-role reviewer --read-only` in Mode 2; `--astra-role reviewer` in Mode 1). Keep one `work_id` per approved intent; owner corrections increment `revision`. Include the fixed **kit commit**, authorized action/surface, exclusions, deliverable, named participants, compiled Astra v2 role/SHA, and mandatory gates (`EXECUTED` vs `TRACED` vs `Not verified`).
 
 When recipients cannot load repository files directly, print/attach the compiled `[ASTRA_HARNESS_PROFILE]` via `dots.py prompt` / `subdots.py prompt` / `subdots.py provision --brief` / `dots_pilot.py brief`, and label pin status accurately.
 

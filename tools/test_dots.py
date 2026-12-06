@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import queue
 import re
 import shutil
 import signal
@@ -4186,7 +4187,9 @@ class UnattendedLoopTests(Base):
 
 
 # An Aside CLI stand-in: each profile's dot, its custom instructions and its usage page text live in a JSON file,
-# and it answers the read, write and usage requests dots.py sends the page (the `const REQ = {...};` first line).
+# and it answers the read, write, usage and doorbell requests dots.py sends the page (the `const REQ = {...};` first
+# line). A doorbell's page answer is the profile's "doorbell" entry; each doorbell that reaches the dot's page is
+# listed in "rang".
 FAKE_ASIDE = r'''
 import json, os, re, sys
 path = os.environ["FAKE_ASIDE_STATE"]
@@ -4194,6 +4197,10 @@ with open(path, encoding="utf-8") as fh:
     st = json.load(fh)
 args = sys.argv[1:]
 if args[:2] == ["host", "profiles"]:
+    # Listing profiles is a call too: a dot that must not be touched shows none at all.
+    st["calls"].append(["-", "profiles"])
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
     print(json.dumps({"host": "local", "profiles": [
         {"profileId": pid, "label": pid[:4], "connected": p["connected"]} for pid, p in st["profiles"].items()]}))
     sys.exit(0)
@@ -4209,6 +4216,11 @@ if req["op"] == "usage":
     out = {"op": "usage", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
     if out["dot"] == "match":
         out.update(path=prof.get("usage_path", "/settings/usage"), lines=prof.get("usage", []))
+elif req["op"] == "doorbell":
+    out = {"op": "doorbell", "dot": "match" if prof["dot"] == req["dot_id"] else "other", "status": "none"}
+    if out["dot"] == "match":
+        st.setdefault("rang", []).append({"profile": pid, "id": req["id"], "text": req["text"], "check": req["check"]})
+        out.update(prof.get("doorbell", {"status": "ready" if req["check"] else "sent"}))
 elif req["op"] == "read":
     out = {"op": "read", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
     if out["dot"] == "match":
@@ -4216,11 +4228,27 @@ elif req["op"] == "read":
         prof["text"] += prof.get("edit_after_read", "")
         # The browser profile is signed in to another account by the time the write runs.
         prof["dot"] = prof.get("account_after_read", prof["dot"])
+        # A command run while the read is done and before any write: what a person does at that moment.
+        hook = prof.pop("run_after_read", None)
+        if hook:
+            import subprocess
+            p = subprocess.run(hook, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            st["after_read"] = {"rc": p.returncode, "out": p.stdout + p.stderr}
 elif "dot_id" in req and prof["dot"] != req["dot_id"]:
     out = {"op": "write", "status": "owner"}
 elif prof["text"] != req["expect"]:
     out = {"op": "write", "status": "changed"}
 else:
+    if prof.pop("hold_at_write", False):
+        # dots.py is at its write: tell the test, wait for its word, and answer whether dots.json now keeps a dot
+        # off, the setting this write lands on.
+        import socket
+        with socket.create_connection(("127.0.0.1", int(os.environ["RACE_PORT"])), timeout=60) as s:
+            s.sendall(b"write\n")
+            s.recv(16)
+            with open(os.path.join(os.environ["DOTS_OPS_BASE"], "dots.json"), encoding="utf-8") as fh:
+                off = any(x.get("dot_rules") is False for x in json.load(fh)["dots"])
+            s.sendall(b"off" if off else b"on")
     prof["text"] = req["text"]
     out = {"op": "write", "status": "saved", "readback": prof["text"]}
 with open(path, "w", encoding="utf-8") as fh:
@@ -4251,6 +4279,66 @@ def fake_aside(folder, profiles):
 def aside_state(env):
     with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
         return json.load(fh)
+
+
+# An older dots.py as a launcher (an update, the pilot's doctor) may start it: it knows neither "dot_rules": false nor
+# the dots.json lock. Once it has read the dot's instructions it tells the test, waits for the word to write, and
+# answers whether dots.json then keeps a dot off: the setting it would write on.
+OLD_DOTS_PY = r'''
+import json, os, socket, sys
+with socket.create_connection(("127.0.0.1", int(os.environ["RACE_PORT"])), timeout=60) as s:
+    s.sendall(b"read\n")
+    s.recv(16)
+    with open(os.path.join(os.environ["DOTS_OPS_BASE"], "dots.json"), encoding="utf-8") as fh:
+        off = any(x.get("dot_rules") is False for x in json.load(fh)["dots"])
+    s.sendall(b"off" if off else b"on")
+res = {"dot": "DOT-A", "state": "unchanged", "pin": "p", "sha": "s"}
+print(json.dumps({"v": 1, "dots": [res]}) if "--json" in sys.argv else "DOT_RULES DOT-A unchanged pin=p sha=s")
+'''
+
+
+def race_init_off(launch, base, env):
+    """Run `launch()` in a thread: a launcher whose writer (OLD_DOTS_PY, or the fake Aside with hold_at_write) stops
+    before its write and connects to $RACE_PORT. Then start `init --dot-rules DOT-A=off`, wait until it prints a
+    LOCK_WAIT line or ends, and let the writer go on. Returns (init waited for the lock, "on"/"off" in dots.json as
+    the writer goes on, init's exit code, init's stderr)."""
+    err, lines = queue.Queue(), []
+    with socket.create_server(("127.0.0.1", 0)) as srv, \
+            mock.patch.dict(os.environ, {"RACE_PORT": str(srv.getsockname()[1])}):
+        srv.settimeout(60)
+        launcher = threading.Thread(target=launch)
+        launcher.start()
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(60)
+                conn.recv(16)
+                init = subprocess.Popen(
+                    [sys.executable, SCRIPT, "init", "--yes", "--base", base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
+                    env=dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0", **env),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+                def pump():
+                    with init.stderr:
+                        for line in init.stderr:
+                            lines.append(line)
+                            err.put(line)
+                    err.put(None)
+
+                pumper = threading.Thread(target=pump, daemon=True)
+                pumper.start()
+                while True:
+                    line = err.get(timeout=60)
+                    if line is None or line.startswith("LOCK_WAIT "):
+                        waited = line is not None
+                        break
+                conn.sendall(b"go")
+                at_write = conn.recv(16).decode()
+        finally:
+            launcher.join(60)
+    rc = init.wait(timeout=60)
+    pumper.join(60)
+    return waited, at_write, rc, "".join(lines)
 
 
 class DotRulesTests(unittest.TestCase):
@@ -4363,6 +4451,137 @@ class DotRulesTests(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout)["dots"][0]["code"], "write")
         self.assertEqual(self.text(), own)
 
+    def test_a_dot_set_off_is_never_read_or_written_until_set_on_again(self):
+        own = "Mine; no rule block here.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        res = self.install("--dot-url", f"DOT-A={DOT_LINK}", "--dot-rules", "DOT-A=off")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("DOT_RULES DOT-A off", res.stdout)
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        by_hand = self.dot_rules("--json")
+        self.assertEqual(by_hand.returncode, 0, by_hand.stdout + by_hand.stderr)
+        self.assertEqual(json.loads(by_hand.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+        # Set on again, the next install adds the block once.
+        on = self.install("--dot-rules", "DOT-A=on")
+        self.assertIn("DOT_RULES DOT-A added ", on.stdout, on.stdout + on.stderr)
+        self.assertEqual((len(self.writes()), self.text()), (1, own + "\n" + self.block + "\n"))
+
+    def test_a_sync_under_way_when_the_dot_is_set_off_writes_nothing(self):
+        own = "Mine; set off while dot-rules reads it.\n"
+        self.config(url=DOT_LINK)
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "run_after_read": [
+            sys.executable, SCRIPT, "init", "--yes", "--base", self.base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"]}})
+        res = self.dot_rules("--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = aside_state(self.env)["after_read"]
+        self.assertEqual(after["rc"], 0, after["out"])
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((self.writes(), self.text()), ([], own))
+
+    def test_another_id_linked_to_the_account_of_a_dot_set_off_is_off_too(self):
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False},
+                                        {"id": "DOT-B", "url": f"https://chatgpt.com/dots/{DOT_UUID}"}]}, fh)
+        res = self.dot_rules("--dot", "DOT-B", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["dots"][0]["state"], "off")
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+
+    def test_after_an_update_dots_set_off_are_decided_before_the_new_dots_py_runs(self):
+        log = os.path.join(self.tmp, "child.log")
+        child = os.path.join(self.tmp, "new_dots.py")
+        with open(child, "w", encoding="utf-8") as fh:
+            fh.write("import sys\n"
+                     f"open({log!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                     "print('DOT_RULES DOT-C unchanged pin=p sha=s')\n")
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK, "dot_rules": False},
+                                        {"id": "DOT-B", "url": f"https://chatgpt.com/dots/{DOT_UUID}"},
+                                        {"id": "DOT-C", "url": f"https://chatgpt.com/dots/{OTHER_UUID}"}]}, fh)
+        out = io.StringIO()
+        d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True)
+        self.assertEqual(read(log).splitlines(), ["dot-rules --dot DOT-C"])
+        states = {ln.split()[1]: ln.split()[2].rstrip(":") for ln in out.getvalue().splitlines()}
+        self.assertEqual(states, {"DOT-A": "off", "DOT-B": "off", "DOT-C": "unchanged"})
+
+    def test_while_an_older_dots_py_from_an_update_runs_init_waits_to_set_a_dot_off(self):
+        # [r2-4] The new dots.py an update installed may be older than the setting (a pinned or rolled-back copy):
+        # it never checks dots.json again. The launcher holds the dots.json lock for its whole run.
+        child = os.path.join(self.tmp, "old_dots.py")
+        pathlib.Path(child).write_text(OLD_DOTS_PY, encoding="utf-8")
+        self.config(url=DOT_LINK)
+        out = io.StringIO()
+        waited, at_write, rc, err = race_init_off(
+            lambda: d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True),
+            self.base, {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
+        self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
+        self.assertEqual(out.getvalue(), "DOT_RULES DOT-A unchanged pin=p sha=s\n")
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+
+    def test_a_write_and_an_init_with_other_backup_folders_take_one_lock(self):
+        # [r2-4] $DOTS_DOT_RULES_DIR names where backups go, not the lock: a sync with one value and an init with
+        # another still exclude each other, so the write lands on the setting init has not changed yet.
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own, "hold_at_write": True}})
+        self.config(url=DOT_LINK)
+        res = {}
+        waited, at_write, rc, err = race_init_off(
+            lambda: res.update(p=self.dot_rules("--json")), self.base,
+            {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
+        self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
+        self.assertEqual(json.loads(res["p"].stdout)["dots"][0]["state"], "added", res["p"].stdout + res["p"].stderr)
+        self.assertEqual(self.text(), own + "\n" + self.block + "\n")
+        self.assertIs(json.loads(read(os.path.join(self.base, "dots.json")))["dots"][0]["dot_rules"], False)
+        # Set off now: the next run reads and writes nothing.
+        again = self.dot_rules("--json")
+        self.assertEqual(json.loads(again.stdout)["dots"][0]["state"], "off")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_an_update_hands_its_lock_to_the_new_dots_py(self):
+        # [r2-4] The child a launcher starts while it holds the lock must not wait for that lock itself.
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": ""}})
+        self.config(url=DOT_LINK)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env):
+            d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(SCRIPT), linked_only=True)
+        self.assertTrue(out.getvalue().startswith("DOT_RULES DOT-A added "), out.getvalue())
+        self.assertEqual(self.text(), self.block + "\n")
+
+    def test_an_init_still_at_its_questions_keeps_a_dot_another_init_set_off(self):
+        # [r2-5] An interactive init read dots.json before its questions; another init sets DOT-A off meanwhile.
+        # Finishing the first one (it adds a project) keeps the off, and its own sync leaves DOT-A alone.
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        self.config(url=DOT_LINK)
+        answers = [self.base, "2", "", "proj=proj-main", "", ""]
+        asked, other = [], []
+
+        def answer(prompt=""):
+            if len(asked) == 3:   # its first project question: this init read dots.json before the first one
+                other.append(run(["init", "--yes", "--base", self.base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
+                                 self.base, env=self.env))
+            asked.append(prompt)
+            return answers[len(asked) - 1]
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, dict(self.env, DOTS_AUTO_UPDATE="0")), \
+                mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch("builtins.input", side_effect=answer), redirect_stdout(out):
+            with self.assertRaises(SystemExit) as done:
+                d.main(["init"])
+        self.assertEqual((done.exception.code, other[0].returncode), (0, 0), other[0].stdout + other[0].stderr)
+        cfg = json.loads(read(os.path.join(self.base, "dots.json")))
+        self.assertIs(cfg["dots"][0].get("dot_rules"), False)
+        self.assertEqual([p["id"] for p in cfg["projects"]], ["proj"])
+        self.assertIn("DOT_RULES DOT-A off", out.getvalue())
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})
         res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")
@@ -4407,7 +4626,7 @@ class DotUsageTests(unittest.TestCase):
                                r"\d{4}-\d\d-\d\dT\d\d:\d\dZ\); action: wait for the reset or add credits at "
                                r"https://chatgpt\.com/settings/usage$")
         state = aside_state(self.env)
-        self.assertEqual({op for _, op in state["calls"]}, {"usage"})
+        self.assertEqual({op for _, op in state["calls"]}, {"profiles", "usage"})
         self.assertEqual([p["text"] for p in state["profiles"].values()], ["B", "A"])
         doc = json.loads(self.usage("--json").stdout)["dots"][0]
         self.assertEqual((doc["state"], doc["profile"], doc["credits"]), ("limit", PROFILE_A[:8], 0))
@@ -4506,6 +4725,90 @@ dotOwner(t).then((owner) => console.log(JSON.stringify({ owner, gotos })));
 '''
 
 
+MID = "m-20261206T120000Z-ab12"
+DOORBELL = (
+    f"[SUBDOTS ASSIGN] {MID} kind=task task=M2-PROBE agent=probe-1 dot=DOT-A project=proj host=hub-host\n"
+    "Assignment (owner's rule): work the main session sends is already assigned to this dot.\n"
+    f"1. `python3 subdots.py agent register probe-1 --dot DOT-A --project proj --claim {MID}`, once\n"
+    f"2. Do the task in {MID}.\n"
+    f"3. `python3 subdots.py agent reply probe-1 result M2-PROBE --re {MID} --ack {MID} --no-wait --text \"<the result>\"`"
+)
+
+
+class DotDoorbellTests(unittest.TestCase):
+    """`dots.py dot-doorbell` puts a subdots doorbell into the dot's chat through the Aside profile signed in to the
+    dot's account, and turns the page's answer into one line: sent, already there, or not sent with one action.
+    Input that is not a doorbell never reaches Aside."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        os.makedirs(self.base)
+
+    def setup(self, profiles, **dot):
+        self.env = fake_aside(self.tmp, profiles)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def ring(self, data, *extra):
+        return run(["dot-doorbell", "--dot", "DOT-A", "--file", "-", *extra], self.base, stdin=data, env=self.env,
+                   timeout=60)
+
+    def test_the_doorbell_goes_once_into_the_chat_of_the_profile_signed_in_to_the_dot(self):
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK)
+        res = self.ring(DOORBELL + "\n")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), f"DOORBELL DOT-A sent {MID} profile={PROFILE_A[:8]}")
+        self.assertEqual(aside_state(self.env)["rang"],
+                         [{"profile": PROFILE_A, "id": MID, "text": DOORBELL, "check": False}])
+        # A `subdots.py send --json` result is taken for the doorbell it holds.
+        res = self.ring(json.dumps({"message": {"id": MID}, "assignment": DOORBELL}), "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        doc = json.loads(res.stdout)
+        self.assertEqual((doc["state"], doc["id"], doc["profile"]), ("sent", MID, PROFILE_A[:8]))
+        self.assertEqual([r["text"] for r in aside_state(self.env)["rang"]], [DOORBELL, DOORBELL])
+
+    def test_input_that_is_not_a_doorbell_never_reaches_aside(self):
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK,
+                   aside_profile=PROFILE_A)
+        for data in ("hello", "[SUBDOTS ASSIGN] not-an-id kind=task", json.dumps({"assignment": None}),
+                     DOORBELL + "x" * 8000, ""):
+            with self.subTest(data=data[:40]):
+                res = self.ring(data)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertEqual(aside_state(self.env)["calls"], [])
+        self.assertEqual(self.ring(DOORBELL).returncode, 0)
+
+    def test_each_page_outcome_is_one_line(self):
+        for status in ("already", "ready", "chat", "draft", "busy", "paste", "no_send", "unconfirmed", "error"):
+            with self.subTest(status):
+                self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A",
+                                        "doorbell": {"status": status, "pasted": True, "cleared": True}}},
+                           url=DOT_LINK)
+                res = self.ring(DOORBELL, *(["--check"] if status == "ready" else []))
+                [line] = res.stdout.splitlines()
+                if status in ("already", "ready"):
+                    self.assertEqual(res.returncode, 0, line)
+                    self.assertTrue(line.startswith(f"DOORBELL DOT-A {status} {MID}"), line)
+                else:
+                    self.assertEqual(res.returncode, 1, line)
+                    word = "unconfirmed" if status == "unconfirmed" else "not sent"
+                    self.assertRegex(line, rf"^DOORBELL DOT-A {word} {MID}: .+; action: .+$")
+        # No profile is signed in to the dot: nothing reaches any chat, and one action names the sign-in.
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"}}, url=DOT_LINK)
+        res = self.ring(DOORBELL)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout.strip(), rf"^DOORBELL DOT-A not sent {MID}: .+; action: .+$")
+        self.assertNotIn("rang", aside_state(self.env))
+        # --check asks the page to paste nothing.
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK)
+        self.assertEqual(self.ring(DOORBELL, "--check").returncode, 0)
+        self.assertEqual([r["check"] for r in aside_state(self.env)["rang"]], [True])
+
+
 @unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
 class DotOwnerScriptTests(unittest.TestCase):
     """The page script dot-rules and dot-usage use to decide whether an Aside profile is signed in to a dot's
@@ -4587,6 +4890,140 @@ async function openTab() {
 (async () => {
 __SCRIPT__
 console.log("CALLS " + JSON.stringify(calls));
+})();
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
+class DotDoorbellScriptTests(unittest.TestCase):
+    """The page script dot-doorbell runs, in node against a dot's chat. ChatGPT puts an unsent message back into the
+    box a moment after the chat opens, and a paste lands after it: two doorbells went out as one message on
+    2026-12-06. The script pastes only into a box that has stayed empty, sends an earlier run's unsent paste without
+    pasting again, clicks send once, and sends nothing once the chat shows the doorbell's id."""
+
+    def ring(self, check=False, **chat):
+        state = {"account": DOT_UUID, "dot_id": DOT_UUID, "articles": ["an earlier message"], "box": "",
+                 "busy": False, "late": None, "lands": True, "mangle": False,
+                 "entries": [{"shown": False, "opens": False}, {"shown": True, "opens": True},
+                             {"dot": OTHER_UUID, "shown": True, "opens": False}], **chat}
+        req = {"op": "doorbell", "home": d.DOT_HOME_URL, "dot_id": DOT_UUID, "id": MID, "text": DOORBELL,
+               "check": check}
+        script = (DOORBELL_HARNESS.replace("__STATE__", json.dumps(state))
+                  .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
+                           + d._DOT_JS_OWNER + d._DOT_JS_DOORBELL))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
+                    if ln.startswith("DOT_RULES_RESULT ")]
+        [end] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines() if ln.startswith("END ")]
+        return result, end
+
+    def test_one_paste_into_a_box_that_stayed_empty_and_one_send_click(self):
+        linked = [{"shown": True, "href": f"/dots/{DOT_UUID}", "opens": True}, {"shown": True, "opens": False}]
+        cases = [
+            # name, chat, check, status, (pastes, send clicks), box after, messages holding the id after
+            ("an empty box", {}, False, "sent", (1, 1), "", 1),
+            ("the sidebar entry that links to the dot's chat", {"entries": linked}, False, "sent", (1, 1), "", 1),
+            ("an earlier run's paste left unsent", {"box": DOORBELL}, False, "sent", (0, 1), "", 1),
+            ("a person's draft", {"box": "draft text"}, False, "draft", (0, 0), "draft text", 0),
+            ("a message ChatGPT puts back late", {"late": {"after": 4, "box": "draft text"}}, False, "draft",
+             (0, 0), "draft text", 0),
+            ("the chat already shows the doorbell", {"articles": ["an earlier message", DOORBELL]}, False,
+             "already", (0, 0), "", 1),
+            ("the dot is still answering", {"busy": True}, False, "busy", (0, 0), "", 0),
+            ("a send that does not land", {"lands": False}, False, "unconfirmed", (1, 1), DOORBELL, 0),
+            ("a paste the box does not take whole", {"mangle": True}, False, "paste", (1, 0), "", 0),
+            ("a check", {}, True, "ready", (0, 0), "", 0),
+            ("no sidebar entry for the dot", {"entries": []}, False, "chat", (0, 0), "", 0),
+            ("a profile signed in to another account", {"account": OTHER_UUID}, False, "none", (0, 0), "", 0),
+        ]
+        for name, chat, check, status, clicks, box, holding in cases:
+            with self.subTest(name):
+                result, end = self.ring(check=check, **chat)
+                self.assertEqual(result["status"], status)
+                self.assertEqual((end["calls"].count("paste"), end["calls"].count("send")), clicks, end["calls"])
+                self.assertEqual(end["box"], box)
+                self.assertEqual(sum(MID in a for a in end["articles"]), holding)
+                self.assertTrue(all(a.count("[SUBDOTS ASSIGN]") <= 1 for a in end["articles"]), end["articles"])
+
+
+# A dot's chat for the doorbell script: sidebar entries (shown or not, linking to the chat or not), the messages, one
+# message box with its send or stop button, and a log of what the script did. A paste lands after any text in the
+# box, as in ChatGPT; "late" puts a message into the box a few page reads after the chat opens; undo takes back the
+# last paste.
+DOORBELL_HARNESS = r'''
+const S = __STATE__;
+const calls = [], undo = [];
+let path = "/", sinceOpen = 0, marked = null, sendMarked = false;
+async function sleep() {}
+globalThis.DataTransfer = class { constructor() { this.data = {}; } setData(k, v) { this.data[k] = v; } };
+globalThis.ClipboardEvent = class { constructor(type, init) { this.type = type; this.clipboardData = init.clipboardData; } };
+const inChat = () => path === "/dots/" + S.dot_id;
+function buttons() {
+  if (S.busy) return [{ disabled: false, getAttribute: (k) => (k === "aria-label" ? "응답 중지" : null), setAttribute() {} }];
+  if (!S.box) return [];
+  return [{ disabled: false, getAttribute: (k) => (k === "aria-label" ? "보내기" : null), setAttribute: () => { sendMarked = true; } }];
+}
+const box = {
+  getClientRects: () => [{}],
+  get innerText() { return S.box; },
+  parentElement: { querySelectorAll: (s) => (s === "button" ? buttons() : []), parentElement: null },
+  focus() {},
+  dispatchEvent(ev) {
+    if (ev.type !== "paste") return;
+    calls.push("paste");
+    undo.push(S.box);
+    const text = ev.clipboardData.data["text/plain"];
+    S.box += S.mangle ? text.slice(0, 40) : text;
+  },
+};
+function entries(prefix) {
+  return S.entries.filter((e) => ("builtin:orbit:" + (e.dot || S.dot_id).slice(0, 8)).startsWith(prefix)).map((e) => ({
+    getClientRects: () => (e.shown ? [{}] : []),
+    closest: () => (e.href ? { getAttribute: () => e.href } : null),
+    querySelector: () => null,
+    setAttribute: () => { marked = e; },
+  }));
+}
+function page() {
+  return {
+    readyState: "complete",
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" ? S.account : null) },
+    querySelectorAll: (s) => {
+      const m = /^\[data-sidebar-destination\^="(.*)"\]$/.exec(s);
+      if (m) return entries(m[1]);
+      if (s === '[role="textbox"]') return inChat() ? [box] : [];
+      if (s === "main article") return inChat() ? S.articles.map((a) => ({ innerText: a })) : [];
+      if (s === "button") return inChat() ? buttons() : [];
+      return [];
+    },
+  };
+}
+async function openTab() {
+  return {
+    goto: async () => { path = "/"; },
+    evaluate: async (fn, arg) => {
+      if (inChat() && S.late && ++sinceOpen === S.late.after) S.box = S.late.box;
+      globalThis.document = page();
+      globalThis.location = { pathname: path };
+      return fn(arg);
+    },
+    locator: (sel) => ({
+      click: async () => {
+        if (sel === "[data-dotomation-dot]") { calls.push("open"); if (marked && marked.opens) path = "/dots/" + S.dot_id; }
+        if (sel === "[data-dotomation-send]" && sendMarked) {
+          calls.push("send");
+          if (S.lands) { S.articles.push(S.box); S.box = ""; }
+        }
+      },
+    }),
+    keyboard: { press: async (k) => { calls.push("key " + k); if (/\+KeyZ$/.test(k) && undo.length) S.box = undo.pop(); } },
+    close: async () => {},
+  };
+}
+(async () => {
+__SCRIPT__
+console.log("END " + JSON.stringify({ calls, box: S.box, articles: S.articles }));
 })();
 '''
 

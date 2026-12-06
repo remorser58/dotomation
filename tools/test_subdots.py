@@ -3223,6 +3223,10 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
             st = core.local_agent_status("leg-w")
             self.assertEqual(len(st["recent_messages"]), 1)
             self.assertEqual(st["recent_messages"][0]["require_readback"], 0)
+            # A message queued before the read-only mark existed reads as unmarked.
+            self.assertEqual(
+                core.ledger._conn.execute("SELECT read_only FROM messages WHERE agent_id = 'leg-w'").fetchall()[0][0], 0
+            )
             c_get = core.local_contract_get("leg-w")
             self.assertIsNone(c_get["contract"])
             # Also verify post-migration writes work (register + step + contract).
@@ -4397,8 +4401,8 @@ class TestMode2AutonomyAndWatchdogV12(HubTestBase):
 
 class TestAstraSubagentHarnessV13(HubTestBase):
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.6.0")
-        self.assertEqual(sd.VERSION, "1.6.0")
+        self.assertEqual(d.VERSION, "1.7.0")
+        self.assertEqual(sd.VERSION, "1.7.0")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
         self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)
@@ -4428,7 +4432,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         )
         self.assertEqual(br_redacted.returncode, 0, br_redacted.stderr)
         self.assertIn("--- [MODE_2_AGENT_BRIEF] ---", br_redacted.stdout)
-        self.assertIn("Dotomation Mode 2: sub-dots v1.6", br_redacted.stdout)
+        self.assertIn("Dotomation Mode 2: sub-dots v1.7", br_redacted.stdout)
         self.assertIn("[ASTRA_HARNESS_PROFILE", br_redacted.stdout)
         self.assertIn("[REDACTED]", br_redacted.stdout)
 
@@ -5712,10 +5716,12 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         )
         self.addCleanup(self.core.close)
 
-    def send(self, agent, task, request_id=None):
+    def send(self, agent, task, request_id=None, read_only=False):
         params = {"agent_id": agent, "kind": "task", "task": task, "text": f"read-only {task}", "dot": "DOT-A"}
         if request_id:
             params["request_id"] = request_id
+        if read_only:
+            params["read_only"] = True
         return self.core.local_send(params)
 
     def register(self, agent, dot="DOT-A", **extra):
@@ -5758,6 +5764,325 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         replies = [m for m in self.core.local_inbox("probe-1")["messages"] if m["re_id"] == mid]
         self.assertEqual(len(replies), 1)
         self.assertEqual(self.core.local_brief()["unassigned"], [])
+
+    def test_the_doorbell_routes_the_steps_through_the_dot_connector_on_the_hub_host(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"),
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0},
+                          connectors={"DOT-A": "Web GPT Agent osaka 17"})
+        self.addCleanup(core.close)
+        host = socket.gethostname()
+
+        def send(agent, dot):
+            return core.local_send({"agent_id": agent, "kind": "task", "task": "M2-PROBE", "text": "read-only probe",
+                                    "dot": dot})
+
+        named, unnamed = send("probe-r", "DOT-A"), send("probe-s", "DOT-B")
+        self.assertEqual(named["route"], {"host": host, "connector": "Web GPT Agent osaka 17"})
+        self.assertEqual(unnamed["route"], {"host": host, "connector": None})
+        for res in (named, unnamed):
+            mid = res["message"]["id"]
+            head = res["assignment"].splitlines()[0]
+            self.assertTrue(head.startswith(f"[SUBDOTS ASSIGN] {mid} ") and head.endswith(f" host={host}"), head)
+            # Without that connector the steps stop on this sentinel instead of going through another computer.
+            self.assertIn(f"HUB_CONNECTOR_UNAVAILABLE {mid}", res["assignment"])
+        self.assertIn("Web GPT Agent osaka 17", named["assignment"])
+        self.assertEqual({u["agent_id"]: u["route"] for u in core.local_brief()["unassigned"]},
+                         {"probe-r": named["route"], "probe-s": unnamed["route"]})
+        # Work a hub session holds needs no doorbell, so it names no route.
+        core.agent_register({"agent_id": "probe-r", "dot": "DOT-A", "project": named["message"]["project"]})
+        held = send("probe-r", "DOT-A")
+        self.assertEqual((held["assignment"], held["route"]), (None, None))
+
+    def test_a_claimed_item_goes_to_one_session_and_is_never_handed_out_again(self):
+        sent = self.send("probe-c", "M2-PROBE", request_id="req-probe-c")
+        mid = sent["message"]["id"]
+        # Step 1 of the doorbell registers with the message's own project.
+        project = sent["message"]["project"]
+        first = self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(first["claimed"], mid)
+        self.assertEqual([m["id"] for m in first["messages"] + self.poll("probe-c", first)], [mid])
+
+        # A second session given the same doorbell is refused and takes nothing.
+        with self.assertRaises(sd.HubError) as taken:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(taken.exception.code, "CLAIM_TAKEN")
+
+        # The claimant's lease runs out before it answers: the item stays its own, with no new notice or doorbell.
+        notices = len(self.notices(mid))
+        self.now += 7200.0
+        self.core.watchdog_tick()
+        self.now += 7200.0
+        self.core.watchdog_tick()
+        self.assertEqual(len(self.notices(mid)), notices)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+        retry = self.send("probe-c", "M2-PROBE", request_id="req-probe-c")
+        self.assertTrue(retry["deduped"])
+        self.assertIsNone(retry["assignment"])
+        with self.assertRaises(sd.HubError) as lapsed:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(lapsed.exception.code, "CLAIM_TAKEN")
+
+        self.core.agent_reply({
+            "agent_id": "probe-c", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "M2-PROBE", "text": "probe done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("probe-c")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(self.delivery_state(mid), "answered")
+        with self.assertRaises(sd.HubError) as answered:
+            self.register("probe-c", project=project, claim=mid)
+        self.assertEqual(answered.exception.code, "CLAIM_TAKEN")
+
+    def test_a_provisioned_session_claims_its_item_on_its_own_url(self):
+        # With --require-provision the main session provisions the agent id before step 1, which leaves a live row;
+        # the provisioned session registers on its per-agent URL and still claims the item, exactly once.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"), require_provision=True,
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0})
+        self.addCleanup(core.close)
+        sent = core.local_send({"agent_id": "probe-p", "kind": "task", "task": "M2-PROBE",
+                                "text": "read-only M2-PROBE", "dot": "DOT-A"})
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertTrue(sent["assignment"])
+        core.local_provision_agent({"agent_id": "probe-p", "dot": "DOT-A", "project": project})
+        params = {"agent_id": "probe-p", "dot": "DOT-A", "project": project, "claim": mid}
+        reg = core.agent_register(dict(params), bound_agent_id="probe-p")
+        self.assertEqual(reg["claimed"], mid)
+        with self.assertRaises(sd.HubError) as again:
+            core.agent_register(dict(params), bound_agent_id="probe-p")
+        self.assertEqual(again.exception.code, "CLAIM_TAKEN")
+        core.agent_reply({
+            "agent_id": "probe-p", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "kind": "result", "task": "M2-PROBE", "text": "probe done", "re_id": mid, "ack_ids": [mid],
+        }, bound_agent_id="probe-p")
+        replies = [m for m in core.local_inbox("probe-p")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_new_work_for_an_agent_whose_session_completed_is_taken_by_the_one_claimant(self):
+        # [r2-2] A send to a completed agent renews its lease for the new work. No session holds it, so the doorbell
+        # goes out, and the one session that runs step 1 takes the item and answers it once.
+        reg = self.register("done-a", lease_ttl_s=60.0)
+        self.core.agent_step({
+            "agent_id": "done-a", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "state": "done", "task": "T0", "note": "ok", "evidence": "ok",
+            "goal": "g", "doing": "d", "next_step": "n",
+        })
+        self.assertEqual(self.core.local_agent_status("done-a")["agent"]["state"], "completed")
+        self.now += 600.0
+        sent = self.send("done-a", "A-2", request_id="req-done-a")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertEqual(sent["session"], "lapsed")
+        self.assertTrue(sent["assignment"])
+        self.assertEqual([u["id"] for u in self.core.local_brief()["unassigned"]], [mid])
+        claimed = self.register("done-a", project=project, claim=mid)
+        self.assertEqual(claimed["claimed"], mid)
+        self.assertEqual([m["id"] for m in claimed["messages"] + self.poll("done-a", claimed)], [mid])
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+        self.core.agent_reply({
+            "agent_id": "done-a", "epoch": claimed["epoch"], "session_token": claimed["session_token"],
+            "kind": "result", "task": "A-2", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("done-a")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_new_work_right_after_a_session_completed_gets_a_doorbell_only_once_it_can_be_claimed(self):
+        # [r2-2] Right after `step done` the session's own contact still holds the agent id, so the send rings no
+        # doorbell (a claim would be refused now). Once that contact runs out, the watchdog's doorbell is claimed at
+        # once and answered once.
+        reg = self.register("done-b", lease_ttl_s=60.0)
+        self.core.agent_step({
+            "agent_id": "done-b", "epoch": reg["epoch"], "session_token": reg["session_token"],
+            "state": "done", "task": "T0", "note": "ok", "evidence": "ok",
+            "goal": "g", "doing": "d", "next_step": "n",
+        })
+        self.now += 1.0
+        sent = self.send("done-b", "B-2")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        self.assertEqual((sent["session"], sent["assignment"]), ("live", None))
+        self.now += 61.0
+        self.core.watchdog_tick()
+        self.assertEqual([u["id"] for u in self.core.local_brief()["unassigned"]], [mid])
+        claimed = self.register("done-b", project=project, claim=mid)
+        self.assertEqual([m["id"] for m in claimed["messages"] + self.poll("done-b", claimed)], [mid])
+        self.core.agent_reply({
+            "agent_id": "done-b", "epoch": claimed["epoch"], "session_token": claimed["session_token"],
+            "kind": "result", "task": "B-2", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("done-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_a_cancelled_claimed_item_whose_offers_ran_out_no_longer_blocks_the_next_claim(self):
+        # [r2-3] A claimed item runs out its offers (unacked_failed); the owner cancels it and the session acks the
+        # cancel. Nothing is open any more, so the next item's doorbell is claimed and answered once.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"),
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 60.0, "reoffer_s": 1.0, "max_offers": 1})
+        self.addCleanup(core.close)
+
+        def send(task):
+            return core.local_send({"agent_id": "can-a", "kind": "task", "task": task, "text": task, "dot": "DOT-A"})
+
+        def poll(reg, ack_ids=()):
+            return core.agent_poll({"agent_id": "can-a", "epoch": reg["epoch"], "session_token": reg["session_token"],
+                                    "hold_s": 0, "ack_ids": list(ack_ids)})["messages"]
+
+        first = send("C-1")["message"]
+        reg = core.agent_register({"agent_id": "can-a", "dot": "DOT-A", "project": first["project"],
+                                   "claim": first["id"]})
+        self.assertEqual([m["id"] for m in reg["messages"]], [first["id"]])
+        self.now += 2.0
+        poll(reg)
+        state = core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (first["id"],)).fetchone()[0]
+        self.assertEqual(state, "unacked_failed")
+        cancel = core.local_send({"agent_id": "can-a", "kind": "cancel", "task": "C-1", "text": "drop C-1"})["message"]
+        self.assertEqual([m["id"] for m in poll(reg)], [cancel["id"]])
+        poll(reg, ack_ids=[cancel["id"]])
+        state = core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (first["id"],)).fetchone()[0]
+        self.assertEqual(state, "cancelled")
+
+        self.now += 120.0
+        second = send("C-2")
+        self.assertTrue(second["assignment"])
+        nxt = core.agent_register({"agent_id": "can-a", "dot": "DOT-A", "project": second["message"]["project"],
+                                   "claim": second["message"]["id"]})
+        self.assertEqual(nxt["claimed"], second["message"]["id"])
+        self.assertEqual([m["id"] for m in nxt["messages"]], [second["message"]["id"]])
+        core.agent_reply({
+            "agent_id": "can-a", "epoch": nxt["epoch"], "session_token": nxt["session_token"],
+            "kind": "result", "task": "C-2", "text": "done", "re_id": second["message"]["id"],
+            "ack_ids": [second["message"]["id"]],
+        })
+        replies = [m for m in core.local_inbox("can-a")["messages"] if m["re_id"] == second["message"]["id"]]
+        self.assertEqual(len(replies), 1)
+
+    def test_a_late_claim_on_a_provisioned_url_does_not_take_work_its_session_already_started(self):
+        # [r2-1a] The provisioned session registers without a claim and starts the item. A delayed step 1 on the same
+        # agent-scoped URL is refused, changes no epoch and hands the item to nobody else; the one result lands.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"), require_provision=True,
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0})
+        self.addCleanup(core.close)
+        sent = core.local_send({"agent_id": "prov-a", "kind": "task", "task": "P-1", "text": "edit file", "dot": "DOT-A"})
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        core.local_provision_agent({"agent_id": "prov-a", "dot": "DOT-A", "project": project})
+        first = core.agent_register({"agent_id": "prov-a", "dot": "DOT-A", "project": project}, bound_agent_id="prov-a")
+        self.assertEqual([m["id"] for m in first["messages"]], [mid])
+        with self.assertRaises(sd.HubError) as late:
+            core.agent_register({"agent_id": "prov-a", "dot": "DOT-A", "project": project, "claim": mid},
+                                bound_agent_id="prov-a")
+        self.assertEqual(late.exception.code, "CLAIM_TAKEN")
+        self.assertEqual(core.local_agent_status("prov-a")["agent"]["epoch"], first["epoch"])
+        core.agent_reply({
+            "agent_id": "prov-a", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "P-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        }, bound_agent_id="prov-a")
+        replies = [m for m in core.local_inbox("prov-a")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+
+    def test_a_registration_without_claim_never_cuts_off_a_session_that_claimed_work(self):
+        # [r2-1b] While a claimed item is open, a registration without the claim and a provision are refused whether
+        # the claimant's lease is live or has run out (step 2 sends no heartbeat): both change nothing, and the
+        # claimant's one result lands.
+        sent = self.send("cl-b", "B-1", request_id="req-cl-b")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("cl-b", project=project, claim=mid, lease_ttl_s=60.0)
+        self.assertEqual([m["id"] for m in first["messages"]], [mid])
+        for advance in (0.0, 120.0):
+            self.now += advance
+            for refused in (
+                lambda: self.register("cl-b", project=project),
+                lambda: self.core.agent_resume({"agent_id": "cl-b", "dot": "DOT-A", "project": project}),
+                lambda: self.core.local_provision_agent({"agent_id": "cl-b", "dot": "DOT-A", "project": project}),
+            ):
+                with self.assertRaises(sd.HubError) as held:
+                    refused()
+                self.assertEqual(held.exception.code, "CLAIM_HELD")
+            self.assertEqual(self.core.local_agent_status("cl-b")["agent"]["epoch"], first["epoch"])
+        self.core.agent_reply({
+            "agent_id": "cl-b", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "B-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("cl-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
+        # Answered, the claim no longer holds the agent id.
+        self.now += 120.0
+        self.assertGreater(self.register("cl-b", project=project)["epoch"], first["epoch"])
+
+    def test_the_owners_cancel_releases_a_claim_whose_session_went_away(self):
+        # [r2-1b] The claimant goes away without answering. The main session cancels the item; the next session
+        # registers, never gets the item, and the item ends cancelled. A late reply from the old session is fenced
+        # out, so no result for it lands.
+        sent = self.send("cl-c", "C-1")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("cl-c", project=project, claim=mid, lease_ttl_s=60.0)
+        self.now += 120.0
+        cancel = self.core.local_send({"agent_id": "cl-c", "kind": "cancel", "task": "C-1", "text": "drop C-1"})
+        nxt = self.register("cl-c", project=project)
+        delivered = [m["id"] for m in nxt["messages"] + self.poll("cl-c", nxt)]
+        self.assertNotIn(mid, delivered)
+        self.assertIn(cancel["message"]["id"], delivered)
+        self.assertEqual(self.delivery_state(mid), "cancelled")
+        with self.assertRaises(sd.HubError) as stale:
+            self.core.agent_reply({
+                "agent_id": "cl-c", "epoch": first["epoch"], "session_token": first["session_token"],
+                "kind": "result", "task": "C-1", "text": "late", "re_id": mid, "ack_ids": [mid],
+            })
+        self.assertEqual(stale.exception.code, "STALE_EPOCH")
+        self.assertEqual([m for m in self.core.local_inbox("cl-c")["messages"] if m["re_id"] == mid], [])
+
+    def test_other_work_for_a_claimed_agent_waits_for_the_claim_and_is_then_assigned_once(self):
+        # [r2-1b] A second item for the agent id of an open claim rings no doorbell its claim could not take. Once
+        # the claimant answers and its session ends, the watchdog tells the dot, and the one claimant answers it.
+        first_sent = self.send("cl-d", "D-1")
+        m1, project = first_sent["message"]["id"], first_sent["message"]["project"]
+        first = self.register("cl-d", project=project, claim=m1, lease_ttl_s=60.0)
+        self.now += 120.0
+        second = self.send("cl-d", "D-2")
+        m2 = second["message"]["id"]
+        self.assertIsNone(second["assignment"])
+        self.core.watchdog_tick()
+        self.assertEqual(self.notices(m2), [])
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
+
+        self.core.agent_reply({
+            "agent_id": "cl-d", "epoch": first["epoch"], "session_token": first["session_token"],
+            "kind": "result", "task": "D-1", "text": "done", "re_id": m1, "ack_ids": [m1],
+        })
+        self.now += 120.0
+        self.core.watchdog_tick()
+        self.assertEqual([n["notice"] for n in self.notices(m2)], [1])
+        nxt = self.register("cl-d", project=project, claim=m2)
+        self.assertIn(m2, [m["id"] for m in nxt["messages"] + self.poll("cl-d", nxt)])
+        self.core.agent_reply({
+            "agent_id": "cl-d", "epoch": nxt["epoch"], "session_token": nxt["session_token"],
+            "kind": "result", "task": "D-2", "text": "done", "re_id": m2, "ack_ids": [m2],
+        })
+        inbox = self.core.local_inbox("cl-d")["messages"]
+        self.assertEqual([len([m for m in inbox if m["re_id"] == mid]) for mid in (m1, m2)], [1, 1])
+
+    def test_a_phoenix_resume_keeps_the_claimed_item_and_answers_it_once(self):
+        # [r2-1b] A claimant that hands over with checkpoint --ready-for-rollover passes its claimed item to the
+        # session that resumes it; the item is delivered once more there and answered once.
+        sent = self.send("phx-b", "X-1")
+        mid, project = sent["message"]["id"], sent["message"]["project"]
+        first = self.register("phx-b", project=project, claim=mid)
+        self.core.agent_checkpoint({
+            "agent_id": "phx-b", "epoch": first["epoch"], "session_token": first["session_token"],
+            "task": "X-1", "phase": "half", "next_action": "finish", "ready_for_rollover": True,
+        })
+        resumed = self.core.agent_resume({"agent_id": "phx-b", "dot": "DOT-A", "project": project})
+        self.assertEqual([m["id"] for m in resumed["messages"] + self.poll("phx-b", resumed)], [mid])
+        self.core.agent_reply({
+            "agent_id": "phx-b", "epoch": resumed["epoch"], "session_token": resumed["session_token"],
+            "kind": "result", "task": "X-1", "text": "done", "re_id": mid, "ack_ids": [mid],
+        })
+        replies = [m for m in self.core.local_inbox("phx-b")["messages"] if m["re_id"] == mid]
+        self.assertEqual(len(replies), 1)
 
     def test_idle_existing_owner_is_offered_and_name_only_or_lapsed_owners_are_not(self):
         self.register("owner-a")
@@ -5815,6 +6140,41 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         self.core.watchdog_tick()
         self.assertEqual(len(self.notices(mid)), 4)
         self.assertEqual(self.delivery_state(mid), "queued")
+
+    def test_the_root_runs_a_marked_or_unmarked_single_item_from_its_doorbell_and_the_mark_travels_with_it(self):
+        ro = self.send("probe-ro", "M2-PROBE", request_id="req-ro", read_only=True)
+        rw = self.send("probe-rw", "M2-WRITE", request_id="req-rw")
+        ro_id, rw_id = ro["message"]["id"], rw["message"]["id"]
+        # Both get a doorbell; the read-only mark is information, not a condition.
+        self.assertTrue(ro["assignment"] and rw["assignment"])
+        self.assertEqual((ro["message"]["read_only"], rw["message"]["read_only"]), (True, False))
+        self.assertEqual([n["read_only"] for n in self.notices(ro_id)], [True])
+        self.assertEqual([n["read_only"] for n in self.notices(rw_id)], [False])
+        brief = {u["id"]: u["read_only"] for u in self.core.local_brief()["unassigned"]}
+        self.assertEqual(brief, {ro_id: True, rw_id: False})
+
+        # The mark is part of the request: the same request_id with it is a retry, without it a conflict.
+        retry = self.send("probe-ro", "M2-PROBE", request_id="req-ro", read_only=True)
+        self.assertEqual((retry["deduped"], retry["message"]["id"]), (True, ro_id))
+        with self.assertRaises(sd.HubError) as conflict:
+            self.send("probe-ro", "M2-PROBE", request_id="req-ro")
+        self.assertEqual(conflict.exception.code, "REQUEST_ID_CONFLICT")
+
+        # The root registers as each agent id itself: each message arrives once, with its mark, and is answered once.
+        for agent, mid, task, mark in (("probe-ro", ro_id, "M2-PROBE", True), ("probe-rw", rw_id, "M2-WRITE", False)):
+            sent_project = {ro_id: ro, rw_id: rw}[mid]["message"]["project"]
+            reg = self.register(agent, project=sent_project, claim=mid)
+            self.assertEqual(reg["claimed"], mid)
+            delivered = reg["messages"] + self.poll(agent, reg)
+            self.assertEqual([(m["id"], m["read_only"]) for m in delivered], [(mid, mark)])
+            self.core.agent_reply({
+                "agent_id": agent, "epoch": reg["epoch"], "session_token": reg["session_token"],
+                "kind": "result", "task": task, "text": "done", "re_id": mid, "ack_ids": [mid],
+            })
+            self.assertEqual(self.poll(agent, reg), [])
+            replies = [m for m in self.core.local_inbox(agent)["messages"] if m["re_id"] == mid]
+            self.assertEqual(len(replies), 1)
+        self.assertEqual(self.core.local_brief()["unassigned"], [])
 
 
 class TestHubStartUnderLoad(unittest.TestCase):
@@ -5878,6 +6238,91 @@ class TestHubStartUnderLoad(unittest.TestCase):
         self.assertTrue(proc.terminated)
 
 
+class TestReadOnlySendNeedsAHubThatKeepsIt(unittest.TestCase):
+    """A hub older than this tool ignores `read_only` and would queue the item unmarked. A marked send goes as
+    `message.send_read_only`, a name such a hub refuses before it queues anything, so the send fails with one line
+    naming the restart and nothing is queued; an unmarked send stays a plain `message.send` that such a hub takes."""
+
+    def run_send(self, argv_extra=(), mcp=False):
+        calls = []
+
+        def older_hub_rpc(state_dir, method, params=None, timeout=None, **kw):
+            # A v1.6.0 hub: it answers `hub.status` and takes `message.send` (ignoring `read_only`); its dispatch
+            # refuses any other name before anything is queued.
+            calls.append(method)
+            if method == "hub.status":
+                return {"ok": True, "version": "1.6.0", "pid": 1}
+            if method != "message.send":
+                raise sd.HubError("UNKNOWN_METHOD", f"unknown method {method!r}", status=404)
+            return {"message": {"id": "m-20261205T000000Z-0001"}, "deduped": False, "agent_listening": False,
+                    "session": "none"}
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sd, "control_rpc", side_effect=older_hub_rpc), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            st = os.path.join(td, "st")
+            if mcp:
+                try:
+                    res, exc = sd.main_send(st, {"agent_id": "w", "kind": "steer", "task": "steer", "text": "x",
+                                                 "read_only": True}), None
+                except sd.HubError as e:
+                    res, exc = None, e
+                return calls, res, exc
+            rc = sd.main(["send", "w", "task", "T", "--text", "x", "--state-dir", st, *argv_extra])
+        return calls, rc, err.getvalue() + out.getvalue()
+
+    def test_a_marked_send_to_an_older_hub_sends_nothing(self):
+        calls, rc, text = self.run_send(["--read-only"])
+        self.assertEqual((calls, rc), (["message.send_read_only"], 2))
+        self.assertIn("HUB_OUTDATED", text)
+        self.assertIn("--recorded", text)
+        calls, res, exc = self.run_send(mcp=True)
+        self.assertEqual((calls, res, exc.code), (["message.send_read_only"], None, "HUB_OUTDATED"))
+
+    def test_an_unmarked_send_still_reaches_an_older_hub(self):
+        self.assertEqual(self.run_send()[:2], (["message.send"], 0))
+
+
+class TestReadOnlySendBindsToTheHubThatTakesIt(HubTestBase):
+    """[r2-7] Each control call reads runtime.json and opens a new socket, so a hub of another version can replace the
+    running one between two calls. Wherever that happens, a marked send never reaches a hub that drops the mark."""
+
+    def test_a_hub_replaced_by_an_older_one_mid_send_never_queues_the_item_unmarked(self):
+        self.start_hub()
+        real_rpc, older_queue, rcs = sd.control_rpc, [], {}
+
+        def older_hub(method, params):
+            # What a v1.6.0 hub does with these calls: its dispatch matches method names exactly, its `message.send`
+            # ignores `read_only`, and a name it does not know is refused before anything is queued.
+            if method == "hub.status":
+                return {"ok": True, "version": "1.6.0", "pid": 1}
+            if method == "message.send":
+                older_queue.append(params["agent_id"])
+                return {"message": {"id": "m-20261206T000000Z-0001"}, "deduped": False, "agent_listening": False,
+                        "session": "none"}
+            raise sd.HubError("UNKNOWN_METHOD", f"unknown method {method!r}", status=404)
+
+        def replaced_after(k):
+            calls = []
+
+            def rpc(state_dir, method, params=None, **kw):
+                calls.append(method)
+                if len(calls) <= k:
+                    return real_rpc(state_dir, method, params, **kw)
+                return older_hub(method, params or {})
+            return rpc
+
+        for k in (0, 1, 2):  # the older hub takes over after the first k calls
+            with mock.patch.object(sd, "control_rpc", side_effect=replaced_after(k)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                rcs[k] = sd.main(["send", f"ro-k{k}", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                                  "--read-only", "--state-dir", self.state_dir, "--json"])
+            if rcs[k]:
+                self.assertIn("HUB_OUTDATED", err.getvalue())
+        brief = json.loads(cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        on_hub = {u["agent_id"]: u["read_only"] for u in brief["unassigned"]}
+        self.assertEqual((older_queue, rcs, on_hub), ([], {0: 2, 1: 0, 2: 0}, {"ro-k1": True, "ro-k2": True}))
+
+
 class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
     """The Dots root may read only the doorbell, so its numbered commands must work as written from a fresh shell
     (no hub environment), deliver the message on registration, and land exactly one result for that message."""
@@ -5902,6 +6347,10 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         reg = run_step(commands[1])
         self.assertEqual(reg.returncode, 0, reg.stderr)
         self.assertIn(mid, reg.stdout)
+        # A second session given the same doorbell is refused at step 1 and takes nothing.
+        again = run_step(commands[1])
+        self.assertEqual(again.returncode, 2, again.stdout)
+        self.assertIn("CLAIM_TAKEN", again.stderr)
         rep = run_step(commands[3])
         self.assertEqual(rep.returncode, 0, rep.stderr)
 
@@ -5911,6 +6360,146 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
+    def test_hub_start_connector_names_the_dot_connector_and_a_recorded_start_keeps_it(self):
+        self.start_hub(["--connector", "DOT-A=Web GPT Agent osaka 17", "--connector", "DOT-B=Mac mini 17"])
+
+        def connector(agent, dot):
+            sent = cli_run(["send", agent, "task", "M2 PROBE", "--dot", dot, "--text", "read-only probe",
+                            "--state-dir", self.state_dir, "--json"], self.state_dir)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            return json.loads(sent.stdout)["route"]["connector"]
+
+        self.assertEqual(connector("probe-a", "DOT-A"), "Web GPT Agent osaka 17")
+        for step in (["hub", "stop"], ["hub", "start", "--json", "--recorded"]):
+            res = cli_run(step + ["--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(connector("probe-b", "DOT-B"), "Mac mini 17")
+        res = cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        # A connector that is not one DOT=LABEL per dot (one line of at most 80 characters, no backtick or double
+        # quote) stops the start before any hub runs.
+        for bad in (["DOT-A"], ["DOT-A="], ["=Label"], ["bad dot=Label"], ["DOT-A=a`b"], ['DOT-A=a"b'],
+                    ["DOT-A=" + "x" * 81], ["DOT-A=one", "DOT-A=two"]):
+            with self.subTest(bad=bad):
+                args = [arg for spec in bad for arg in ("--connector", spec)]
+                res = cli_run(["hub", "start", "--state-dir", self.state_dir, "--json", *args], self.state_dir,
+                              timeout=15.0)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                status = cli_run(["hub", "status", "--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+                self.assertNotEqual(status.returncode, 0, status.stdout)
+
+    def test_the_numbered_commands_pass_the_astra_ack_and_readback_gates(self):
+        self.start_hub(["--require-astra-ack"])
+        sent = cli_run(["send", "probe-gate", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                        "--require-readback", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        res = json.loads(sent.stdout)
+        mid = res["message"]["id"]
+        commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        fill = {"<the result>": "probe done", "<one line: what you did>": "read the probe, changed nothing"}
+
+        def run_step(cmd):
+            argv = [sys.executable if a == "python3" else fill.get(a, a) for a in shlex.split(cmd)]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+        reg = run_step(commands[1])
+        self.assertEqual(reg.returncode, 0, reg.stderr)
+        rep = run_step(commands[3])
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        inbox = cli_run(["inbox", "probe-gate", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        replies = [m for m in json.loads(inbox.stdout)["messages"] if m["re_id"] == mid]
+        self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
+        brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
+    def test_step_3_acks_the_profile_step_1_received_when_the_role_changes_after_the_send(self):
+        # [r2-8] The owner pins the reviewer role after the doorbell went out: step 1 hands the root the reviewer
+        # profile, and step 3 as written acknowledges that profile, so the one result lands.
+        self.start_hub(["--require-astra-ack"])
+        sent = cli_run(["send", "probe-role", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                        "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        res = json.loads(sent.stdout)
+        mid = res["message"]["id"]
+        commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
+        pinned = cli_run(["contract", "set", "probe-role", "--astra-role", "reviewer", "--state-dir", self.state_dir],
+                         self.state_dir)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+
+        def run_step(cmd):
+            argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
+                    for a in shlex.split(cmd)]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+        reg = run_step(commands[1])
+        self.assertEqual(reg.returncode, 0, reg.stderr)
+        rep = run_step(commands[3])
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        inbox = cli_run(["inbox", "probe-role", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        replies = [m for m in json.loads(inbox.stdout)["messages"] if m["re_id"] == mid]
+        self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
+
+    def test_the_read_only_mark_reaches_the_hub_from_the_cli_and_from_mcp(self):
+        self.start_hub()
+        cli = cli_run(["send", "probe-cli", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                       "--read-only", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertTrue(json.loads(cli.stdout)["message"]["read_only"])
+        req = json.dumps({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "subdots_send", "arguments": {
+                "agent_id": "probe-mcp", "kind": "task", "task": "M2 PROBE", "text": "read-only probe",
+                "dot": "DOT-A", "read_only": True,
+            }},
+        }) + "\n"
+        mcp = cli_run(["mcp-stdio", "--state-dir", self.state_dir], self.state_dir, stdin_text=req)
+        self.assertEqual(mcp.returncode, 0, mcp.stderr)
+        by_id = {r["id"]: r for r in (json.loads(line) for line in mcp.stdout.splitlines() if line.strip())}
+        sent = json.loads(by_id[7]["result"]["content"][-1]["text"])
+        self.assertTrue(sent["message"]["read_only"])
+        brief = json.loads(cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        self.assertEqual(sorted((u["agent_id"], u["read_only"]) for u in brief["unassigned"]),
+                         [("probe-cli", True), ("probe-mcp", True)])
+
+    def test_a_live_worker_sees_the_read_only_mark_in_cli_delivery(self):
+        # A live worker gets no doorbell, so the text the CLI prints on delivery must carry the mark itself.
+        self.start_hub()
+        self.register_agent("live-w", dot="DOT-A", project="proj")
+        ids = {}
+        for name, extra in (("ro", ["--read-only"]), ("rw", [])):
+            sent = cli_run(["send", "live-w", "task", f"T-{name}", "--text", f"{name} item", *extra,
+                            "--state-dir", self.state_dir, "--json"], self.state_dir)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            ids[name] = json.loads(sent.stdout)["message"]["id"]
+        wait = cli_run(["agent", "wait", "live-w", "--timeout", "5", "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(wait.returncode, 0, wait.stdout + wait.stderr)
+        heads = {mid: line for mid in ids.values() for line in wait.stdout.splitlines() if line.startswith(f"• [{mid}]")}
+        self.assertEqual(sorted(heads), sorted(ids.values()), wait.stdout)
+        self.assertEqual({name: "[READ-ONLY]" in heads[mid].split() for name, mid in ids.items()},
+                         {"ro": True, "rw": False})
+
+    def test_a_live_worker_sees_the_read_only_mark_on_an_intervention_too(self):
+        # [r2-6] `send` accepts an intervention with --read-only. A worker that gets only that message through
+        # `agent wait` must see the mark on its line, not just the ack hint.
+        self.start_hub()
+        self.register_agent("live-i", dot="DOT-A", project="proj")
+        ids = {}
+        for name, extra in (("ro", ["--read-only"]), ("rw", [])):
+            sent = cli_run(["send", "live-i", "intervention", f"I-{name}", "--text", f"{name} intervention", *extra,
+                            "--state-dir", self.state_dir, "--json"], self.state_dir)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            ids[name] = json.loads(sent.stdout)["message"]["id"]
+        wait = cli_run(["agent", "wait", "live-i", "--timeout", "5", "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(wait.returncode, 0, wait.stdout + wait.stderr)
+        heads = {mid: line for mid in ids.values() for line in wait.stdout.splitlines() if line.startswith(f"• [{mid}]")}
+        self.assertEqual(sorted(heads), sorted(ids.values()), wait.stdout)
+        self.assertEqual({name: "[READ-ONLY]" in heads[mid].split() for name, mid in ids.items()},
+                         {"ro": True, "rw": False})
 
 
 class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
@@ -6068,7 +6657,7 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
                                                 r"read [0-9T:Z-]+\); action: wait for the reset or add credits at "
                                                 r"https://chatgpt\.com/settings/usage$")
         with open(env["FAKE_ASIDE_STATE"], encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["calls"], [[PROFILE_A, "usage"]])
+            self.assertEqual(json.load(fh)["calls"], [["-", "profiles"], [PROFILE_A, "usage"]])
 
 
 class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):

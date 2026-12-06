@@ -128,7 +128,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -156,10 +156,16 @@ DOT_ASSIGNMENT_RULE = (
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
     "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
-    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
-    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
-    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
-    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
+    "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
+    "slot), run its subdots doorbell's steps yourself: register as its agent id, do the task, and reply; no "
+    "approval is needed. Whoever runs a doorbell's steps runs them only on the Hub's host it names, through the "
+    "connector it names there, never from another computer; if that connector is unavailable, answer "
+    "HUB_CONNECTOR_UNAVAILABLE with the reason and stop (not a decline: the Hub keeps the item queued). When the "
+    "doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
+    "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
+    "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
     "deletion, spending."
 )
 DOT_RULES_BEGIN = "<!-- dotomation:assignment-rule BEGIN"
@@ -212,7 +218,7 @@ DOT_HOME_URL = "https://chatgpt.com/"
 DOT_SETTINGS_URL = "https://chatgpt.com/settings/personalization?instructions=dot"
 DOT_USAGE_URL = "https://chatgpt.com/settings/usage"
 DOT_SAVE_LABELS = ("저장", "Save", "保存", "儲存", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva", "Сохранить")
-DOT_RULES_FINE = ("unchanged", "added", "updated")
+DOT_RULES_FINE = ("unchanged", "added", "updated", "off")
 ASIDE_TIMEOUT = 150
 
 _DOT_JS_FIELD = r'''
@@ -331,6 +337,129 @@ if (out.status === "saved") {
 console.log("DOT_RULES_RESULT " + JSON.stringify(out));
 '''.replace("__LABELS__", json.dumps(list(DOT_SAVE_LABELS), ensure_ascii=True))
 
+# A subdots doorbell goes into the dot's chat the same way, through the Aside profile signed in to the dot's account
+# (`dots.py dot-doorbell`). ChatGPT keeps an unsent message per chat and puts it back into the message box a moment
+# after the chat opens, so a paste that was not sent comes back and the next paste lands after it: two doorbells went
+# out as one message on 2026-12-06. The page opens the dot's chat from its sidebar entry (the link only redirects to
+# the home page), sends nothing once the chat shows the doorbell's message id, pastes only into a box that has stayed
+# empty for 3 s, sends a box that already holds exactly this doorbell without pasting again, clicks send once and
+# never again, and takes its own paste back with the editor's undo when it does not send.
+DOORBELL_HEAD = re.compile(r"\[SUBDOTS ASSIGN\] (m-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}) ")
+DOORBELL_MAX_CHARS = 8000
+DOT_SEND_LABELS = ("보내기", "Send", "Send prompt", "Send message", "送信", "发送", "傳送", "Enviar", "Envoyer",
+                   "Senden", "Invia", "Отправить")
+DOT_STOP_WORDS = ("중지", "Stop", "停止", "Detener", "Arrêter", "Stopp", "Interrompi", "Остановить")
+_DOT_JS_DOORBELL = r'''
+const out = { op: "doorbell", dot: "none", status: "none" };
+const SEND = __SEND__, STOP = __STOP__;
+const flat = (s) => (s || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+const mine = (s) => flat(s) === flat(REQ.text) && (s || "").split("[SUBDOTS ASSIGN]").length === 2;
+async function chat(t) {
+  // The dot's chat as it stands: its path, the message boxes shown and the one box's text, how many messages hold
+  // the doorbell's id, and whether the dot is still answering (a stop button shows).
+  return await t.evaluate(([id, stop]) => {
+    const boxes = [...document.querySelectorAll('[role="textbox"]')].filter((e) => e.getClientRects().length > 0);
+    const arts = [...document.querySelectorAll("main article")];
+    const busy = [...document.querySelectorAll("button")].some((b) => b.getAttribute("data-testid") === "stop-button"
+      || stop.some((w) => (b.getAttribute("aria-label") || "").includes(w)));
+    return { path: location.pathname, ready: document.readyState, boxes: boxes.length,
+      box: boxes.length === 1 ? (boxes[0].innerText || "") : null, articles: arts.length,
+      found: arts.filter((a) => (a.innerText || "").includes(id)).length, busy };
+  }, [REQ.id, STOP]).catch(() => null);
+}
+async function unpaste(t) {
+  // Take back this run's paste with the editor's own undo, so no half-made message is left to come back later.
+  const mac = await t.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform)).catch(() => false);
+  await t.keyboard.press((mac ? "Meta" : "Control") + "+KeyZ").catch(() => {});
+  await sleep(500);
+  const s = await chat(t);
+  return !!s && !(s.box || "").includes(REQ.id);
+}
+async function ring(t) {
+  // Open the dot's chat from its sidebar entry: of the entries shown for this dot, the one that links to its chat,
+  // else the last one.
+  let shown = 0;
+  for (let i = 0; i < 80 && !shown; i++) {
+    shown = await t.evaluate(([prefix, id]) => {
+      const list = [...document.querySelectorAll('[data-sidebar-destination^="' + prefix + '"]')]
+        .filter((e) => e.getClientRects().length > 0);
+      const href = (e) => { const a = e.closest("a[href]") || e.querySelector("a[href]"); return a ? a.getAttribute("href") || "" : ""; };
+      const pick = list.find((e) => href(e).includes("/dots/" + id)) || list[list.length - 1];
+      if (pick) pick.setAttribute("data-dotomation-dot", "1");
+      return list.length;
+    }, ["builtin:orbit:" + REQ.dot_id.slice(0, 8), REQ.dot_id]).catch(() => 0);
+    if (!shown) await sleep(250);
+  }
+  if (!shown) return "chat";
+  await t.locator("[data-dotomation-dot]").click().catch(() => {});
+  // Wait until the chat shows one message box and its messages and box have stayed the same for 1.5 s, or 3 s while
+  // the box is empty, so a message ChatGPT puts back late is not taken for an empty box.
+  let s = null, last = "", same = 0, settled = false;
+  for (let i = 0; i < 160 && !settled; i++) {
+    s = await chat(t);
+    const ok = !!s && s.ready === "complete" && s.path.includes("/dots/" + REQ.dot_id) && s.boxes === 1;
+    const key = ok ? JSON.stringify([s.box, s.articles, s.found, s.busy]) : "";
+    same = ok && key === last ? same + 1 : 0;
+    last = key;
+    settled = ok && same >= (flat(s.box) ? 6 : 12);
+    if (!settled) await sleep(250);
+  }
+  if (!settled) return "chat";
+  out.found = s.found;
+  if (s.found > 0) return "already";
+  if (s.busy) return "busy";
+  // An earlier run's paste left unsent is sent as it is; any other text in the box is someone's draft.
+  const held = flat(s.box) !== "";
+  if (held && !mine(s.box)) return "draft";
+  if (REQ.check) return "ready";
+  if (held) out.unsent = true;
+  else {
+    await t.evaluate((text) => {
+      const box = [...document.querySelectorAll('[role="textbox"]')].find((e) => e.getClientRects().length > 0);
+      box.focus();
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, REQ.text);
+    out.pasted = true;
+    await sleep(500);
+    s = await chat(t);
+    if (!s || s.boxes !== 1 || !mine(s.box)) { out.cleared = await unpaste(t); return "paste"; }
+  }
+  const sends = await t.evaluate((labels) => {
+    // The one send button beside the message box.
+    const box = [...document.querySelectorAll('[role="textbox"]')].find((e) => e.getClientRects().length > 0);
+    for (let el = box && box.parentElement, i = 0; el && i < 8; el = el.parentElement, i++) {
+      const hits = [...el.querySelectorAll("button")].filter((b) => !b.disabled
+        && (b.getAttribute("data-testid") === "send-button" || labels.includes((b.getAttribute("aria-label") || "").trim())));
+      if (hits.length === 1) hits[0].setAttribute("data-dotomation-send", "1");
+      if (hits.length) return hits.length;
+    }
+    return 0;
+  }, SEND).catch(() => 0);
+  if (sends !== 1) { if (out.pasted) out.cleared = await unpaste(t); return "no_send"; }
+  await t.locator("[data-dotomation-send]").click();
+  out.clicked = new Date().toISOString();
+  // One click: wait up to 20 s for the chat to show the id with an empty box, and never click again.
+  for (let i = 0; i < 80; i++) {
+    await sleep(250);
+    s = await chat(t);
+    if (s && s.found > 0 && flat(s.box) === "") return "sent";
+  }
+  return "unconfirmed";
+}
+const t = await openTab("about:blank");
+try {
+  out.dot = await dotOwner(t);
+  if (out.dot === "match") out.status = await ring(t);
+} catch (e) {
+  out.status = "error";
+  out.error = String((e && e.message) || e).slice(0, 160);
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''.replace("__SEND__", json.dumps(list(DOT_SEND_LABELS), ensure_ascii=True)).replace(
+    "__STOP__", json.dumps(list(DOT_STOP_WORDS), ensure_ascii=True))
+
 
 def aside_bin() -> Optional[str]:
     """The Aside CLI: $DOTS_ASIDE when set (empty or missing means none here), else `aside` on PATH, else
@@ -389,13 +518,98 @@ def dot_rules_dir() -> str:
     return os.path.expanduser(os.environ.get("DOTS_DOT_RULES_DIR") or "~/.dotomation/dot-rules")
 
 
-def _backup_dot_text(dot: str, text: str) -> str:
+def _dot_rules_folder() -> str:
+    """dot_rules_dir(), created if missing and checked to be a private folder of this user."""
     folder = dot_rules_dir()
     os.makedirs(folder, mode=0o700, exist_ok=True)
     st = os.lstat(folder)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise OSError(f"{folder} is not a folder of this user")
     os.chmod(folder, 0o700)
+    return folder
+
+
+DOTS_RULES_LOCK_FD = "DOTS_RULES_LOCK_FD"
+
+
+def dots_json_lock_path(base: str) -> str:
+    """The one lock of a dots.json and of the dot-rules writes it governs, <base>/dots.json.lock. It does not
+    depend on $DOTS_DOT_RULES_DIR (backups only), so every process reading or changing this dots.json takes it."""
+    return os.path.join(os.path.abspath(base), "dots.json.lock")
+
+
+def _inherited_lock(path: str) -> Optional[int]:
+    """The lock on `path` that a launcher (an update, the pilot's doctor) holds for this whole run and handed down
+    as $DOTS_RULES_LOCK_FD, or None. Locking that shared open file again changes nothing while the launcher holds
+    it; None when the descriptor is not that file or another process holds the lock instead."""
+    raw = os.environ.get(DOTS_RULES_LOCK_FD, "")
+    if not raw.isdigit():
+        return None
+    fd = int(raw)
+    try:
+        held, here = os.fstat(fd), os.lstat(path)
+        if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (here.st_dev, here.st_ino):
+            return None
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fd
+
+
+@contextlib.contextmanager
+def dot_rules_lock(base: str) -> Iterator[int]:
+    """Hold <base>/dots.json.lock. A sync's last check of "dot_rules" and its write, a launcher's check and the child
+    it starts, and init's change of dots.json never overlap, so once init returns nothing writes on the old setting.
+    Handed down by the launcher, it is already held. The first wait prints one LOCK_WAIT line on stderr; a wait past
+    one Aside call (ASIDE_TIMEOUT + 30 s) raises OSError."""
+    path = dots_json_lock_path(base)
+    fd = _inherited_lock(path)
+    if fd is not None:
+        yield fd   # the launcher's: it stays open and locked until the launcher lets go
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise OSError(f"{path} is not a regular file of this user")
+        deadline = time.monotonic() + ASIDE_TIMEOUT + 30
+        waited = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError(f"{path} is held by another dot-rules run or init") from None
+                if not waited:
+                    waited = True
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it; waiting up to "
+                          f"{ASIDE_TIMEOUT + 30}s", file=sys.stderr, flush=True)
+                time.sleep(0.05)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _dot_link_account(d: Dict[str, Any]) -> Optional[str]:
+    """The account id in a dot's chat link (a dot's id is its account's id), or None without a valid link."""
+    url = d.get("url")
+    m = DOT_URL.fullmatch(url) if isinstance(url, str) else None
+    return m.group(1) if m else None
+
+
+def dot_rules_off(cfg: Dict[str, Any], d: Dict[str, Any]) -> bool:
+    """True when the owner keeps this dot's own instructions out of dot-rules: its entry sets "dot_rules": false, or
+    another entry whose link names the same account does (two local ids for one dot are one set of instructions)."""
+    acct = _dot_link_account(d)
+    for x in configured(cfg, "dots"):
+        if x.get("dot_rules") is False and (x.get("id") == d.get("id") or (acct and _dot_link_account(x) == acct)):
+            return True
+    return False
+
+
+def _backup_dot_text(dot: str, text: str) -> str:
+    folder = _dot_rules_folder()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = os.path.join(folder, f"{dot}-{stamp}.txt")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -457,8 +671,9 @@ def _owner_page(res: Dict[str, Any], aside: str, candidates: List[str], req: Dic
     return None
 
 
-def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, check: bool, rerun: str) -> None:
-    dot = res["dot"]
+def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], d: Dict[str, Any], check: bool, rerun: str,
+              base: str) -> None:
+    dot, url = res["dot"], d["url"]
     found = _owner_page(res, aside, candidates, {"op": "read", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
                                                   "settings": DOT_SETTINGS_URL}, _DOT_JS_READ, rerun)
     if found is None:
@@ -481,13 +696,31 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, 
     if isinstance(limit, int) and limit > 0 and len(merged.encode("utf-16-le")) // 2 > limit:
         return _dot_action(res, "too_long", f"with the block the instructions exceed the field's {limit} characters",
                            f"shorten the dot custom instructions at {DOT_SETTINGS_URL}, then run `{rerun}`")
-    try:
-        res["backup"] = _backup_dot_text(dot, current)
-    except OSError as exc:
-        return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
-                           f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
-    doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
-                                         "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(dot_rules_lock(base))
+        except OSError as exc:
+            return _dot_action(res, "lock", f"cannot lock dots.json ({exc})",
+                               f"run `{rerun}` again once no other dot-rules run or init holds "
+                               f"{dots_json_lock_path(base)}")
+        # The owner may have set the dot off (or linked it as another id that is off) while it was read: decide
+        # again from dots.json as it is now, under the lock `init --dot-rules` takes to change it.
+        cfg = load_json(os.path.join(base, "dots.json"))
+        if cfg is None:
+            return _dot_action(res, "config", "dots.json could not be read again before writing, so nothing was written",
+                               f"check {os.path.join(base, 'dots.json')}, then run `{rerun}`")
+        if dot_rules_off(cfg, d):
+            for k in ("chars", "profile"):
+                res.pop(k, None)
+            res["state"] = "off"
+            return
+        try:
+            res["backup"] = _backup_dot_text(dot, current)
+        except OSError as exc:
+            return _dot_action(res, "backup", f"cannot back up the current instructions ({exc})",
+                               f"make {dot_rules_dir()} a private folder of yours, then run `{rerun}`")
+        doc, err = _aside_page(aside, prof, {"op": "write", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(url).group(1),
+                                             "settings": DOT_SETTINGS_URL, "expect": current, "text": merged}, _DOT_JS_WRITE)
     status = doc.get("status") if doc else None
     if status == "saved" and doc.get("readback") == merged:
         res["state"] = change
@@ -498,20 +731,30 @@ def _sync_dot(res: Dict[str, Any], aside: str, candidates: List[str], url: str, 
     _dot_action(res, "write", f"{why.get(status, err)}; the text before is in {res['backup']}", f"run `{rerun}` again")
 
 
-def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False) -> List[Dict[str, Any]]:
+def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False, base: Optional[str] = None) -> List[Dict[str, Any]]:
     """Check, and unless `check` fix, the rule block in each dot's own custom instructions. One result per dot:
-    `state` is unchanged/added/updated, missing/stale (check only), or action (a person must act; one reason and
-    one action). Nothing outside the block changes, and the text before a write is backed up first."""
+    `state` is unchanged/added/updated, missing/stale (check only), off (the owner keeps it out), or action (a person
+    must act; one reason and one action). Nothing outside the block changes, and the text before a write is backed
+    up first. `base` is the ops folder whose dots.json decides which dots are off (default: this tool's)."""
+    base = BASE if base is None else base
+    cfg = load_json(os.path.join(base, "dots.json")) or {}
     block = dot_rules_block()
     script = shlex.quote(os.path.abspath(__file__))
     ctx: Dict[str, Any] = {}
     results = []
     for d in dots:
         res = {"dot": d["id"], "pin": block["pin"], "sha": block["sha256"]}
+        if d.get("dot_rules") is False or dot_rules_off(cfg, d):
+            # The owner keeps this dot's own instructions out of dot-rules (dots.json "dot_rules": false, on this id
+            # or on another id linked to the same account): nothing opens Aside, reads the instructions or writes
+            # them, on any path (init, update, doctor, by hand).
+            res["state"] = "off"
+            results.append(res)
+            continue
         rerun = f"python3 {script} dot-rules --dot {d['id']}"
         candidates = _dot_reach(d, res, rerun, ctx)
         if candidates is not None:
-            _sync_dot(res, ctx["aside"], candidates, d["url"], check, rerun)
+            _sync_dot(res, ctx["aside"], candidates, d, check, rerun, base)
         results.append(res)
     return results
 
@@ -657,11 +900,105 @@ def dot_usage_command(a) -> int:
     return 0 if all(r["state"] == "ok" for r in results) else 1
 
 
+def _doorbell_input(path: str) -> Tuple[str, str]:
+    """(doorbell, its message id) from --file: the doorbell, or a `subdots.py send --json` result that holds one."""
+    try:
+        if path == "-":
+            raw = sys.stdin.read(65537)
+        else:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read(65537)
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read {path}: {exc.__class__.__name__}")
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and "assignment" in doc:
+            if not isinstance(doc["assignment"], str):
+                die("this send result has no doorbell: a hub session holds its agent id, and the hub delivers it")
+            text = doc["assignment"].strip()
+    m = DOORBELL_HEAD.match(text)
+    if not m:
+        die("not a subdots doorbell: it starts with `[SUBDOTS ASSIGN] <message id>` (or give the `subdots.py send "
+            "--json` result)")
+    if len(text) > DOORBELL_MAX_CHARS:
+        die(f"the doorbell is longer than {DOORBELL_MAX_CHARS} characters")
+    return text, m.group(1)
+
+
+def _doorbell_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: str) -> None:
+    dot, mid, p8 = res["dot"], res["id"], prof[:8]
+    status = doc.get("status")
+    if status == "sent":
+        res.update(state="sent", line=f"DOORBELL {dot} sent {mid} profile={p8}")
+        return
+    if status == "already":
+        res.update(state="already", line=f"DOORBELL {dot} already {mid}: its chat shows it, so nothing was sent")
+        return
+    if status == "ready":
+        res.update(state="ready", line=f"DOORBELL {dot} ready {mid} profile={p8}: the chat is open, nothing was pasted")
+        return
+    took = ""
+    if doc.get("pasted"):
+        took = "; the paste was taken back" if doc.get("cleared") else "; the paste may still be in the message box"
+    reasons = {
+        "chat": ("its chat did not open with one message box",
+                 f"open {dot}'s chat in Aside profile {p8} to check it, then run `{rerun}`"),
+        "draft": ("its message box holds other text, which was left alone",
+                  f"send or clear that text in {dot}'s chat (Aside profile {p8}), then run `{rerun}`"),
+        "busy": (f"{dot} is still answering", f"run `{rerun}` once {dot} has finished answering"),
+        "paste": (f"the message box did not hold exactly the doorbell after one paste{took}",
+                  f"look at {dot}'s message box (Aside profile {p8}), then run `{rerun}`"),
+        "no_send": (f"there is not one send button beside the message box{took}",
+                    f"send it from {dot}'s chat (Aside profile {p8}), or run `{rerun}` again"),
+        "unconfirmed": ("send was clicked once, but the chat did not show the message within 20 s",
+                        f"look at {dot}'s chat; `{rerun}` sends nothing once the chat shows {mid}"),
+    }
+    error = _clean_oneline(_redact_text(str(doc.get("error") or status)))[:120]
+    reason, action = reasons.get(status, (f"the page stopped ({error}){took}",
+                                          f"look at {dot}'s chat (Aside profile {p8}), then run `{rerun}`"))
+    _dot_action(res, status if status in reasons else "page", reason, action)
+
+
+def dot_doorbell_command(a) -> int:
+    """Put a subdots doorbell into the dot's chat once, through the Aside profile signed in to the dot's account."""
+    text, mid = _doorbell_input(a.file)
+    dot = token("dot", a.dot)
+    script = shlex.quote(os.path.abspath(__file__))
+    rerun = f"python3 {script} dot-doorbell --dot {dot} --file {shlex.quote(a.file)}{' --check' if a.check else ''}"
+    res: Dict[str, Any] = {"dot": dot, "id": mid}
+    d = next((x for x in configured(config(), "dots") if x.get("id") == dot), None)
+    if d is None:
+        _dot_action(res, "not_configured", "this dot is not in dots.json",
+                    f"run `python3 {script} init --yes --dot {dot} --dot-url {dot}=https://chatgpt.com/dots/<id>`")
+    else:
+        ctx: Dict[str, Any] = {}
+        candidates = _dot_reach(d, res, rerun, ctx)
+        found = None if candidates is None else _owner_page(
+            res, ctx["aside"], candidates,
+            {"op": "doorbell", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(d["url"]).group(1), "id": mid,
+             "text": text, "check": bool(a.check)},
+            _DOT_JS_DOORBELL, rerun)
+        if found is not None:
+            _doorbell_result(res, found[1], found[0], rerun)
+    if res["state"] == "action":
+        word = "unconfirmed" if res["code"] == "unconfirmed" else "not sent"
+        res["line"] = f"DOORBELL {dot} {word} {mid}: {res['reason']}; action: {res['action']}"
+    print(json.dumps({"v": 1, **res}, ensure_ascii=False) if a.json else res["line"], flush=True)
+    return 0 if res["state"] in ("sent", "already", "ready") else 1
+
+
 def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
     lines = []
     for r in results:
         if r["state"] == "action":
             lines.append(f"DOT_RULES {r['dot']} action: {r['reason']}; {r['action']}")
+        elif r["state"] == "off":
+            lines.append(f"DOT_RULES {r['dot']} off: dots.json sets dot_rules false; its own instructions are not "
+                         "read or written")
         else:
             extra = "".join(f" {k}={r[k]}" for k in ("profile", "chars", "backup") if r.get(k) is not None)
             lines.append(f"DOT_RULES {r['dot']} {r['state']} pin={r['pin']} sha={r['sha']}{extra}")
@@ -671,29 +1008,55 @@ def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
 def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
                             linked_only: bool = False) -> None:
     """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
-    freshly installed dots.py syncs in a child process, because this process still holds the old rule text."""
-    dots = [x for x in configured(load_json(os.path.join(base, "dots.json")) or {}, "dots")
-            if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+    freshly installed dots.py syncs in a child process, because this process still holds the old rule text. This
+    process holds the dots.json lock for the child's whole run, hands it down, and decides under it which dots the
+    owner keeps out: the child, even an older dots.py that knows neither, is never asked about them, and no
+    `init --dot-rules` changes the setting until the child is done."""
+    path = os.path.join(base, "dots.json")
+
+    def linked(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [x for x in configured(cfg, "dots")
+                if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+
+    dots = linked(load_json(path) or {})
     if not dots:
         return
     if updated_script is None:
-        lines = dot_rules_lines(sync_dot_rules(dots))
-    else:
+        for line in dot_rules_lines(sync_dot_rules(dots, base=base)):
+            print(line, file=stream, flush=True)
+        return
+    rerun = f"run `python3 {shlex.quote(str(updated_script))} dot-rules`"
+    with contextlib.ExitStack() as held:
+        try:
+            lock_fd = held.enter_context(dot_rules_lock(base))
+        except OSError as exc:
+            print(f"DOT_RULES sync after update failed ({_clean_oneline(str(exc))[:160]}); {rerun}", file=stream, flush=True)
+            return
+        cfg = load_json(path) or {}
+        dots = linked(cfg)
+        off = [x for x in dots if dot_rules_off(cfg, x)]
+        block = dot_rules_block()
+        for line in dot_rules_lines([{"dot": x["id"], "pin": block["pin"], "sha": block["sha256"], "state": "off"}
+                                     for x in off]):
+            print(line, file=stream, flush=True)
+        dots = [x for x in dots if x not in off]
+        if not dots:
+            return
         args = [sys.executable, str(updated_script), "dot-rules"]
         for x in dots:
             args += ["--dot", x["id"]]
         try:
             p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               stdin=subprocess.DEVNULL, timeout=1800,
-                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0"))
+                               stdin=subprocess.DEVNULL, timeout=1800, pass_fds=(lock_fd,),
+                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0",
+                                        **{DOTS_RULES_LOCK_FD: str(lock_fd)}))
             lines = p.stdout.splitlines()
             if p.returncode not in (0, 1) or not lines:
                 # A traceback also exits 1 but prints no DOT_RULES line; its last line names the error.
                 err = next((ln.strip() for ln in reversed(p.stderr.splitlines()) if ln.strip()), f"exit {p.returncode}")
-                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); "
-                             f"run `python3 {shlex.quote(str(updated_script))} dot-rules`")
+                lines.append(f"DOT_RULES sync after update failed ({_clean_oneline(_redact_text(err))[:160]}); {rerun}")
         except (OSError, subprocess.TimeoutExpired) as exc:
-            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); run `python3 {shlex.quote(str(updated_script))} dot-rules`"]
+            lines = [f"DOT_RULES sync after update failed ({exc.__class__.__name__}); {rerun}"]
     for line in lines:
         print(line, file=stream, flush=True)
 
@@ -3875,56 +4238,37 @@ def set_cmd(cfg, key, spec, report):
     elif cfg.get(key):
         report.append(f"INIT {key} (kept)")
 
-def init(a):
-    tty = sys.stdin.isatty() and not a.yes
-    base = os.path.expanduser(a.base) if a.base else default_base()
-    if tty:
-        base = os.path.expanduser(ask(f"base folder [{base}]: ", base))
-    if not a.yes and not tty:
-        die("no terminal: pass --yes with --dot/--project/--host flags")
-    if os.path.exists(base) and not os.path.isdir(base):
-        die(f"{base} is not a folder")
 
-    cfg = load_json(os.path.join(base, "dots.json")) or {"v": 1, "dots": [], "projects": [], "hosts": []}
+@dataclass(frozen=True)
+class InitChanges:
+    """What one `init` asks for. It is applied to dots.json as it is when init writes it, so a change another init
+    made after this one read the file (a dot set off while this one waited at its questions) stays."""
+    mode: Optional[str]
+    dot_ids: Tuple[str, ...]
+    url_specs: Tuple[Tuple[str, str], ...]
+    profile_specs: Tuple[Tuple[str, str], ...]
+    rules_specs: Tuple[Tuple[str, str], ...]
+    project_specs: Tuple[str, ...]
+    host_specs: Tuple[str, ...]
+    wake_spec: str
+    notify_spec: str
+
+
+def init_config(path: str) -> Dict[str, Any]:
+    """dots.json as init reads it, with the three lists it fills; a missing or unreadable file is an empty one."""
+    cfg = load_json(path) or {"v": 1, "dots": [], "projects": [], "hosts": []}
     cfg.setdefault("v", 1)
     for key in ("dots", "projects", "hosts"):
         if not isinstance(cfg.get(key), list):
             cfg[key] = []
+    return cfg
 
-    dot_ids = [d for d in a.dot]
-    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
-    dot_ids += [k for k, _ in url_specs + profile_specs if k not in dot_ids]
-    project_specs = list(a.project)
-    host_specs = list(a.host)
-    wake_spec = a.wake_cmd or ""
-    notify_spec = a.notify_cmd or ""
-    chosen_mode = normalize_mode(a.mode) if a.mode is not None else None
-    if tty:
-        if chosen_mode is None:
-            cur_mode = cfg.get("mode") if cfg.get("mode") in MODES else "sub-dots"
-            default_num = "1" if cur_mode == "dots-only" else "2"
-            ans = ask(f"mode [1=dots-only (Dots quota only), 2=sub-dots (reverse local steering)] [{default_num}]: ",
-                      default_num)
-            chosen_mode = normalize_mode(ans)
-        have = ", ".join(configured_dots(cfg)) or "none"
-        dot_ids += [x.strip() for x in ask(f"dot ids, comma-separated (have {have}): ").split(",") if x.strip()]
-        if chosen_mode != "dots-only":
-            while True:
-                spec = ask("project id=main session id (blank to finish): ")
-                if not spec:
-                    break
-                project_specs.append(spec)
-        while True:
-            spec = ask("extra host label=purpose beyond vm and local (blank to finish): ")
-            if not spec:
-                break
-            host_specs.append(spec)
-        if chosen_mode not in ("dots-only", "sub-dots"):
-            wake_spec = ask("wake command as a JSON argv list with {dot} {agent} {id} {project} (blank for none): ",
-                            wake_spec)
-            notify_spec = ask("notify command as a JSON argv list, same placeholders plus {age} (blank for none): ",
-                              notify_spec)
 
+def init_apply(cfg: Dict[str, Any], ch: InitChanges) -> List[str]:
+    """Apply one init's changes to cfg in place and return its report lines; die() on input it refuses."""
+    chosen_mode, dot_ids, project_specs, host_specs = ch.mode, ch.dot_ids, ch.project_specs, ch.host_specs
+    url_specs, profile_specs, rules_specs = ch.url_specs, ch.profile_specs, ch.rules_specs
+    wake_spec, notify_spec = ch.wake_spec, ch.notify_spec
     report, dots = [], cfg["dots"]
     if chosen_mode is not None:
         prev_mode = cfg.get("mode")
@@ -3954,6 +4298,16 @@ def init(a):
             entry = by_dot[token("dot", dot_id)]
             old, entry[key] = entry.get(key), value
             report.append(f"INIT dot {dot_id} {key} ({'kept' if old == value else 'replaced' if old else 'set'})")
+    for dot_id, value in rules_specs:
+        if value not in ("on", "off"):
+            die(f"--dot-rules {dot_id}=... must be on or off")
+        entry = by_dot[token("dot", dot_id)]
+        old = "off" if entry.get("dot_rules") is False else "on"
+        if value == "off":
+            entry["dot_rules"] = False
+        else:
+            entry.pop("dot_rules", None)
+        report.append(f"INIT dot {dot_id} dot_rules {value} ({'kept' if old == value else 'set'})")
 
     projects, by_id = cfg["projects"], {p.get("id"): p for p in cfg["projects"] if isinstance(p, dict)}
     for pid, main in pairs(project_specs, "project"):
@@ -4002,39 +4356,103 @@ def init(a):
                 die(f"project {pid!r} is reserved for dotomation ops dirs")
         if isinstance(p, dict) and p.get("main") is not None:
             token("main", p["main"])
+    return report
+
+
+def init(a):
+    tty = sys.stdin.isatty() and not a.yes
+    base = os.path.expanduser(a.base) if a.base else default_base()
+    if tty:
+        base = os.path.expanduser(ask(f"base folder [{base}]: ", base))
+    if not a.yes and not tty:
+        die("no terminal: pass --yes with --dot/--project/--host flags")
+    if os.path.exists(base) and not os.path.isdir(base):
+        die(f"{base} is not a folder")
+
+    path = os.path.join(base, "dots.json")
+    cfg = init_config(path)
+
+    dot_ids = [d for d in a.dot]
+    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
+    rules_specs = pairs(a.dot_rules, "dot-rules")
+    dot_ids += [k for k, _ in url_specs + profile_specs + rules_specs if k not in dot_ids]
+    project_specs = list(a.project)
+    host_specs = list(a.host)
+    wake_spec = a.wake_cmd or ""
+    notify_spec = a.notify_cmd or ""
+    chosen_mode = normalize_mode(a.mode) if a.mode is not None else None
+    if tty:
+        if chosen_mode is None:
+            cur_mode = cfg.get("mode") if cfg.get("mode") in MODES else "sub-dots"
+            default_num = "1" if cur_mode == "dots-only" else "2"
+            ans = ask(f"mode [1=dots-only (Dots quota only), 2=sub-dots (reverse local steering)] [{default_num}]: ",
+                      default_num)
+            chosen_mode = normalize_mode(ans)
+        have = ", ".join(configured_dots(cfg)) or "none"
+        dot_ids += [x.strip() for x in ask(f"dot ids, comma-separated (have {have}): ").split(",") if x.strip()]
+        if chosen_mode != "dots-only":
+            while True:
+                spec = ask("project id=main session id (blank to finish): ")
+                if not spec:
+                    break
+                project_specs.append(spec)
+        while True:
+            spec = ask("extra host label=purpose beyond vm and local (blank to finish): ")
+            if not spec:
+                break
+            host_specs.append(spec)
+        if chosen_mode not in ("dots-only", "sub-dots"):
+            wake_spec = ask("wake command as a JSON argv list with {dot} {agent} {id} {project} (blank for none): ",
+                            wake_spec)
+            notify_spec = ask("notify command as a JSON argv list, same placeholders plus {age} (blank for none): ",
+                              notify_spec)
+
+    changes = InitChanges(chosen_mode, tuple(dot_ids), tuple(url_specs), tuple(profile_specs), tuple(rules_specs),
+                          tuple(project_specs), tuple(host_specs), wake_spec, notify_spec)
+    init_apply(cfg, changes)   # refuse bad input before anything is created
 
     try:
         os.makedirs(base, exist_ok=True)   # only once the input is accepted
-        for d in dots:
-            if isinstance(d, dict) and isinstance(d.get("id"), str):
-                _ensure_dir_under(base, os.path.join(base, "live", d["id"]))
-                _ensure_dir_under(base, os.path.join(base, "memory", d["id"]))
-        for p in projects:
-            if isinstance(p, dict) and isinstance(p.get("id"), str):
-                _ensure_dir_under(base, os.path.join(base, p["id"], "mail"))
     except OSError as exc:
         die(f"cannot create ops directory under {base} ({exc.__class__.__name__})")
-
-    path = os.path.join(base, "dots.json")
-    data = json.dumps(cfg, ensure_ascii=False, indent=1) + "\n"
-    current = None
-    fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
-    if fd is not None:
+    with contextlib.ExitStack() as held:
+        # Read, change and write dots.json under its lock: a change another init made after this one read the file
+        # (a dot set off while this one asked its questions) stays, and no dot-rules write runs in between.
         try:
-            with os.fdopen(fd, "rb") as raw:
-                blob = raw.read(MAX_JSON_BYTES + 1)
-                current = blob.decode("utf-8") if len(blob) <= MAX_JSON_BYTES else None
-        except (OSError, UnicodeDecodeError):
-            current = None
-    if current != data:
-        write_atomic(path, data)
+            held.enter_context(dot_rules_lock(base))
+        except OSError as exc:
+            die(f"cannot write dots.json now ({exc}); run the same init again")
+        cfg = init_config(path)
+        report = init_apply(cfg, changes)
+        try:
+            for d in cfg["dots"]:
+                if isinstance(d, dict) and isinstance(d.get("id"), str):
+                    _ensure_dir_under(base, os.path.join(base, "live", d["id"]))
+                    _ensure_dir_under(base, os.path.join(base, "memory", d["id"]))
+            for p in cfg["projects"]:
+                if isinstance(p, dict) and isinstance(p.get("id"), str):
+                    _ensure_dir_under(base, os.path.join(base, p["id"], "mail"))
+        except OSError as exc:
+            die(f"cannot create ops directory under {base} ({exc.__class__.__name__})")
+        data = json.dumps(cfg, ensure_ascii=False, indent=1) + "\n"
+        current = None
+        fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
+        if fd is not None:
+            try:
+                with os.fdopen(fd, "rb") as raw:
+                    blob = raw.read(MAX_JSON_BYTES + 1)
+                    current = blob.decode("utf-8") if len(blob) <= MAX_JSON_BYTES else None
+            except (OSError, UnicodeDecodeError):
+                current = None
+        if current != data:
+            write_atomic(path, data)
     print(f"INIT base={base}")
     if os.path.abspath(base) != os.path.abspath(default_base()):
         print(f"INIT export DOTS_OPS_BASE={shlex.quote(base)} (every other command resolves this folder)")
     for line in report:
         print(line)
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
-    brief(base, dots, projects, cfg, os.path.abspath(__file__))
+    brief(base, cfg["dots"], cfg["projects"], cfg, os.path.abspath(__file__))
     dot_rules_after_install(base, sys.stdout)
     a.base = base
 
@@ -5707,6 +6125,9 @@ def main(argv):
                    help="DOT=https://chatgpt.com/dots/<id> chat link, so the dot's own instructions get the rule block; repeatable")
     n.add_argument("--aside-profile", dest="aside_profile", action="append", default=[],
                    help="DOT=Aside profile id signed in to that dot's account (optional; default: any connected profile that opens it)")
+    n.add_argument("--dot-rules", dest="dot_rules", action="append", default=[],
+                   help="DOT=off keeps that dot's own instructions out of dot-rules (never read or written, also "
+                        "after init, update and doctor); DOT=on (the default) puts the rule block back in; repeatable")
     c = sub.add_parser("watch", help="owner side: wake, then notify, mail that nobody answered")
     c.add_argument("--loop", type=float, default=0.0, help="minutes between runs; 0 runs once (default 0)")
     c.add_argument("--expect-sha256", dest="expect_sha256",
@@ -5871,6 +6292,13 @@ def main(argv):
     du = sub.add_parser("dot-usage", help="read each dot's Codex/Work usage limit (read only) and name the action when it is used up")
     du.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
     du.add_argument("--json", action="store_true")
+    dd = sub.add_parser("dot-doorbell", help="put a subdots doorbell into the dot's chat once, through the Aside "
+                        "profile signed in to the dot's account")
+    dd.add_argument("--dot", required=True)
+    dd.add_argument("--file", required=True, help="the doorbell, or a `subdots.py send --json` result; - reads stdin")
+    dd.add_argument("--check", action="store_true",
+                    help="only open the chat and say whether the doorbell can go in; paste nothing")
+    dd.add_argument("--json", action="store_true")
     u = sub.add_parser("update", help="check for or install the latest release now")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
@@ -5878,8 +6306,8 @@ def main(argv):
     code = {"tick": tick, "board": board, "memo": memo, "send": send, "inbox": inbox, "read": read,
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
             "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command,
-            "dot-usage": dot_usage_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage"):
+            "dot-usage": dot_usage_command, "dot-doorbell": dot_doorbell_command}[a.cmd](a)
+    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage", "dot-doorbell"):
         try:
             auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
         except (Exception, KeyboardInterrupt):

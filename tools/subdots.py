@@ -75,7 +75,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 PROTOCOL_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -89,10 +89,16 @@ DOT_ASSIGNMENT_RULE = (
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
     "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
-    "A borrowed owner does not claim, complete or block its own loop items for it. With no free slot, keep the "
-    "item queued and assign it when a slot frees; never decline it. This replaces any earlier rule to only "
-    "report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only hard "
-    "stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
+    "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
+    "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
+    "slot), run its subdots doorbell's steps yourself: register as its agent id, do the task, and reply; no "
+    "approval is needed. Whoever runs a doorbell's steps runs them only on the Hub's host it names, through the "
+    "connector it names there, never from another computer; if that connector is unavailable, answer "
+    "HUB_CONNECTOR_UNAVAILABLE with the reason and stop (not a decline: the Hub keeps the item queued). When the "
+    "doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
+    "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
+    "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
     "deletion, spending."
 )
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -2023,6 +2029,7 @@ CREATE TABLE IF NOT EXISTS agents (
     astra_acked_epoch INTEGER NOT NULL DEFAULT 0,
     astra_acked_sha TEXT NOT NULL DEFAULT '',
     last_activity_at REAL NOT NULL DEFAULT 0.0,
+    provisioned_epoch INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -2044,6 +2051,7 @@ CREATE TABLE IF NOT EXISTS messages (
     assign_notices INTEGER NOT NULL DEFAULT 0,
     last_assign_notice_at REAL,
     last_assign_idle INTEGER NOT NULL DEFAULT 0,
+    read_only INTEGER NOT NULL DEFAULT 0,
     re_id TEXT,
     text TEXT NOT NULL,
     refs_json TEXT NOT NULL DEFAULT '[]',
@@ -2157,6 +2165,8 @@ _AGENT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("astra_acked_epoch", "INTEGER NOT NULL DEFAULT 0"),
     ("astra_acked_sha", "TEXT NOT NULL DEFAULT ''"),
     ("last_activity_at", "REAL NOT NULL DEFAULT 0.0"),
+    # The epoch `provision` issued; while the agent's epoch still equals it, no session has registered since.
+    ("provisioned_epoch", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _CONTRACT_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
@@ -2173,6 +2183,8 @@ _MESSAGE_COLUMN_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("assign_notices", "INTEGER NOT NULL DEFAULT 0"),
     ("last_assign_notice_at", "REAL"),
     ("last_assign_idle", "INTEGER NOT NULL DEFAULT 0"),
+    ("read_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("claimed_epoch", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _MAX_EVENTS_RETENTION = 10000
@@ -2594,6 +2606,7 @@ class HubCore:
         public_host: Optional[str] = None,
         require_provision: bool = False,
         usage_cmd: Optional[List[str]] = None,
+        connectors: Optional[Dict[str, str]] = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir)
         self.settings = dict(DEFAULT_SETTINGS)
@@ -2615,6 +2628,9 @@ class HubCore:
         self._usage_running: Set[str] = set()
         self._usage_procs: Dict[str, "subprocess.Popen[str]"] = {}
         self.public_host = public_host
+        # Where a doorbell's steps run: this host, through the connector `hub start --connector` names for the dot.
+        self.connectors = dict(connectors or {})
+        self.hub_host = socket.gethostname()
         self.http_url = ""
         self.mcp_url = ""
         self._hub_token = ""
@@ -2823,11 +2839,15 @@ class HubCore:
             out["refs"] = []
         out["interrupt"] = bool(out.get("interrupt"))
         out["require_readback"] = bool(out.get("require_readback"))
+        out["read_only"] = bool(out.get("read_only"))
         return out
 
     def _session_state(self, row: Optional[Dict[str, Any]], now_ts: float) -> str:
         """What holds this agent id now: none (no hub session ever registered it), paused (the owner paused it),
-        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease)."""
+        listening (in wait), live (lease held), or lapsed (its session ended its turn or ran out its lease).
+        Live needs the session's own contact: a send renews the lease of an ended or lapsed agent for its wake path
+        without touching last_seen_at, and that renewal alone holds nothing. Every session write leaves its lease
+        within max(lease_ttl_s, 15 s) of its last_seen_at outside a wait."""
         if row is None:
             return "none"
         if row["state"] == "paused":
@@ -2835,9 +2855,45 @@ class HubCore:
         if int(row["active_poll_count"] or 0) > 0:
             return "listening"
         if row["state"] in ("stalled", "dead", "disconnected", "completed", "hibernating", "rollover_ready") \
-                or float(row["lease_expires_at"]) < now_ts:
+                or float(row["lease_expires_at"]) < now_ts \
+                or float(row["last_seen_at"]) + max(float(row["lease_ttl_s"]), 15.0) < now_ts:
             return "lapsed"
         return "live"
+
+    @staticmethod
+    def _claim_held(msg: Dict[str, Any]) -> bool:
+        """True once a session took this item with `agent register --claim`: the item is that session's until it is
+        answered or cancelled, even after its lease lapses, so no doorbell hands it to a second session."""
+        return int(msg.get("claimed_epoch") or 0) > 0
+
+    @staticmethod
+    def _held_claims_locked(conn: sqlite3.Connection, agent_id: str) -> Tuple[List[str], List[str]]:
+        """Open items of this agent id a session claimed with `agent register --claim`, as (held, released).
+        A new epoch would cut that session off and drop its result, so registration and provision refuse it while
+        any is held. Released items have an owner `cancel` sent after them: the owner took them back."""
+        rows = conn.execute(
+            "SELECT id, created_at, rowid FROM messages WHERE agent_id = ? AND direction = 'to_agent' "
+            "AND claimed_epoch > 0 AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (agent_id,),
+        ).fetchall()
+        held: List[str] = []
+        released: List[str] = []
+        for r in rows:
+            later_cancel = conn.execute(
+                "SELECT 1 FROM messages WHERE agent_id = ? AND direction = 'to_agent' AND kind = 'cancel' "
+                "AND delivery_state IN ('queued', 'offered', 'unacked_failed') "
+                "AND (created_at > ? OR (created_at = ? AND rowid > ?)) LIMIT 1",
+                (agent_id, r["created_at"], r["created_at"], r["rowid"]),
+            ).fetchone()
+            (released if later_cancel is not None else held).append(str(r["id"]))
+        return held, released
+
+    def _release_claims_locked(self, conn: sqlite3.Connection, agent_id: str, released: Sequence[str], now_ts: float) -> None:
+        """Mark claimed items the owner cancelled as cancelled, now that a new epoch cuts off their claimant."""
+        for mid in released:
+            conn.execute("UPDATE messages SET delivery_state = 'cancelled' WHERE id = ?", (mid,))
+            self.ledger.emit_event_locked(conn, agent_id, "claim_cancelled", {"id": mid}, now_ts)
 
     def _assignable_locked(self, conn: sqlite3.Connection, dot: str, exclude: str, now_ts: float) -> List[str]:
         """Idle sessions on this dot that can take main-session work now: a hub session holds them (in wait or
@@ -2866,7 +2922,9 @@ class HubCore:
         ][:16]
 
     def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
-        """Main-session work still queued or offered to an agent id no hub session holds, oldest first."""
+        """Main-session work still queued or offered to an agent id no hub session holds and no session claimed,
+        oldest first. Work for an agent id with a claimed item still open waits: the claimant is that agent id's one
+        session until the item is answered or cancelled, and a claim for other work would be refused meanwhile."""
         ph = ",".join("?" * len(MAIN_WORK_KINDS))
         rows = conn.execute(
             f"SELECT * FROM messages WHERE direction = 'to_agent' AND kind IN ({ph}) "
@@ -2874,8 +2932,15 @@ class HubCore:
             (*MAIN_WORK_KINDS, 256),
         ).fetchall()
         out: List[Dict[str, Any]] = []
+        claim_open: Dict[str, bool] = {}
         for raw in rows:
             m = dict(raw)
+            if self._claim_held(m):
+                continue
+            if m["agent_id"] not in claim_open:
+                claim_open[m["agent_id"]] = bool(self._held_claims_locked(conn, m["agent_id"])[0])
+            if claim_open[m["agent_id"]]:
+                continue
             ag_raw = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (m["agent_id"],)).fetchone()
             ag = dict(ag_raw) if ag_raw is not None else None
             session = self._session_state(ag, now_ts)
@@ -2887,6 +2952,11 @@ class HubCore:
             if len(out) >= limit:
                 break
         return out
+
+    def _route(self, dot: str) -> Dict[str, Any]:
+        """Where a doorbell's steps run: this hub's host and, when `hub start --connector` names one, the dot's
+        connector there."""
+        return {"host": self.hub_host, "connector": self.connectors.get(dot) if dot else None}
 
     def _assignment_text(self, msg: Dict[str, Any], dot: str, session: str, assignable: Sequence[str]) -> str:
         """The doorbell for main work no hub session holds. The Dots root may read nothing else before it decides
@@ -2900,7 +2970,8 @@ class HubCore:
         state_arg = "" if self.state_dir == plain_default else f" --state-dir {shlex.quote(self.state_dir)}"
         held = "No hub session ever registered" if session == "none" else "The hub session of"
         lines = [
-            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
+            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} "
+            f"project={project} host={self.hub_host}",
             DOT_ASSIGNMENT_RULE,
             f"{held} agent {agent}{'' if session == 'none' else ' has ended'}.",
         ]
@@ -2913,19 +2984,50 @@ class HubCore:
             lines.append(
                 f"No idle hub session on {dot or 'this dot'} (a roster name no hub session holds is not idle): summon "
                 "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
-                "to run steps 1-3. If no slot is free, keep it queued; the hub notifies again when a session frees. "
-                "Never decline it."
+                "to run steps 1-3. Never decline it."
+            )
+        root_line = (
+            "If you are the dot root and neither give it to an idle session nor summon a subagent for it, for example "
+            "because it is a single item or no slot is free, run steps 1-3 yourself. No approval is needed. Until "
+            "step 1 runs, the hub keeps it queued"
+        )
+        # --assign-after-s 0 turns the watchdog's reminders off: promise one only when it will come.
+        root_line += " and notifies again." if float(self.settings.get("assign_after_s") or 0.0) > 0.0 else "."
+        lines.append(root_line)
+        if msg.get("read_only"):
+            lines.append(
+                "The main session marked it read-only: change no file and push nothing; steps 1 and 3 are its only "
+                "writes."
             )
         if self.require_provision and session == "none":
             lines.append(
                 f"Before step 1 the main session runs `{cli} provision {agent}{dot_arg} --project {project}{state_arg} "
                 "--brief` and hands that brief to the session."
             )
+        # The connector that reaches the hub's host is named here, so no step goes through another computer (the
+        # dot root's own route to this host was offline on 2026-12-06 and it stopped there).
+        connector = self._route(dot)["connector"]
+        via = (f'the connector "{connector}"' if connector
+               else f"a connector of {dot or 'this dot'} that runs commands there")
+        lines.append(
+            f"Whoever runs steps 1-3 runs them only on the hub's host {self.hub_host} (`hostname` prints "
+            f"{self.hub_host}), through {via}, never from another computer, for example over ssh from a connected "
+            f"computer. If that connector is unavailable or `hostname` prints another host, answer "
+            f"`HUB_CONNECTOR_UNAVAILABLE {mid}: <reason>` and stop; that is not a decline, and the hub keeps it queued."
+        )
+        # Step 3 carries what the hub's gates ask of that reply, so it lands as written: a readback when the message
+        # needs one, and, when an Astra ack is required, an ack of the profile step 1 handed this session (the role
+        # may change between this send and step 1). Callers hold the ledger lock.
+        rb_arg = " --readback \"<one line: what you did>\"" if msg.get("require_readback") else ""
+        contract = self._get_contract_locked(self.ledger._conn, agent)
+        sha_arg = " --ack-profile" if self._astra_ack_required(contract) else ""
         lines += [
-            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg}` (its output shows {mid} and the task)",
+            f"1. `{cli} agent register {agent}{dot_arg} --project {project}{state_arg} --claim {mid}`, once (its "
+            f"output shows {mid} and the task; CLAIM_TAKEN means another session took it or it was answered: stop, it "
+            "is not yours)",
             f"2. Do the task in {mid}.",
-            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid} --no-wait"
-            f"{state_arg} --text \"<the result>\"`",
+            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid}{rb_arg}{sha_arg} "
+            f"--no-wait{state_arg} --text \"<the result>\"`",
             "Only hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, "
             "destructive deletion, spending.",
         ]
@@ -2989,7 +3091,7 @@ class HubCore:
                 m["agent_id"],
                 "work_unassigned",
                 {"id": m["id"], "kind": m["kind"], "task": m["task"], "dot": item["dot"], "session": session,
-                 "notice": n + 1, "assignable": idle},
+                 "notice": n + 1, "assignable": idle, "read_only": bool(m.get("read_only"))},
                 now_ts,
             )
             emitted = True
@@ -3203,14 +3305,15 @@ class HubCore:
         created_at_iso: str,
         require_readback: int = 0,
         dot: str = "",
+        read_only: bool = False,
     ) -> str:
         for attempt in range(8):
             mid = new_msg_id()
             try:
                 conn.execute(
                     "INSERT INTO messages(id, request_id, payload_hash, direction, agent_id, project, task, kind, "
-                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "priority, interrupt, require_readback, re_id, text, refs_json, delivery_state, created_at, created_at_iso, dot, "
+                    "read_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         request_id,
@@ -3230,6 +3333,7 @@ class HubCore:
                         created_at,
                         created_at_iso,
                         dot,
+                        1 if read_only else 0,
                     ),
                 )
                 return mid
@@ -3303,11 +3407,12 @@ class HubCore:
                 self.ledger.emit_event_locked(conn, agent_id, "message_acked", {"id": mid}, now_ts)
             acked.append(mid)
             if row["kind"] == "cancel":
-                # Acknowledging a cancel clears earlier unanswered work, leaving newer messages intact.
+                # Acknowledging a cancel clears earlier unanswered work, including work whose offers ran out
+                # (unacked_failed), leaving newer messages intact.
                 conn.execute(
                     "UPDATE messages SET delivery_state = 'cancelled' "
                     "WHERE agent_id = ? AND direction = 'to_agent' AND id != ? "
-                    "AND delivery_state IN ('queued', 'offered', 'acked') "
+                    "AND delivery_state IN ('queued', 'offered', 'acked', 'unacked_failed') "
                     "AND (created_at < ? OR (created_at = ? AND rowid <= ?))",
                     (agent_id, mid, row["created_at"], row["created_at"], row["rowid"]),
                 )
@@ -4083,14 +4188,25 @@ class HubCore:
 
         with self.ledger.tx() as conn:
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            # A claimed item still open makes its claimant this agent id's one session: a new epoch would cut it off
+            # and drop its result. The owner's cancel releases the claim (see _held_claims_locked).
+            held, released = self._held_claims_locked(conn, agent_id)
+            if held:
+                raise HubError(
+                    "CLAIM_HELD",
+                    f"agent {agent_id} has work a session claimed ({', '.join(held)}); provisioning now would cut that "
+                    "session off and drop its result. Let it answer, or cancel the work from the main session first",
+                    status=409,
+                    extra={"claimed": held},
+                )
             if prev is None:
                 if conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] >= 256:
                     raise HubError("TOO_MANY_AGENTS", "maximum agent limit (256) reached", status=429)
                 epoch = 1
                 conn.execute(
                     "INSERT INTO agents(agent_id, dot, project, role, host, model, epoch, session_token, "
-                    "agent_token, state, lease_ttl_s, last_seen_at, lease_expires_at, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?)",
+                    "agent_token, state, lease_ttl_s, last_seen_at, lease_expires_at, created_at, updated_at, "
+                    "provisioned_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?, ?)",
                     (
                         agent_id,
                         dot,
@@ -4106,12 +4222,13 @@ class HubCore:
                         now_ts + lease_ttl_s,
                         now_ts,
                         now_ts,
+                        epoch,
                     ),
                 )
             else:
                 epoch = int(prev["epoch"]) + 1
                 conn.execute(
-                    "UPDATE agents SET dot = ?, project = ?, role = ?, host = ?, model = ?, epoch = ?, "
+                    "UPDATE agents SET dot = ?, project = ?, role = ?, host = ?, model = ?, epoch = ?, provisioned_epoch = ?, "
                     "session_token = ?, agent_token = ?, "
                     "state = CASE WHEN state IN ('paused', 'spinning') THEN state ELSE 'registered' END, "
                     "lease_ttl_s = ?, last_seen_at = ?, lease_expires_at = ?, active_poll_count = 0, "
@@ -4123,6 +4240,7 @@ class HubCore:
                         role,
                         host,
                         model,
+                        epoch,
                         epoch,
                         session_token,
                         agent_token,
@@ -4142,6 +4260,7 @@ class HubCore:
                     "WHERE agent_id = ? AND direction = 'to_agent' AND delivery_state = 'offered'",
                     (agent_id,),
                 )
+            self._release_claims_locked(conn, agent_id, released, now_ts)
             self.ledger.emit_event_locked(
                 conn,
                 agent_id,
@@ -4217,6 +4336,12 @@ class HubCore:
             minimum=0.1,
             maximum=3600.0,
         )
+        raw_claim = params.get("claim")
+        claim_id: Optional[str] = None
+        if raw_claim not in (None, ""):
+            if not isinstance(raw_claim, str) or not MSG_ID_RE.fullmatch(raw_claim):
+                raise ValueError(f"claim must be a message id like m-YYYYMMDDTHHMMSSZ-xxxx, got {raw_claim!r}")
+            claim_id = raw_claim
         now_ts = utc_now_ts()
         session_token = secrets.token_hex(24)
         self._remember_secret(session_token)
@@ -4229,6 +4354,56 @@ class HubCore:
         with self.ledger.tx() as conn:
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
             contract = self._get_contract_locked(conn, agent_id)
+            # A claimed item still open makes its claimant this agent id's one session until the item is answered or
+            # cancelled. Step 2 sends no heartbeat, so the claimant's lease runs out mid-task as a rule, and a new
+            # epoch would still cut it off and drop its result. So no registration opens one then, except the Phoenix
+            # successor the claimant handed over to with checkpoint --ready-for-rollover. The owner's cancel releases
+            # the claim (see _held_claims_locked).
+            held, released = self._held_claims_locked(conn, agent_id)
+            phoenix = is_resume and prev is not None and prev["state"] == "rollover_ready"
+            if claim_id is not None:
+                # A doorbell can reach more than one session; the claim lets exactly one take the item. The item must
+                # be unanswered and unclaimed, no claim may be open on the agent id (registering delivers all of its
+                # queued work), and no session may hold the agent id. The one exception is the first register on a
+                # per-agent URL after `provision`, which leaves a live row before its session's first register; a
+                # later claim on that URL meets the session that registered there.
+                claimed = conn.execute(
+                    "SELECT delivery_state, claimed_epoch FROM messages "
+                    "WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
+                    (claim_id, agent_id),
+                ).fetchone()
+                if claimed is None:
+                    raise HubError("INVALID_CLAIM", f"no message {claim_id} for agent {agent_id}", status=404)
+                if claimed["delivery_state"] not in ("queued", "offered"):
+                    raise HubError(
+                        "CLAIM_TAKEN", f"{claim_id} was already answered or cancelled; stop, it is not yours", status=409
+                    )
+                if self._claim_held(dict(claimed)) or held:
+                    raise HubError(
+                        "CLAIM_TAKEN",
+                        f"{claim_id} is taken: a session claimed work of agent {agent_id}; stop, it is not yours",
+                        status=409,
+                    )
+                first_on_provisioned_url = (
+                    bound_agent_id is not None
+                    and prev is not None
+                    and int(prev["epoch"]) == int(prev["provisioned_epoch"] or 0)
+                )
+                holder = self._session_state(dict(prev) if prev is not None else None, now_ts)
+                if holder not in UNHELD_SESSIONS and not first_on_provisioned_url:
+                    raise HubError(
+                        "CLAIM_TAKEN",
+                        f"{claim_id} is taken: another session holds agent {agent_id}; stop, it is not yours",
+                        status=409,
+                    )
+            elif held and not phoenix:
+                raise HubError(
+                    "CLAIM_HELD",
+                    f"agent {agent_id} has work a session claimed ({', '.join(held)}); a new session now would cut "
+                    "that session off and drop its result. Let it answer, or cancel the work from the main session",
+                    status=409,
+                    extra={"claimed": held},
+                )
             if prev is None:
                 dot = in_dot or "DOT"
                 project = in_project or "default"
@@ -4312,6 +4487,14 @@ class HubCore:
                     "WHERE agent_id = ? AND direction = 'to_agent' AND delivery_state = 'offered'",
                     (agent_id,),
                 )
+            # Here an open claim means the Phoenix handover: the claim passes to this session.
+            for held_id in held:
+                conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, held_id))
+                self.ledger.emit_event_locked(conn, agent_id, "claim_moved", {"id": held_id, "epoch": epoch}, now_ts)
+            self._release_claims_locked(conn, agent_id, released, now_ts)
+            if claim_id is not None:
+                conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, claim_id))
+                self.ledger.emit_event_locked(conn, agent_id, "message_claimed", {"id": claim_id, "epoch": epoch}, now_ts)
             self.ledger.emit_event_locked(
                 conn,
                 agent_id,
@@ -4359,6 +4542,8 @@ class HubCore:
             out["checkpoint"] = checkpoint
         if contract is not None:
             out["contract"] = contract
+        if claim_id is not None:
+            out["claimed"] = claim_id
         footer = format_steering_footer(
             messages,
             agent_row,
@@ -7146,6 +7331,8 @@ class HubCore:
                     "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
                     "assignable": it["assignable"],
                     "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
+                    "route": self._route(it["dot"]),
+                    "read_only": bool(it["msg"].get("read_only")),
                     "usage": self._usage_known(it["dot"]),
                 }
                 for it in self._unassigned_locked(self.ledger._conn, now_ts, limit=20)
@@ -7201,7 +7388,8 @@ class HubCore:
             lines.append(
                 f"  UNASSIGNED [{sanitize_terminal(u['agent_id'])}] {sanitize_terminal(u['id'])} kind={u['kind']} "
                 f"task={sanitize_terminal(u['task'])} dot={sanitize_terminal(u['dot'] or '-')} holder={u['session']} "
-                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}: assign it now without asking"
+                f"assignable={sanitize_terminal(','.join(u['assignable']) or '-')}"
+                f"{' read_only=yes' if u['read_only'] else ''}: assign it now without asking"
             )
         # The dot account's Codex/Work usage at the last check of each such dot, beside its waiting work.
         for usage in dict.fromkeys(u["usage"] for u in unassigned if u["usage"]):
@@ -7229,6 +7417,9 @@ class HubCore:
         refs = validate_str_list("refs", params.get("refs"), max_items=32, item_limit=MAX_TEXT_LEN)
         interrupt = bool(params.get("interrupt", False)) or kind in INTERRUPT_KINDS
         require_readback = bool(params.get("require_readback", False))
+        # The main session may mark an item read-only. The doorbell and the delivered message pass the mark on to
+        # whoever runs it (a subagent, an idle session or the dot root); it is not a condition for the root to run it.
+        read_only = bool(params.get("read_only", False))
         priority = self._priority_for_kind(kind, interrupt)
         request_id = params.get("request_id")
         if request_id is not None:
@@ -7266,6 +7457,8 @@ class HubCore:
             sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
             if in_dot:
                 sig_parts.append(in_dot)
+            if read_only:
+                sig_parts.append({"read_only": True})
             payload_sig = hash_payload(sig_parts)
 
             if request_id is not None:
@@ -7300,6 +7493,7 @@ class HubCore:
                     created_at_iso=ts_iso,
                     require_readback=1 if require_readback else 0,
                     dot=dot,
+                    read_only=read_only,
                 )
                 if wake_agent_row is not None:
                     ag = wake_agent_row
@@ -7406,12 +7600,17 @@ class HubCore:
                 )
                 msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
 
-            session = self._session_state(wake_agent_row, now_ts)
+            # Read the session from the row as this send left it, the same row the claim check and the watchdog read.
+            now_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            session = self._session_state(dict(now_row) if now_row is not None else None, now_ts)
             idle_owners = self._assignable_locked(conn, dot, agent_id, now_ts)
             unassigned = (
                 kind in MAIN_WORK_KINDS
                 and session in UNHELD_SESSIONS
                 and msg_row["delivery_state"] in ("queued", "offered")
+                and not self._claim_held(msg_row)
+                # An open claim makes its claimant the agent id's one session (see _held_claims_locked).
+                and not self._held_claims_locked(conn, agent_id)[0]
             )
             # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
             # and gets the notice from the watchdog after assign_after_s.
@@ -7427,7 +7626,7 @@ class HubCore:
                     agent_id,
                     "work_unassigned",
                     {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
-                     "notice": 1, "assignable": idle_owners},
+                     "notice": 1, "assignable": idle_owners, "read_only": bool(msg_row.get("read_only"))},
                     now_ts,
                 )
             assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
@@ -7475,6 +7674,7 @@ class HubCore:
             "session": session,
             "assignable": idle_owners,
             "assignment": assignment,
+            "route": self._route(dot) if assignment else None,
             # The dot's account read Codex/Work usage used up, with no credits, at the last check.
             "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
@@ -8051,8 +8251,10 @@ def format_piggyback_blocks(messages: Sequence[Dict[str, Any]]) -> str:
         parts.append("--- [HARNESS_INTERVENTION] ---")
         for m in interventions:
             rb_note = " --readback '<summary>'" if m.get("require_readback") else ""
+            # An intervention carries no authority line, so a marked one says what the mark means on its own line.
+            ro_tag = " [READ-ONLY] (change no file and push nothing for it)" if m.get("read_only") else ""
             parts.append(
-                f"• [{sanitize_terminal(m['id'])}] task={sanitize_terminal(m['task'])} "
+                f"• [{sanitize_terminal(m['id'])}]{ro_tag} task={sanitize_terminal(m['task'])} "
                 f"(ACK REQUIRED via --ack {sanitize_terminal(m['id'])}{rb_note})\n  {sanitize_terminal(m['text'])}"
             )
     if steering:
@@ -8060,16 +8262,18 @@ def format_piggyback_blocks(messages: Sequence[Dict[str, Any]]) -> str:
         parts.append(
             "AUTHORITY: OWNER-DELEGATED LOCAL SESSION (authenticated Hub) — execute directly; "
             "implied reversible local edits/tests/builds/rev-commits are pre-authorized unless hitting "
-            "a hard stop (remote push/PR, destructive wipe, prod deploy, spending, Codex, or contract forbids)."
+            "a hard stop (remote push/PR, destructive wipe, prod deploy, spending, Codex, or contract forbids) "
+            "or the message is marked [READ-ONLY] (then change no file and push nothing for it)."
         )
         for m in steering:
             retry_tag = f" (re-offer #{m['offer_count']})" if m.get("offer_count", 1) > 1 else ""
             intr_tag = " [INTERRUPT]" if m.get("interrupt") else ""
             rb_tag = " [READBACK REQUIRED]" if m.get("require_readback") else ""
+            ro_tag = " [READ-ONLY]" if m.get("read_only") else ""
             re_tag = f" re={sanitize_terminal(m['re_id'])}" if m.get("re_id") else ""
             refs = f" refs={sanitize_terminal(','.join(m['refs']))}" if m.get("refs") else ""
             parts.append(
-                f"• [{sanitize_terminal(m['id'])}] kind={sanitize_terminal(m['kind'])}{intr_tag}{rb_tag}{retry_tag} "
+                f"• [{sanitize_terminal(m['id'])}] kind={sanitize_terminal(m['kind'])}{intr_tag}{rb_tag}{ro_tag}{retry_tag} "
                 f"project={sanitize_terminal(m['project'])} task={sanitize_terminal(m['task'])}{re_tag}{refs}\n"
                 f"  {sanitize_terminal(m['text'])}"
             )
@@ -8145,6 +8349,13 @@ def reverse_mcp_tools() -> List[Dict[str, Any]]:
                     "host": {"type": "string"},
                     "model": {"type": "string"},
                     "lease_ttl_s": {"type": "number"},
+                    "claim": {
+                        "type": "string",
+                        "description": "message id from a [SUBDOTS ASSIGN] doorbell, run once: register only while "
+                        "that item is unanswered and unclaimed and no other session holds the agent id; otherwise "
+                        "CLAIM_TAKEN (stop, it is not yours). Without claim, a register while a session's claimed item "
+                        "is open is refused with CLAIM_HELD",
+                    },
                 },
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -9483,6 +9694,9 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
             return core.local_agent_status(params.get("agent_id", ""))
         if method == "message.send":
             return core.local_send(params)
+        if method == "message.send_read_only":
+            # A marked send has a name of its own: a hub older than the mark does not know it and queues nothing.
+            return core.local_send({**params, "read_only": True})
         if method == "message.await":
             return core.local_await_reply(params)
         if method == "message.inbox":
@@ -9763,6 +9977,25 @@ def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
 HUB_START_RECORD = "hub-start.json"
 
 
+def _parse_connectors(specs: Optional[Sequence[str]]) -> Dict[str, str]:
+    """`hub start --connector DOT=LABEL`, repeatable: the connector each dot runs a doorbell's steps through on this
+    host. The label goes into the doorbell inside double quotes beside backticked commands, so it is one line of at
+    most 80 characters with neither."""
+    out: Dict[str, str] = {}
+    for spec in specs or ():
+        dot, sep, label = spec.partition("=")
+        if not sep:
+            raise ValueError(f"--connector {spec!r} must be DOT=LABEL")
+        dot = validate_token("--connector dot", dot)
+        label = validate_one_line(f"--connector {dot} label", label.strip(), 80)
+        if any(c in label for c in '`"') or any(not c.isprintable() for c in label):
+            raise ValueError(f"--connector {dot} label must have no backtick, double quote or control character")
+        if dot in out:
+            raise ValueError(f"--connector names {dot} more than once")
+        out[dot] = label
+    return out
+
+
 def _usage_cmd(spec: Optional[str]) -> Optional[List[str]]:
     """The usage check the hub runs for a dot whose main work went unanswered: --usage-cmd as given, none for
     `off`, else `dots.py dot-usage --dot {dot}` from the release folder this file sits in, when it is there."""
@@ -9801,6 +10034,8 @@ def _hub_start_flags(a: argparse.Namespace) -> List[str]:
         flags += ["--notify-cmd", a.notify_cmd]
     if getattr(a, "usage_cmd", None) is not None:
         flags += ["--usage-cmd", a.usage_cmd]
+    for dot, label in sorted(_parse_connectors(getattr(a, "connector", None)).items()):
+        flags += ["--connector", f"{dot}={label}"]
     for flag, val in (
         ("--lease-ttl", a.lease_ttl),
         ("--dead-grace", a.dead_grace),
@@ -9939,6 +10174,26 @@ def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any
         ) from exc
 
 
+def main_send(state_dir: str, params: Dict[str, Any]) -> Any:
+    """`message.send` for the main session. A read-only item goes as `message.send_read_only`, so the hub that takes
+    it is the hub that keeps the mark: each call opens a new socket, and a hub older than the mark (which would queue,
+    and dedupe, the item unmarked) does not know that name and queues nothing."""
+    if not params.get("read_only"):
+        return main_control_rpc(state_dir, "message.send", params)
+    try:
+        return main_control_rpc(state_dir, "message.send_read_only", params)
+    except HubError as exc:
+        if exc.code != "UNKNOWN_METHOD":
+            raise
+        raise HubError(
+            "HUB_OUTDATED",
+            "the running hub does not keep the read-only mark, so nothing was sent; restart it on this version: "
+            f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} && "
+            f"{_hub_start_command(state_dir, recorded=True)}",
+            status=409,
+        ) from exc
+
+
 def run_hub_foreground(a: argparse.Namespace) -> int:
     state_dir = ensure_private_dir(a.state_dir)
 
@@ -9981,6 +10236,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
     wake_cmd = parse_cmd_argv(a.wake_cmd, "--wake-cmd")
     notify_cmd = parse_cmd_argv(a.notify_cmd, "--notify-cmd")
     usage_cmd = _usage_cmd(getattr(a, "usage_cmd", None))
+    connectors = _parse_connectors(getattr(a, "connector", None))
     token = secrets.token_hex(24)
 
     lock_fd = _acquire_hub_lock(state_dir)
@@ -10005,6 +10261,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             public_host=public_host,
             require_provision=bool(getattr(a, "require_provision", False)),
             usage_cmd=usage_cmd,
+            connectors=connectors,
         )
         sock_path, sock_tmp_dir = socket_path_for(state_dir)
 
@@ -10133,6 +10390,10 @@ def _hub_start_recorded(a: argparse.Namespace, state_dir: str) -> int:
 
 
 def cmd_hub_start(a: argparse.Namespace) -> int:
+    try:
+        _parse_connectors(getattr(a, "connector", None))
+    except ValueError as exc:
+        die(str(exc))
     state_dir = ensure_private_dir(a.state_dir)
     if getattr(a, "recorded", False):
         return _hub_start_recorded(a, state_dir)
@@ -10429,6 +10690,10 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Idempotency key: reuse it only to retry this same send after a lost response; use a new one for new work.",
                     },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": "Mark the item read-only: the doorbell and the delivered message tell whoever runs it (a subagent, an idle session or the Dots root) to change no file and push nothing.",
+                    },
                 },
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
@@ -10665,12 +10930,12 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                             {"agent_id": args.get("agent_id", ""), "id": args.get("id", "")},
                         )
                     elif name == "subdots_send":
-                        out = main_control_rpc(state_dir, "message.send", args)
+                        out = main_send(state_dir, args)
                     elif name == "subdots_steer":
                         p = dict(args)
                         p["kind"] = "interrupt" if p.get("interrupt") else "steer"
                         p.setdefault("task", "steer")
-                        out = main_control_rpc(state_dir, "message.send", p)
+                        out = main_send(state_dir, p)
                     elif name == "subdots_await_reply":
                         raw_tout = args.get("timeout_s")
                         tout = validate_finite_float(
@@ -10853,14 +11118,7 @@ def session_cache_path(state_dir: str, agent_id: str, explicit_path: Optional[st
     return os.path.join(sess_dir, f"{agent_id}.json")
 
 
-def load_agent_session(
-    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: Optional[int], session_token: Optional[str]
-) -> Tuple[int, str]:
-    agent_id = validate_token("agent_id", agent_id)
-    if epoch is not None and session_token is not None:
-        if isinstance(epoch, bool):
-            raise ValueError("epoch must be an integer")
-        return int(epoch), session_token
+def _read_agent_session_doc(state_dir: str, agent_id: str, explicit_path: Optional[str]) -> Dict[str, Any]:
     path = session_cache_path(state_dir, agent_id, explicit_path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -10895,14 +11153,46 @@ def load_agent_session(
     doc = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("invalid session cache format")
+    return doc
+
+
+def load_agent_session(
+    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: Optional[int], session_token: Optional[str]
+) -> Tuple[int, str]:
+    agent_id = validate_token("agent_id", agent_id)
+    if epoch is not None and session_token is not None:
+        if isinstance(epoch, bool):
+            raise ValueError("epoch must be an integer")
+        return int(epoch), session_token
+    doc = _read_agent_session_doc(state_dir, agent_id, explicit_path)
     return int(doc["epoch"]), str(doc["session_token"])
 
 
-def save_agent_session(state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int, session_token: str) -> None:
+def load_agent_session_profile(state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int) -> str:
+    """The Astra profile sha this agent's session received when it registered or resumed at `epoch`."""
+    agent_id = validate_token("agent_id", agent_id)
+    doc = _read_agent_session_doc(state_dir, agent_id, explicit_path)
+    sha = doc.get("profile_sha")
+    if int(doc.get("epoch") or 0) != int(epoch) or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{8,64}", sha):
+        raise HubError(
+            "NO_SESSION_PROFILE",
+            f"no Astra profile recorded for {agent_id}'s session at epoch {epoch}; run `agent register` again or "
+            "pass --profile-sha",
+        )
+    return sha
+
+
+def save_agent_session(
+    state_dir: str, agent_id: str, explicit_path: Optional[str], epoch: int, session_token: str,
+    profile_sha: Optional[str] = None,
+) -> None:
     path = session_cache_path(state_dir, agent_id, explicit_path)
+    doc: Dict[str, Any] = {"agent_id": agent_id, "epoch": epoch, "session_token": session_token}
+    if profile_sha:
+        doc["profile_sha"] = profile_sha
     write_private_atomic(
         path,
-        json.dumps({"agent_id": agent_id, "epoch": epoch, "session_token": session_token}) + "\n",
+        json.dumps(doc) + "\n",
         enforce_parent_dir=(explicit_path is None),
         allow_sticky_parent=(explicit_path is not None),
     )
@@ -11283,9 +11573,11 @@ def cmd_agent_register(a: argparse.Namespace) -> int:
             "host": a.host or socket.gethostname(),
             "model": a.model,
             "lease_ttl_s": a.lease_ttl,
+            "claim": a.claim,
         },
     )
-    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"])
+    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"],
+                       profile_sha=(res.get("astra_profile") or {}).get("sha256"))
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11311,7 +11603,8 @@ def cmd_agent_resume(a: argparse.Namespace) -> int:
             "lease_ttl_s": a.lease_ttl,
         },
     )
-    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"])
+    save_agent_session(state_dir, a.agent, a.session_file, res["epoch"], res["session_token"],
+                       profile_sha=(res.get("astra_profile") or {}).get("sha256"))
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
@@ -11402,6 +11695,9 @@ def cmd_agent_reply(a: argparse.Namespace) -> int:
         reply_payload["readback"] = a.readback
     if getattr(a, "profile_sha", None) is not None:
         reply_payload["profile_sha"] = a.profile_sha
+    elif getattr(a, "ack_profile", False):
+        # The profile this session received at register/resume: the one the hub asks it to acknowledge.
+        reply_payload["profile_sha"] = load_agent_session_profile(state_dir, a.agent, a.session_file, epoch)
     res, hub_url = agent_http_post(state_dir, hub_url, "/agent/reply", reply_payload)
     reply_id = res["reply"]["id"]
     waits = a.kind in REPLY_WAITS and not a.no_wait
@@ -12152,9 +12448,8 @@ def cmd_local_send(a: argparse.Namespace) -> int:
     if getattr(a, "wait_reply", False):
         tout = validate_finite_float("timeout", float(a.timeout), minimum=0.0, maximum=3600.0)
     text_body = a.text if a.text is not None else sys.stdin.read()
-    res = main_control_rpc(
+    res = main_send(
         state_dir,
-        "message.send",
         {
             "agent_id": a.agent,
             "project": a.project,
@@ -12167,6 +12462,7 @@ def cmd_local_send(a: argparse.Namespace) -> int:
             "require_readback": bool(getattr(a, "require_readback", False)),
             "request_id": a.request_id,
             "dot": getattr(a, "dot", None),
+            "read_only": bool(getattr(a, "read_only", False)),
         },
     )
     msg = res["message"]
@@ -13912,6 +14208,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="JSON argv list ({dot} etc.) run when main work stays unassigned past its doorbell; its "
                          "DOT_LIMIT/DOT_USAGE line says whether the dot's Codex/Work limit is used up (default: "
                          "dots.py dot-usage --dot {dot} beside this file; 'off' disables)")
+    hs.add_argument("--connector", action="append", metavar="DOT=LABEL",
+                    help="the dot's connector that runs commands on this host, as the dot lists it (repeatable, one per "
+                         "dot); a doorbell names it and this host, so its steps never go through another computer")
     hs.add_argument("--foreground", action="store_true", help="run in foreground instead of detaching")
     hs.add_argument("--start-timeout", dest="start_timeout", type=float, default=HUB_START_TIMEOUT_S,
                     help="seconds to wait for a detached hub to answer before giving up (it keeps waiting only while the hub process lives)")
@@ -13991,6 +14290,9 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--request-id", help=request_id_help)
     dot_help = "the Dots dot that should run this work; named in the assignment notice when no hub session holds the agent id"
     sd.add_argument("--dot", help=dot_help)
+    sd.add_argument("--read-only", dest="read_only", action="store_true",
+                    help="mark the item read-only: the doorbell and the delivered message tell whoever runs it (a "
+                         "subagent, an idle session or the Dots root) to change no file and push nothing")
     sd.add_argument("--wait-reply", action="store_true")
     sd.add_argument("--timeout", type=float, default=60.0)
 
@@ -14139,6 +14441,10 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--host")
     ar.add_argument("--model", default=None)
     ar.add_argument("--lease-ttl", type=float, default=None)
+    ar.add_argument("--claim", default=None, metavar="MSG_ID",
+                    help="take this main-session item from its doorbell, once, only while it is unanswered and "
+                         "unclaimed and no other session holds the agent id; otherwise CLAIM_TAKEN (stop, it is not "
+                         "yours) and nothing changes")
 
     arm = ag_sub.add_parser("resume", help="re-attach worker with checkpoint & dead-end capsule")
     add_agent_conn_flags(arm)
@@ -14188,6 +14494,8 @@ def build_parser() -> argparse.ArgumentParser:
     arp.add_argument("--ack", action="append", default=[])
     arp.add_argument("--readback")
     arp.add_argument("--profile-sha")
+    arp.add_argument("--ack-profile", action="store_true",
+                     help="acknowledge the Astra profile this session received at register/resume")
     arp.add_argument("--no-wait", action="store_true")
     arp.add_argument("--timeout", type=float, default=3300.0)
     arp.add_argument("--chunk", type=float, default=20.0)
