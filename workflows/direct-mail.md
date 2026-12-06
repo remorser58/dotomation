@@ -113,7 +113,7 @@ While `wait` blocks it holds one marker per waiting process, `<base>/listen/<age
 
 ### `dots.json`: the optional config for one machine
 
-`dots.py init` writes `<base>/dots.json` once per machine; the shape is in [examples/dots.json](../examples/dots.json). Nothing needs it: without the file every command still works, the dot comes from `live/<DOT>/`, the project from `<project>/mail/`, and the main session's name is `<project>-main`. With it, `send` uses the project's own main-session id and can run a wake command.
+`dots.py init` writes `<base>/dots.json` once per machine; the shape is in [examples/dots.json](../examples/dots.json). It asks its questions first, then reads, changes and writes the file under `<base>/dots.json.lock`, so a change another `init` made in the meantime (a dot set off, a project added) stays. Nothing needs it: without the file every command still works, the dot comes from `live/<DOT>/`, the project from `<project>/mail/`, and the main session's name is `<project>-main`. With it, `send` uses the project's own main-session id and can run a wake command.
 
 | Key | Meaning |
 |---|---|

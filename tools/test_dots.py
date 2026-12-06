@@ -4546,6 +4546,35 @@ class DotRulesTests(unittest.TestCase):
         self.assertTrue(out.getvalue().startswith("DOT_RULES DOT-A added "), out.getvalue())
         self.assertEqual(self.text(), self.block + "\n")
 
+    def test_an_init_still_at_its_questions_keeps_a_dot_another_init_set_off(self):
+        # [r2-5] An interactive init read dots.json before its questions; another init sets DOT-A off meanwhile.
+        # Finishing the first one (it adds a project) keeps the off, and its own sync leaves DOT-A alone.
+        own = "Mine.\n"
+        self.aside({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": own}})
+        self.config(url=DOT_LINK)
+        answers = [self.base, "2", "", "proj=proj-main", "", ""]
+        asked, other = [], []
+
+        def answer(prompt=""):
+            if len(asked) == 3:   # its first project question: this init read dots.json before the first one
+                other.append(run(["init", "--yes", "--base", self.base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
+                                 self.base, env=self.env))
+            asked.append(prompt)
+            return answers[len(asked) - 1]
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, dict(self.env, DOTS_AUTO_UPDATE="0")), \
+                mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch("builtins.input", side_effect=answer), redirect_stdout(out):
+            with self.assertRaises(SystemExit) as done:
+                d.main(["init"])
+        self.assertEqual((done.exception.code, other[0].returncode), (0, 0), other[0].stdout + other[0].stderr)
+        cfg = json.loads(read(os.path.join(self.base, "dots.json")))
+        self.assertIs(cfg["dots"][0].get("dot_rules"), False)
+        self.assertEqual([p["id"] for p in cfg["projects"]], ["proj"])
+        self.assertIn("DOT_RULES DOT-A off", out.getvalue())
+        self.assertEqual((aside_state(self.env)["calls"], self.text()), ([], own))
+
     def test_a_bad_link_is_refused_before_anything_is_written(self):
         self.aside({})
         res = self.install("--dot-url", "DOT-A=https://example.com/dots/x")

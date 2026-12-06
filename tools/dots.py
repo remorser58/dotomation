@@ -4021,57 +4021,37 @@ def set_cmd(cfg, key, spec, report):
     elif cfg.get(key):
         report.append(f"INIT {key} (kept)")
 
-def init(a):
-    tty = sys.stdin.isatty() and not a.yes
-    base = os.path.expanduser(a.base) if a.base else default_base()
-    if tty:
-        base = os.path.expanduser(ask(f"base folder [{base}]: ", base))
-    if not a.yes and not tty:
-        die("no terminal: pass --yes with --dot/--project/--host flags")
-    if os.path.exists(base) and not os.path.isdir(base):
-        die(f"{base} is not a folder")
 
-    cfg = load_json(os.path.join(base, "dots.json")) or {"v": 1, "dots": [], "projects": [], "hosts": []}
+@dataclass(frozen=True)
+class InitChanges:
+    """What one `init` asks for. It is applied to dots.json as it is when init writes it, so a change another init
+    made after this one read the file (a dot set off while this one waited at its questions) stays."""
+    mode: Optional[str]
+    dot_ids: Tuple[str, ...]
+    url_specs: Tuple[Tuple[str, str], ...]
+    profile_specs: Tuple[Tuple[str, str], ...]
+    rules_specs: Tuple[Tuple[str, str], ...]
+    project_specs: Tuple[str, ...]
+    host_specs: Tuple[str, ...]
+    wake_spec: str
+    notify_spec: str
+
+
+def init_config(path: str) -> Dict[str, Any]:
+    """dots.json as init reads it, with the three lists it fills; a missing or unreadable file is an empty one."""
+    cfg = load_json(path) or {"v": 1, "dots": [], "projects": [], "hosts": []}
     cfg.setdefault("v", 1)
     for key in ("dots", "projects", "hosts"):
         if not isinstance(cfg.get(key), list):
             cfg[key] = []
+    return cfg
 
-    dot_ids = [d for d in a.dot]
-    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
-    rules_specs = pairs(a.dot_rules, "dot-rules")
-    dot_ids += [k for k, _ in url_specs + profile_specs + rules_specs if k not in dot_ids]
-    project_specs = list(a.project)
-    host_specs = list(a.host)
-    wake_spec = a.wake_cmd or ""
-    notify_spec = a.notify_cmd or ""
-    chosen_mode = normalize_mode(a.mode) if a.mode is not None else None
-    if tty:
-        if chosen_mode is None:
-            cur_mode = cfg.get("mode") if cfg.get("mode") in MODES else "sub-dots"
-            default_num = "1" if cur_mode == "dots-only" else "2"
-            ans = ask(f"mode [1=dots-only (Dots quota only), 2=sub-dots (reverse local steering)] [{default_num}]: ",
-                      default_num)
-            chosen_mode = normalize_mode(ans)
-        have = ", ".join(configured_dots(cfg)) or "none"
-        dot_ids += [x.strip() for x in ask(f"dot ids, comma-separated (have {have}): ").split(",") if x.strip()]
-        if chosen_mode != "dots-only":
-            while True:
-                spec = ask("project id=main session id (blank to finish): ")
-                if not spec:
-                    break
-                project_specs.append(spec)
-        while True:
-            spec = ask("extra host label=purpose beyond vm and local (blank to finish): ")
-            if not spec:
-                break
-            host_specs.append(spec)
-        if chosen_mode not in ("dots-only", "sub-dots"):
-            wake_spec = ask("wake command as a JSON argv list with {dot} {agent} {id} {project} (blank for none): ",
-                            wake_spec)
-            notify_spec = ask("notify command as a JSON argv list, same placeholders plus {age} (blank for none): ",
-                              notify_spec)
 
+def init_apply(cfg: Dict[str, Any], ch: InitChanges) -> List[str]:
+    """Apply one init's changes to cfg in place and return its report lines; die() on input it refuses."""
+    chosen_mode, dot_ids, project_specs, host_specs = ch.mode, ch.dot_ids, ch.project_specs, ch.host_specs
+    url_specs, profile_specs, rules_specs = ch.url_specs, ch.profile_specs, ch.rules_specs
+    wake_spec, notify_spec = ch.wake_spec, ch.notify_spec
     report, dots = [], cfg["dots"]
     if chosen_mode is not None:
         prev_mode = cfg.get("mode")
@@ -4159,30 +4139,86 @@ def init(a):
                 die(f"project {pid!r} is reserved for dotomation ops dirs")
         if isinstance(p, dict) and p.get("main") is not None:
             token("main", p["main"])
+    return report
+
+
+def init(a):
+    tty = sys.stdin.isatty() and not a.yes
+    base = os.path.expanduser(a.base) if a.base else default_base()
+    if tty:
+        base = os.path.expanduser(ask(f"base folder [{base}]: ", base))
+    if not a.yes and not tty:
+        die("no terminal: pass --yes with --dot/--project/--host flags")
+    if os.path.exists(base) and not os.path.isdir(base):
+        die(f"{base} is not a folder")
+
+    path = os.path.join(base, "dots.json")
+    cfg = init_config(path)
+
+    dot_ids = [d for d in a.dot]
+    url_specs, profile_specs = pairs(a.dot_url, "dot-url"), pairs(a.aside_profile, "aside-profile")
+    rules_specs = pairs(a.dot_rules, "dot-rules")
+    dot_ids += [k for k, _ in url_specs + profile_specs + rules_specs if k not in dot_ids]
+    project_specs = list(a.project)
+    host_specs = list(a.host)
+    wake_spec = a.wake_cmd or ""
+    notify_spec = a.notify_cmd or ""
+    chosen_mode = normalize_mode(a.mode) if a.mode is not None else None
+    if tty:
+        if chosen_mode is None:
+            cur_mode = cfg.get("mode") if cfg.get("mode") in MODES else "sub-dots"
+            default_num = "1" if cur_mode == "dots-only" else "2"
+            ans = ask(f"mode [1=dots-only (Dots quota only), 2=sub-dots (reverse local steering)] [{default_num}]: ",
+                      default_num)
+            chosen_mode = normalize_mode(ans)
+        have = ", ".join(configured_dots(cfg)) or "none"
+        dot_ids += [x.strip() for x in ask(f"dot ids, comma-separated (have {have}): ").split(",") if x.strip()]
+        if chosen_mode != "dots-only":
+            while True:
+                spec = ask("project id=main session id (blank to finish): ")
+                if not spec:
+                    break
+                project_specs.append(spec)
+        while True:
+            spec = ask("extra host label=purpose beyond vm and local (blank to finish): ")
+            if not spec:
+                break
+            host_specs.append(spec)
+        if chosen_mode not in ("dots-only", "sub-dots"):
+            wake_spec = ask("wake command as a JSON argv list with {dot} {agent} {id} {project} (blank for none): ",
+                            wake_spec)
+            notify_spec = ask("notify command as a JSON argv list, same placeholders plus {age} (blank for none): ",
+                              notify_spec)
+
+    changes = InitChanges(chosen_mode, tuple(dot_ids), tuple(url_specs), tuple(profile_specs), tuple(rules_specs),
+                          tuple(project_specs), tuple(host_specs), wake_spec, notify_spec)
+    init_apply(cfg, changes)   # refuse bad input before anything is created
 
     try:
         os.makedirs(base, exist_ok=True)   # only once the input is accepted
-        for d in dots:
-            if isinstance(d, dict) and isinstance(d.get("id"), str):
-                _ensure_dir_under(base, os.path.join(base, "live", d["id"]))
-                _ensure_dir_under(base, os.path.join(base, "memory", d["id"]))
-        for p in projects:
-            if isinstance(p, dict) and isinstance(p.get("id"), str):
-                _ensure_dir_under(base, os.path.join(base, p["id"], "mail"))
     except OSError as exc:
         die(f"cannot create ops directory under {base} ({exc.__class__.__name__})")
-
-    path = os.path.join(base, "dots.json")
-    data = json.dumps(cfg, ensure_ascii=False, indent=1) + "\n"
-    current = None
     with contextlib.ExitStack() as held:
-        if rules_specs:
-            # Changing "dot_rules" waits for a dot-rules write in progress, which checks the setting again under the
-            # same lock: once init returns, no sync writes a dot's instructions on the old setting.
-            try:
-                held.enter_context(dot_rules_lock(base))
-            except OSError as exc:
-                die(f"cannot change dot_rules now ({exc}); run the same init again")
+        # Read, change and write dots.json under its lock: a change another init made after this one read the file
+        # (a dot set off while this one asked its questions) stays, and no dot-rules write runs in between.
+        try:
+            held.enter_context(dot_rules_lock(base))
+        except OSError as exc:
+            die(f"cannot write dots.json now ({exc}); run the same init again")
+        cfg = init_config(path)
+        report = init_apply(cfg, changes)
+        try:
+            for d in cfg["dots"]:
+                if isinstance(d, dict) and isinstance(d.get("id"), str):
+                    _ensure_dir_under(base, os.path.join(base, "live", d["id"]))
+                    _ensure_dir_under(base, os.path.join(base, "memory", d["id"]))
+            for p in cfg["projects"]:
+                if isinstance(p, dict) and isinstance(p.get("id"), str):
+                    _ensure_dir_under(base, os.path.join(base, p["id"], "mail"))
+        except OSError as exc:
+            die(f"cannot create ops directory under {base} ({exc.__class__.__name__})")
+        data = json.dumps(cfg, ensure_ascii=False, indent=1) + "\n"
+        current = None
         fd = open_raw(path)   # O_NONBLOCK + O_NOFOLLOW: a FIFO, symlink or folder returns here, not in open
         if fd is not None:
             try:
@@ -4199,7 +4235,7 @@ def init(a):
     for line in report:
         print(line)
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
-    brief(base, dots, projects, cfg, os.path.abspath(__file__))
+    brief(base, cfg["dots"], cfg["projects"], cfg, os.path.abspath(__file__))
     dot_rules_after_install(base, sys.stdout)
     a.base = base
 
