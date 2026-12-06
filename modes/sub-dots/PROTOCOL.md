@@ -1,4 +1,4 @@
-# Mode 2: `sub-dots` Protocol & Contract (`tools/subdots.py` v1.6)
+# Mode 2: `sub-dots` Protocol & Contract (`tools/subdots.py` v1.7)
 
 ## 1. Storage & Security Boundary
 

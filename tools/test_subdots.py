@@ -4401,8 +4401,8 @@ class TestMode2AutonomyAndWatchdogV12(HubTestBase):
 
 class TestAstraSubagentHarnessV13(HubTestBase):
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.6.0")
-        self.assertEqual(sd.VERSION, "1.6.0")
+        self.assertEqual(d.VERSION, "1.7.0")
+        self.assertEqual(sd.VERSION, "1.7.0")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
         self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)
@@ -4432,7 +4432,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         )
         self.assertEqual(br_redacted.returncode, 0, br_redacted.stderr)
         self.assertIn("--- [MODE_2_AGENT_BRIEF] ---", br_redacted.stdout)
-        self.assertIn("Dotomation Mode 2: sub-dots v1.6", br_redacted.stdout)
+        self.assertIn("Dotomation Mode 2: sub-dots v1.7", br_redacted.stdout)
         self.assertIn("[ASTRA_HARNESS_PROFILE", br_redacted.stdout)
         self.assertIn("[REDACTED]", br_redacted.stdout)
 
