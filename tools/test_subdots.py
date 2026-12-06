@@ -6209,20 +6209,25 @@ class TestHubStartUnderLoad(unittest.TestCase):
 
 
 class TestReadOnlySendNeedsAHubThatKeepsIt(unittest.TestCase):
-    """A hub older than this tool ignores `read_only` and would queue the item unmarked, so a marked send to it is
-    refused with one line naming the restart, and nothing is sent; a hub that lists the feature gets the send."""
+    """A hub older than this tool ignores `read_only` and would queue the item unmarked. A marked send goes as
+    `message.send_read_only`, a name such a hub refuses before it queues anything, so the send fails with one line
+    naming the restart and nothing is queued; an unmarked send stays a plain `message.send` that such a hub takes."""
 
-    def run_send(self, status, argv_extra=(), mcp=False):
+    def run_send(self, argv_extra=(), mcp=False):
         calls = []
 
-        def fake_rpc(state_dir, method, params=None, timeout=None, **kw):
+        def older_hub_rpc(state_dir, method, params=None, timeout=None, **kw):
+            # A v1.6.0 hub: it answers `hub.status` and takes `message.send` (ignoring `read_only`); its dispatch
+            # refuses any other name before anything is queued.
             calls.append(method)
             if method == "hub.status":
-                return status
-            return {"message": {"id": "m-20261205T000000Z-0001", "read_only": True}, "deduped": False,
-                    "agent_listening": False, "session": "none"}
+                return {"ok": True, "version": "1.6.0", "pid": 1}
+            if method != "message.send":
+                raise sd.HubError("UNKNOWN_METHOD", f"unknown method {method!r}", status=404)
+            return {"message": {"id": "m-20261205T000000Z-0001"}, "deduped": False, "agent_listening": False,
+                    "session": "none"}
 
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(sd, "control_rpc", side_effect=fake_rpc), \
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sd, "control_rpc", side_effect=older_hub_rpc), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             st = os.path.join(td, "st")
             if mcp:
@@ -6236,18 +6241,56 @@ class TestReadOnlySendNeedsAHubThatKeepsIt(unittest.TestCase):
         return calls, rc, err.getvalue() + out.getvalue()
 
     def test_a_marked_send_to_an_older_hub_sends_nothing(self):
-        old = {"ok": True, "version": "1.6.0", "pid": 1}
-        calls, rc, text = self.run_send(old, ["--read-only"])
-        self.assertEqual((calls, rc), (["hub.status"], 2))
+        calls, rc, text = self.run_send(["--read-only"])
+        self.assertEqual((calls, rc), (["message.send_read_only"], 2))
         self.assertIn("HUB_OUTDATED", text)
         self.assertIn("--recorded", text)
-        calls, res, exc = self.run_send(old, mcp=True)
-        self.assertEqual((calls, res, exc.code), (["hub.status"], None, "HUB_OUTDATED"))
+        calls, res, exc = self.run_send(mcp=True)
+        self.assertEqual((calls, res, exc.code), (["message.send_read_only"], None, "HUB_OUTDATED"))
 
-    def test_a_hub_that_keeps_the_mark_gets_the_send_and_unmarked_sends_skip_the_check(self):
-        new = {"ok": True, "version": sd.VERSION, "features": ["read_only"], "pid": 1}
-        self.assertEqual(self.run_send(new, ["--read-only"])[:2], (["hub.status", "message.send"], 0))
-        self.assertEqual(self.run_send({"ok": True, "version": "1.6.0"})[:2], (["message.send"], 0))
+    def test_an_unmarked_send_still_reaches_an_older_hub(self):
+        self.assertEqual(self.run_send()[:2], (["message.send"], 0))
+
+
+class TestReadOnlySendBindsToTheHubThatTakesIt(HubTestBase):
+    """[r2-7] Each control call reads runtime.json and opens a new socket, so a hub of another version can replace the
+    running one between two calls. Wherever that happens, a marked send never reaches a hub that drops the mark."""
+
+    def test_a_hub_replaced_by_an_older_one_mid_send_never_queues_the_item_unmarked(self):
+        self.start_hub()
+        real_rpc, older_queue, rcs = sd.control_rpc, [], {}
+
+        def older_hub(method, params):
+            # What a v1.6.0 hub does with these calls: its dispatch matches method names exactly, its `message.send`
+            # ignores `read_only`, and a name it does not know is refused before anything is queued.
+            if method == "hub.status":
+                return {"ok": True, "version": "1.6.0", "pid": 1}
+            if method == "message.send":
+                older_queue.append(params["agent_id"])
+                return {"message": {"id": "m-20261206T000000Z-0001"}, "deduped": False, "agent_listening": False,
+                        "session": "none"}
+            raise sd.HubError("UNKNOWN_METHOD", f"unknown method {method!r}", status=404)
+
+        def replaced_after(k):
+            calls = []
+
+            def rpc(state_dir, method, params=None, **kw):
+                calls.append(method)
+                if len(calls) <= k:
+                    return real_rpc(state_dir, method, params, **kw)
+                return older_hub(method, params or {})
+            return rpc
+
+        for k in (0, 1, 2):  # the older hub takes over after the first k calls
+            with mock.patch.object(sd, "control_rpc", side_effect=replaced_after(k)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                rcs[k] = sd.main(["send", f"ro-k{k}", "task", "M2 PROBE", "--dot", "DOT-A", "--text", "read-only probe",
+                                  "--read-only", "--state-dir", self.state_dir, "--json"])
+            if rcs[k]:
+                self.assertIn("HUB_OUTDATED", err.getvalue())
+        brief = json.loads(cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)
+        on_hub = {u["agent_id"]: u["read_only"] for u in brief["unassigned"]}
+        self.assertEqual((older_queue, rcs, on_hub), ([], {0: 2, 1: 0, 2: 0}, {"ro-k1": True, "ro-k2": True}))
 
 
 class TestAssignmentDoorbellRunsAsWritten(HubTestBase):

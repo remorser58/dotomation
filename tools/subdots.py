@@ -77,9 +77,6 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 VERSION = "1.6.0"
 PROTOCOL_VERSION = 1
-# What this hub honours beyond PROTOCOL_VERSION; `hub.status` lists it, and a main session checks it before a send
-# that needs one, so an older hub never takes such a send without it.
-HUB_FEATURES = ("read_only",)
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 ASTRA_PROFILE_VERSION = "astra-v2"
@@ -9649,7 +9646,6 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
             return {
                 "ok": True,
                 "version": VERSION,
-                "features": list(HUB_FEATURES),
                 "pid": os.getpid(),
                 "started_at": core.started_at,
                 "state_dir": core.state_dir,
@@ -9672,6 +9668,9 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
             return core.local_agent_status(params.get("agent_id", ""))
         if method == "message.send":
             return core.local_send(params)
+        if method == "message.send_read_only":
+            # A marked send has a name of its own: a hub older than the mark does not know it and queues nothing.
+            return core.local_send({**params, "read_only": True})
         if method == "message.await":
             return core.local_await_reply(params)
         if method == "message.inbox":
@@ -10129,19 +10128,23 @@ def main_control_rpc(state_dir: str, method: str, params: Optional[Dict[str, Any
 
 
 def main_send(state_dir: str, params: Dict[str, Any]) -> Any:
-    """`message.send` for the main session. A read-only mark the running hub would drop is refused before anything is
-    sent: a hub older than this tool ignores `read_only` and would queue, and dedupe, the item unmarked."""
-    if params.get("read_only"):
-        st = main_control_rpc(state_dir, "hub.status")
-        if "read_only" not in (st.get("features") or ()):
-            raise HubError(
-                "HUB_OUTDATED",
-                f"the running hub (v{st.get('version', '?')}) does not keep the read-only mark, so nothing was sent; "
-                f"restart it on this version: python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir "
-                f"{shlex.quote(state_dir)} && {_hub_start_command(state_dir, recorded=True)}",
-                status=409,
-            )
-    return main_control_rpc(state_dir, "message.send", params)
+    """`message.send` for the main session. A read-only item goes as `message.send_read_only`, so the hub that takes
+    it is the hub that keeps the mark: each call opens a new socket, and a hub older than the mark (which would queue,
+    and dedupe, the item unmarked) does not know that name and queues nothing."""
+    if not params.get("read_only"):
+        return main_control_rpc(state_dir, "message.send", params)
+    try:
+        return main_control_rpc(state_dir, "message.send_read_only", params)
+    except HubError as exc:
+        if exc.code != "UNKNOWN_METHOD":
+            raise
+        raise HubError(
+            "HUB_OUTDATED",
+            "the running hub does not keep the read-only mark, so nothing was sent; restart it on this version: "
+            f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} && "
+            f"{_hub_start_command(state_dir, recorded=True)}",
+            status=409,
+        ) from exc
 
 
 def run_hub_foreground(a: argparse.Namespace) -> int:
