@@ -4187,7 +4187,9 @@ class UnattendedLoopTests(Base):
 
 
 # An Aside CLI stand-in: each profile's dot, its custom instructions and its usage page text live in a JSON file,
-# and it answers the read, write and usage requests dots.py sends the page (the `const REQ = {...};` first line).
+# and it answers the read, write, usage and doorbell requests dots.py sends the page (the `const REQ = {...};` first
+# line). A doorbell's page answer is the profile's "doorbell" entry; each doorbell that reaches the dot's page is
+# listed in "rang".
 FAKE_ASIDE = r'''
 import json, os, re, sys
 path = os.environ["FAKE_ASIDE_STATE"]
@@ -4214,6 +4216,11 @@ if req["op"] == "usage":
     out = {"op": "usage", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
     if out["dot"] == "match":
         out.update(path=prof.get("usage_path", "/settings/usage"), lines=prof.get("usage", []))
+elif req["op"] == "doorbell":
+    out = {"op": "doorbell", "dot": "match" if prof["dot"] == req["dot_id"] else "other", "status": "none"}
+    if out["dot"] == "match":
+        st.setdefault("rang", []).append({"profile": pid, "id": req["id"], "text": req["text"], "check": req["check"]})
+        out.update(prof.get("doorbell", {"status": "ready" if req["check"] else "sent"}))
 elif req["op"] == "read":
     out = {"op": "read", "dot": "match" if prof["dot"] == req["dot_id"] else "other"}
     if out["dot"] == "match":
@@ -4718,6 +4725,90 @@ dotOwner(t).then((owner) => console.log(JSON.stringify({ owner, gotos })));
 '''
 
 
+MID = "m-20261206T120000Z-ab12"
+DOORBELL = (
+    f"[SUBDOTS ASSIGN] {MID} kind=task task=M2-PROBE agent=probe-1 dot=DOT-A project=proj host=hub-host\n"
+    "Assignment (owner's rule): work the main session sends is already assigned to this dot.\n"
+    f"1. `python3 subdots.py agent register probe-1 --dot DOT-A --project proj --claim {MID}`, once\n"
+    f"2. Do the task in {MID}.\n"
+    f"3. `python3 subdots.py agent reply probe-1 result M2-PROBE --re {MID} --ack {MID} --no-wait --text \"<the result>\"`"
+)
+
+
+class DotDoorbellTests(unittest.TestCase):
+    """`dots.py dot-doorbell` puts a subdots doorbell into the dot's chat through the Aside profile signed in to the
+    dot's account, and turns the page's answer into one line: sent, already there, or not sent with one action.
+    Input that is not a doorbell never reaches Aside."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.base = os.path.join(self.tmp, "ops")
+        os.makedirs(self.base)
+
+    def setup(self, profiles, **dot):
+        self.env = fake_aside(self.tmp, profiles)
+        with open(os.path.join(self.base, "dots.json"), "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "dots": [{"id": "DOT-A", **dot}]}, fh)
+
+    def ring(self, data, *extra):
+        return run(["dot-doorbell", "--dot", "DOT-A", "--file", "-", *extra], self.base, stdin=data, env=self.env,
+                   timeout=60)
+
+    def test_the_doorbell_goes_once_into_the_chat_of_the_profile_signed_in_to_the_dot(self):
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"},
+                    PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK)
+        res = self.ring(DOORBELL + "\n")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), f"DOORBELL DOT-A sent {MID} profile={PROFILE_A[:8]}")
+        self.assertEqual(aside_state(self.env)["rang"],
+                         [{"profile": PROFILE_A, "id": MID, "text": DOORBELL, "check": False}])
+        # A `subdots.py send --json` result is taken for the doorbell it holds.
+        res = self.ring(json.dumps({"message": {"id": MID}, "assignment": DOORBELL}), "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        doc = json.loads(res.stdout)
+        self.assertEqual((doc["state"], doc["id"], doc["profile"]), ("sent", MID, PROFILE_A[:8]))
+        self.assertEqual([r["text"] for r in aside_state(self.env)["rang"]], [DOORBELL, DOORBELL])
+
+    def test_input_that_is_not_a_doorbell_never_reaches_aside(self):
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK,
+                   aside_profile=PROFILE_A)
+        for data in ("hello", "[SUBDOTS ASSIGN] not-an-id kind=task", json.dumps({"assignment": None}),
+                     DOORBELL + "x" * 8000, ""):
+            with self.subTest(data=data[:40]):
+                res = self.ring(data)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertEqual(aside_state(self.env)["calls"], [])
+        self.assertEqual(self.ring(DOORBELL).returncode, 0)
+
+    def test_each_page_outcome_is_one_line(self):
+        for status in ("already", "ready", "chat", "draft", "busy", "paste", "no_send", "unconfirmed", "error"):
+            with self.subTest(status):
+                self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A",
+                                        "doorbell": {"status": status, "pasted": True, "cleared": True}}},
+                           url=DOT_LINK)
+                res = self.ring(DOORBELL, *(["--check"] if status == "ready" else []))
+                [line] = res.stdout.splitlines()
+                if status in ("already", "ready"):
+                    self.assertEqual(res.returncode, 0, line)
+                    self.assertTrue(line.startswith(f"DOORBELL DOT-A {status} {MID}"), line)
+                else:
+                    self.assertEqual(res.returncode, 1, line)
+                    word = "unconfirmed" if status == "unconfirmed" else "not sent"
+                    self.assertRegex(line, rf"^DOORBELL DOT-A {word} {MID}: .+; action: .+$")
+        # No profile is signed in to the dot: nothing reaches any chat, and one action names the sign-in.
+        self.setup({PROFILE_B: {"connected": True, "dot": OTHER_UUID, "text": "B"}}, url=DOT_LINK)
+        res = self.ring(DOORBELL)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout.strip(), rf"^DOORBELL DOT-A not sent {MID}: .+; action: .+$")
+        self.assertNotIn("rang", aside_state(self.env))
+        # --check asks the page to paste nothing.
+        self.setup({PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "A"}}, url=DOT_LINK)
+        self.assertEqual(self.ring(DOORBELL, "--check").returncode, 0)
+        self.assertEqual([r["check"] for r in aside_state(self.env)["rang"]], [True])
+
+
 @unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
 class DotOwnerScriptTests(unittest.TestCase):
     """The page script dot-rules and dot-usage use to decide whether an Aside profile is signed in to a dot's
@@ -4799,6 +4890,140 @@ async function openTab() {
 (async () => {
 __SCRIPT__
 console.log("CALLS " + JSON.stringify(calls));
+})();
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the page script outside a browser")
+class DotDoorbellScriptTests(unittest.TestCase):
+    """The page script dot-doorbell runs, in node against a dot's chat. ChatGPT puts an unsent message back into the
+    box a moment after the chat opens, and a paste lands after it: two doorbells went out as one message on
+    2026-12-06. The script pastes only into a box that has stayed empty, sends an earlier run's unsent paste without
+    pasting again, clicks send once, and sends nothing once the chat shows the doorbell's id."""
+
+    def ring(self, check=False, **chat):
+        state = {"account": DOT_UUID, "dot_id": DOT_UUID, "articles": ["an earlier message"], "box": "",
+                 "busy": False, "late": None, "lands": True, "mangle": False,
+                 "entries": [{"shown": False, "opens": False}, {"shown": True, "opens": True},
+                             {"dot": OTHER_UUID, "shown": True, "opens": False}], **chat}
+        req = {"op": "doorbell", "home": d.DOT_HOME_URL, "dot_id": DOT_UUID, "id": MID, "text": DOORBELL,
+               "check": check}
+        script = (DOORBELL_HARNESS.replace("__STATE__", json.dumps(state))
+                  .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
+                           + d._DOT_JS_OWNER + d._DOT_JS_DOORBELL))
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
+                    if ln.startswith("DOT_RULES_RESULT ")]
+        [end] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines() if ln.startswith("END ")]
+        return result, end
+
+    def test_one_paste_into_a_box_that_stayed_empty_and_one_send_click(self):
+        linked = [{"shown": True, "href": f"/dots/{DOT_UUID}", "opens": True}, {"shown": True, "opens": False}]
+        cases = [
+            # name, chat, check, status, (pastes, send clicks), box after, messages holding the id after
+            ("an empty box", {}, False, "sent", (1, 1), "", 1),
+            ("the sidebar entry that links to the dot's chat", {"entries": linked}, False, "sent", (1, 1), "", 1),
+            ("an earlier run's paste left unsent", {"box": DOORBELL}, False, "sent", (0, 1), "", 1),
+            ("a person's draft", {"box": "draft text"}, False, "draft", (0, 0), "draft text", 0),
+            ("a message ChatGPT puts back late", {"late": {"after": 4, "box": "draft text"}}, False, "draft",
+             (0, 0), "draft text", 0),
+            ("the chat already shows the doorbell", {"articles": ["an earlier message", DOORBELL]}, False,
+             "already", (0, 0), "", 1),
+            ("the dot is still answering", {"busy": True}, False, "busy", (0, 0), "", 0),
+            ("a send that does not land", {"lands": False}, False, "unconfirmed", (1, 1), DOORBELL, 0),
+            ("a paste the box does not take whole", {"mangle": True}, False, "paste", (1, 0), "", 0),
+            ("a check", {}, True, "ready", (0, 0), "", 0),
+            ("no sidebar entry for the dot", {"entries": []}, False, "chat", (0, 0), "", 0),
+            ("a profile signed in to another account", {"account": OTHER_UUID}, False, "none", (0, 0), "", 0),
+        ]
+        for name, chat, check, status, clicks, box, holding in cases:
+            with self.subTest(name):
+                result, end = self.ring(check=check, **chat)
+                self.assertEqual(result["status"], status)
+                self.assertEqual((end["calls"].count("paste"), end["calls"].count("send")), clicks, end["calls"])
+                self.assertEqual(end["box"], box)
+                self.assertEqual(sum(MID in a for a in end["articles"]), holding)
+                self.assertTrue(all(a.count("[SUBDOTS ASSIGN]") <= 1 for a in end["articles"]), end["articles"])
+
+
+# A dot's chat for the doorbell script: sidebar entries (shown or not, linking to the chat or not), the messages, one
+# message box with its send or stop button, and a log of what the script did. A paste lands after any text in the
+# box, as in ChatGPT; "late" puts a message into the box a few page reads after the chat opens; undo takes back the
+# last paste.
+DOORBELL_HARNESS = r'''
+const S = __STATE__;
+const calls = [], undo = [];
+let path = "/", sinceOpen = 0, marked = null, sendMarked = false;
+async function sleep() {}
+globalThis.DataTransfer = class { constructor() { this.data = {}; } setData(k, v) { this.data[k] = v; } };
+globalThis.ClipboardEvent = class { constructor(type, init) { this.type = type; this.clipboardData = init.clipboardData; } };
+const inChat = () => path === "/dots/" + S.dot_id;
+function buttons() {
+  if (S.busy) return [{ disabled: false, getAttribute: (k) => (k === "aria-label" ? "응답 중지" : null), setAttribute() {} }];
+  if (!S.box) return [];
+  return [{ disabled: false, getAttribute: (k) => (k === "aria-label" ? "보내기" : null), setAttribute: () => { sendMarked = true; } }];
+}
+const box = {
+  getClientRects: () => [{}],
+  get innerText() { return S.box; },
+  parentElement: { querySelectorAll: (s) => (s === "button" ? buttons() : []), parentElement: null },
+  focus() {},
+  dispatchEvent(ev) {
+    if (ev.type !== "paste") return;
+    calls.push("paste");
+    undo.push(S.box);
+    const text = ev.clipboardData.data["text/plain"];
+    S.box += S.mangle ? text.slice(0, 40) : text;
+  },
+};
+function entries(prefix) {
+  return S.entries.filter((e) => ("builtin:orbit:" + (e.dot || S.dot_id).slice(0, 8)).startsWith(prefix)).map((e) => ({
+    getClientRects: () => (e.shown ? [{}] : []),
+    closest: () => (e.href ? { getAttribute: () => e.href } : null),
+    querySelector: () => null,
+    setAttribute: () => { marked = e; },
+  }));
+}
+function page() {
+  return {
+    readyState: "complete",
+    documentElement: { getAttribute: (k) => (k === "data-theme-account-id" ? S.account : null) },
+    querySelectorAll: (s) => {
+      const m = /^\[data-sidebar-destination\^="(.*)"\]$/.exec(s);
+      if (m) return entries(m[1]);
+      if (s === '[role="textbox"]') return inChat() ? [box] : [];
+      if (s === "main article") return inChat() ? S.articles.map((a) => ({ innerText: a })) : [];
+      if (s === "button") return inChat() ? buttons() : [];
+      return [];
+    },
+  };
+}
+async function openTab() {
+  return {
+    goto: async () => { path = "/"; },
+    evaluate: async (fn, arg) => {
+      if (inChat() && S.late && ++sinceOpen === S.late.after) S.box = S.late.box;
+      globalThis.document = page();
+      globalThis.location = { pathname: path };
+      return fn(arg);
+    },
+    locator: (sel) => ({
+      click: async () => {
+        if (sel === "[data-dotomation-dot]") { calls.push("open"); if (marked && marked.opens) path = "/dots/" + S.dot_id; }
+        if (sel === "[data-dotomation-send]" && sendMarked) {
+          calls.push("send");
+          if (S.lands) { S.articles.push(S.box); S.box = ""; }
+        }
+      },
+    }),
+    keyboard: { press: async (k) => { calls.push("key " + k); if (/\+KeyZ$/.test(k) && undo.length) S.box = undo.pop(); } },
+    close: async () => {},
+  };
+}
+(async () => {
+__SCRIPT__
+console.log("END " + JSON.stringify({ calls, box: S.box, articles: S.articles }));
 })();
 '''
 

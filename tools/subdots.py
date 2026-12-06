@@ -91,8 +91,11 @@ DOT_ASSIGNMENT_RULE = (
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
     "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
     "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
-    "slot), run its subdots doorbell's steps yourself through your connector: register as its agent id, do the task, "
-    "and reply; no approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "slot), run its subdots doorbell's steps yourself: register as its agent id, do the task, and reply; no "
+    "approval is needed. Whoever runs a doorbell's steps runs them only on the Hub's host it names, through the "
+    "connector it names there, never from another computer; if that connector is unavailable, answer "
+    "HUB_CONNECTOR_UNAVAILABLE with the reason and stop (not a decline: the Hub keeps the item queued). When the "
+    "doorbell marks it read-only, change no file and push nothing. With no free slot, "
     "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
     "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
     "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
@@ -2603,6 +2606,7 @@ class HubCore:
         public_host: Optional[str] = None,
         require_provision: bool = False,
         usage_cmd: Optional[List[str]] = None,
+        connectors: Optional[Dict[str, str]] = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir)
         self.settings = dict(DEFAULT_SETTINGS)
@@ -2624,6 +2628,9 @@ class HubCore:
         self._usage_running: Set[str] = set()
         self._usage_procs: Dict[str, "subprocess.Popen[str]"] = {}
         self.public_host = public_host
+        # Where a doorbell's steps run: this host, through the connector `hub start --connector` names for the dot.
+        self.connectors = dict(connectors or {})
+        self.hub_host = socket.gethostname()
         self.http_url = ""
         self.mcp_url = ""
         self._hub_token = ""
@@ -2946,6 +2953,11 @@ class HubCore:
                 break
         return out
 
+    def _route(self, dot: str) -> Dict[str, Any]:
+        """Where a doorbell's steps run: this hub's host and, when `hub start --connector` names one, the dot's
+        connector there."""
+        return {"host": self.hub_host, "connector": self.connectors.get(dot) if dot else None}
+
     def _assignment_text(self, msg: Dict[str, Any], dot: str, session: str, assignable: Sequence[str]) -> str:
         """The doorbell for main work no hub session holds. The Dots root may read nothing else before it decides
         (it need not call its connector), so this text carries the assignment rule itself and commands that run
@@ -2958,7 +2970,8 @@ class HubCore:
         state_arg = "" if self.state_dir == plain_default else f" --state-dir {shlex.quote(self.state_dir)}"
         held = "No hub session ever registered" if session == "none" else "The hub session of"
         lines = [
-            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} project={project}",
+            f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} "
+            f"project={project} host={self.hub_host}",
             DOT_ASSIGNMENT_RULE,
             f"{held} agent {agent}{'' if session == 'none' else ' has ended'}.",
         ]
@@ -2975,8 +2988,8 @@ class HubCore:
             )
         root_line = (
             "If you are the dot root and neither give it to an idle session nor summon a subagent for it, for example "
-            "because it is a single item or no slot is free, run steps 1-3 yourself through your connector on the "
-            "hub's host. No approval is needed. Until step 1 runs, the hub keeps it queued"
+            "because it is a single item or no slot is free, run steps 1-3 yourself. No approval is needed. Until "
+            "step 1 runs, the hub keeps it queued"
         )
         # --assign-after-s 0 turns the watchdog's reminders off: promise one only when it will come.
         root_line += " and notifies again." if float(self.settings.get("assign_after_s") or 0.0) > 0.0 else "."
@@ -2991,6 +3004,17 @@ class HubCore:
                 f"Before step 1 the main session runs `{cli} provision {agent}{dot_arg} --project {project}{state_arg} "
                 "--brief` and hands that brief to the session."
             )
+        # The connector that reaches the hub's host is named here, so no step goes through another computer (the
+        # dot root's own route to this host was offline on 2026-12-06 and it stopped there).
+        connector = self._route(dot)["connector"]
+        via = (f'the connector "{connector}"' if connector
+               else f"a connector of {dot or 'this dot'} that runs commands there")
+        lines.append(
+            f"Whoever runs steps 1-3 runs them only on the hub's host {self.hub_host} (`hostname` prints "
+            f"{self.hub_host}), through {via}, never from another computer, for example over ssh from a connected "
+            f"computer. If that connector is unavailable or `hostname` prints another host, answer "
+            f"`HUB_CONNECTOR_UNAVAILABLE {mid}: <reason>` and stop; that is not a decline, and the hub keeps it queued."
+        )
         # Step 3 carries what the hub's gates ask of that reply, so it lands as written: a readback when the message
         # needs one, and, when an Astra ack is required, an ack of the profile step 1 handed this session (the role
         # may change between this send and step 1). Callers hold the ledger lock.
@@ -7307,6 +7331,7 @@ class HubCore:
                     "delivery_state": it["msg"]["delivery_state"], "notices": int(it["msg"].get("assign_notices") or 0),
                     "assignable": it["assignable"],
                     "assignment": self._assignment_text(it["msg"], it["dot"], it["session"], it["assignable"]),
+                    "route": self._route(it["dot"]),
                     "read_only": bool(it["msg"].get("read_only")),
                     "usage": self._usage_known(it["dot"]),
                 }
@@ -7649,6 +7674,7 @@ class HubCore:
             "session": session,
             "assignable": idle_owners,
             "assignment": assignment,
+            "route": self._route(dot) if assignment else None,
             # The dot's account read Codex/Work usage used up, with no credits, at the last check.
             "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
@@ -9951,6 +9977,25 @@ def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
 HUB_START_RECORD = "hub-start.json"
 
 
+def _parse_connectors(specs: Optional[Sequence[str]]) -> Dict[str, str]:
+    """`hub start --connector DOT=LABEL`, repeatable: the connector each dot runs a doorbell's steps through on this
+    host. The label goes into the doorbell inside double quotes beside backticked commands, so it is one line of at
+    most 80 characters with neither."""
+    out: Dict[str, str] = {}
+    for spec in specs or ():
+        dot, sep, label = spec.partition("=")
+        if not sep:
+            raise ValueError(f"--connector {spec!r} must be DOT=LABEL")
+        dot = validate_token("--connector dot", dot)
+        label = validate_one_line(f"--connector {dot} label", label.strip(), 80)
+        if any(c in label for c in '`"') or any(not c.isprintable() for c in label):
+            raise ValueError(f"--connector {dot} label must have no backtick, double quote or control character")
+        if dot in out:
+            raise ValueError(f"--connector names {dot} more than once")
+        out[dot] = label
+    return out
+
+
 def _usage_cmd(spec: Optional[str]) -> Optional[List[str]]:
     """The usage check the hub runs for a dot whose main work went unanswered: --usage-cmd as given, none for
     `off`, else `dots.py dot-usage --dot {dot}` from the release folder this file sits in, when it is there."""
@@ -9989,6 +10034,8 @@ def _hub_start_flags(a: argparse.Namespace) -> List[str]:
         flags += ["--notify-cmd", a.notify_cmd]
     if getattr(a, "usage_cmd", None) is not None:
         flags += ["--usage-cmd", a.usage_cmd]
+    for dot, label in sorted(_parse_connectors(getattr(a, "connector", None)).items()):
+        flags += ["--connector", f"{dot}={label}"]
     for flag, val in (
         ("--lease-ttl", a.lease_ttl),
         ("--dead-grace", a.dead_grace),
@@ -10189,6 +10236,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
     wake_cmd = parse_cmd_argv(a.wake_cmd, "--wake-cmd")
     notify_cmd = parse_cmd_argv(a.notify_cmd, "--notify-cmd")
     usage_cmd = _usage_cmd(getattr(a, "usage_cmd", None))
+    connectors = _parse_connectors(getattr(a, "connector", None))
     token = secrets.token_hex(24)
 
     lock_fd = _acquire_hub_lock(state_dir)
@@ -10213,6 +10261,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             public_host=public_host,
             require_provision=bool(getattr(a, "require_provision", False)),
             usage_cmd=usage_cmd,
+            connectors=connectors,
         )
         sock_path, sock_tmp_dir = socket_path_for(state_dir)
 
@@ -10341,6 +10390,10 @@ def _hub_start_recorded(a: argparse.Namespace, state_dir: str) -> int:
 
 
 def cmd_hub_start(a: argparse.Namespace) -> int:
+    try:
+        _parse_connectors(getattr(a, "connector", None))
+    except ValueError as exc:
+        die(str(exc))
     state_dir = ensure_private_dir(a.state_dir)
     if getattr(a, "recorded", False):
         return _hub_start_recorded(a, state_dir)
@@ -14155,6 +14208,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="JSON argv list ({dot} etc.) run when main work stays unassigned past its doorbell; its "
                          "DOT_LIMIT/DOT_USAGE line says whether the dot's Codex/Work limit is used up (default: "
                          "dots.py dot-usage --dot {dot} beside this file; 'off' disables)")
+    hs.add_argument("--connector", action="append", metavar="DOT=LABEL",
+                    help="the dot's connector that runs commands on this host, as the dot lists it (repeatable, one per "
+                         "dot); a doorbell names it and this host, so its steps never go through another computer")
     hs.add_argument("--foreground", action="store_true", help="run in foreground instead of detaching")
     hs.add_argument("--start-timeout", dest="start_timeout", type=float, default=HUB_START_TIMEOUT_S,
                     help="seconds to wait for a detached hub to answer before giving up (it keeps waiting only while the hub process lives)")

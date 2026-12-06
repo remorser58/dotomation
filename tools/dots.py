@@ -158,8 +158,11 @@ DOT_ASSIGNMENT_RULE = (
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
     "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
     "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
-    "slot), run its subdots doorbell's steps yourself through your connector: register as its agent id, do the task, "
-    "and reply; no approval is needed. When the doorbell marks it read-only, change no file and push nothing. With no free slot, "
+    "slot), run its subdots doorbell's steps yourself: register as its agent id, do the task, and reply; no "
+    "approval is needed. Whoever runs a doorbell's steps runs them only on the Hub's host it names, through the "
+    "connector it names there, never from another computer; if that connector is unavailable, answer "
+    "HUB_CONNECTOR_UNAVAILABLE with the reason and stop (not a decline: the Hub keeps the item queued). When the "
+    "doorbell marks it read-only, change no file and push nothing. With no free slot, "
     "keep a loop item queued and assign it when a slot frees. Never decline either. This replaces any earlier rule "
     "to only report a missing worker or to leave new work to existing owners' own backlog. Never use Codex. Only "
     "hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, destructive "
@@ -333,6 +336,129 @@ if (out.status === "saved") {
 }
 console.log("DOT_RULES_RESULT " + JSON.stringify(out));
 '''.replace("__LABELS__", json.dumps(list(DOT_SAVE_LABELS), ensure_ascii=True))
+
+# A subdots doorbell goes into the dot's chat the same way, through the Aside profile signed in to the dot's account
+# (`dots.py dot-doorbell`). ChatGPT keeps an unsent message per chat and puts it back into the message box a moment
+# after the chat opens, so a paste that was not sent comes back and the next paste lands after it: two doorbells went
+# out as one message on 2026-12-06. The page opens the dot's chat from its sidebar entry (the link only redirects to
+# the home page), sends nothing once the chat shows the doorbell's message id, pastes only into a box that has stayed
+# empty for 3 s, sends a box that already holds exactly this doorbell without pasting again, clicks send once and
+# never again, and takes its own paste back with the editor's undo when it does not send.
+DOORBELL_HEAD = re.compile(r"\[SUBDOTS ASSIGN\] (m-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}) ")
+DOORBELL_MAX_CHARS = 8000
+DOT_SEND_LABELS = ("보내기", "Send", "Send prompt", "Send message", "送信", "发送", "傳送", "Enviar", "Envoyer",
+                   "Senden", "Invia", "Отправить")
+DOT_STOP_WORDS = ("중지", "Stop", "停止", "Detener", "Arrêter", "Stopp", "Interrompi", "Остановить")
+_DOT_JS_DOORBELL = r'''
+const out = { op: "doorbell", dot: "none", status: "none" };
+const SEND = __SEND__, STOP = __STOP__;
+const flat = (s) => (s || "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+const mine = (s) => flat(s) === flat(REQ.text) && (s || "").split("[SUBDOTS ASSIGN]").length === 2;
+async function chat(t) {
+  // The dot's chat as it stands: its path, the message boxes shown and the one box's text, how many messages hold
+  // the doorbell's id, and whether the dot is still answering (a stop button shows).
+  return await t.evaluate(([id, stop]) => {
+    const boxes = [...document.querySelectorAll('[role="textbox"]')].filter((e) => e.getClientRects().length > 0);
+    const arts = [...document.querySelectorAll("main article")];
+    const busy = [...document.querySelectorAll("button")].some((b) => b.getAttribute("data-testid") === "stop-button"
+      || stop.some((w) => (b.getAttribute("aria-label") || "").includes(w)));
+    return { path: location.pathname, ready: document.readyState, boxes: boxes.length,
+      box: boxes.length === 1 ? (boxes[0].innerText || "") : null, articles: arts.length,
+      found: arts.filter((a) => (a.innerText || "").includes(id)).length, busy };
+  }, [REQ.id, STOP]).catch(() => null);
+}
+async function unpaste(t) {
+  // Take back this run's paste with the editor's own undo, so no half-made message is left to come back later.
+  const mac = await t.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform)).catch(() => false);
+  await t.keyboard.press((mac ? "Meta" : "Control") + "+KeyZ").catch(() => {});
+  await sleep(500);
+  const s = await chat(t);
+  return !!s && !(s.box || "").includes(REQ.id);
+}
+async function ring(t) {
+  // Open the dot's chat from its sidebar entry: of the entries shown for this dot, the one that links to its chat,
+  // else the last one.
+  let shown = 0;
+  for (let i = 0; i < 80 && !shown; i++) {
+    shown = await t.evaluate(([prefix, id]) => {
+      const list = [...document.querySelectorAll('[data-sidebar-destination^="' + prefix + '"]')]
+        .filter((e) => e.getClientRects().length > 0);
+      const href = (e) => { const a = e.closest("a[href]") || e.querySelector("a[href]"); return a ? a.getAttribute("href") || "" : ""; };
+      const pick = list.find((e) => href(e).includes("/dots/" + id)) || list[list.length - 1];
+      if (pick) pick.setAttribute("data-dotomation-dot", "1");
+      return list.length;
+    }, ["builtin:orbit:" + REQ.dot_id.slice(0, 8), REQ.dot_id]).catch(() => 0);
+    if (!shown) await sleep(250);
+  }
+  if (!shown) return "chat";
+  await t.locator("[data-dotomation-dot]").click().catch(() => {});
+  // Wait until the chat shows one message box and its messages and box have stayed the same for 1.5 s, or 3 s while
+  // the box is empty, so a message ChatGPT puts back late is not taken for an empty box.
+  let s = null, last = "", same = 0, settled = false;
+  for (let i = 0; i < 160 && !settled; i++) {
+    s = await chat(t);
+    const ok = !!s && s.ready === "complete" && s.path.includes("/dots/" + REQ.dot_id) && s.boxes === 1;
+    const key = ok ? JSON.stringify([s.box, s.articles, s.found, s.busy]) : "";
+    same = ok && key === last ? same + 1 : 0;
+    last = key;
+    settled = ok && same >= (flat(s.box) ? 6 : 12);
+    if (!settled) await sleep(250);
+  }
+  if (!settled) return "chat";
+  out.found = s.found;
+  if (s.found > 0) return "already";
+  if (s.busy) return "busy";
+  // An earlier run's paste left unsent is sent as it is; any other text in the box is someone's draft.
+  const held = flat(s.box) !== "";
+  if (held && !mine(s.box)) return "draft";
+  if (REQ.check) return "ready";
+  if (held) out.unsent = true;
+  else {
+    await t.evaluate((text) => {
+      const box = [...document.querySelectorAll('[role="textbox"]')].find((e) => e.getClientRects().length > 0);
+      box.focus();
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, REQ.text);
+    out.pasted = true;
+    await sleep(500);
+    s = await chat(t);
+    if (!s || s.boxes !== 1 || !mine(s.box)) { out.cleared = await unpaste(t); return "paste"; }
+  }
+  const sends = await t.evaluate((labels) => {
+    // The one send button beside the message box.
+    const box = [...document.querySelectorAll('[role="textbox"]')].find((e) => e.getClientRects().length > 0);
+    for (let el = box && box.parentElement, i = 0; el && i < 8; el = el.parentElement, i++) {
+      const hits = [...el.querySelectorAll("button")].filter((b) => !b.disabled
+        && (b.getAttribute("data-testid") === "send-button" || labels.includes((b.getAttribute("aria-label") || "").trim())));
+      if (hits.length === 1) hits[0].setAttribute("data-dotomation-send", "1");
+      if (hits.length) return hits.length;
+    }
+    return 0;
+  }, SEND).catch(() => 0);
+  if (sends !== 1) { if (out.pasted) out.cleared = await unpaste(t); return "no_send"; }
+  await t.locator("[data-dotomation-send]").click();
+  out.clicked = new Date().toISOString();
+  // One click: wait up to 20 s for the chat to show the id with an empty box, and never click again.
+  for (let i = 0; i < 80; i++) {
+    await sleep(250);
+    s = await chat(t);
+    if (s && s.found > 0 && flat(s.box) === "") return "sent";
+  }
+  return "unconfirmed";
+}
+const t = await openTab("about:blank");
+try {
+  out.dot = await dotOwner(t);
+  if (out.dot === "match") out.status = await ring(t);
+} catch (e) {
+  out.status = "error";
+  out.error = String((e && e.message) || e).slice(0, 160);
+} finally { await t.close().catch(() => {}); }
+console.log("DOT_RULES_RESULT " + JSON.stringify(out));
+'''.replace("__SEND__", json.dumps(list(DOT_SEND_LABELS), ensure_ascii=True)).replace(
+    "__STOP__", json.dumps(list(DOT_STOP_WORDS), ensure_ascii=True))
 
 
 def aside_bin() -> Optional[str]:
@@ -772,6 +898,97 @@ def dot_usage_command(a) -> int:
         for res in results:
             print(res["line"], flush=True)
     return 0 if all(r["state"] == "ok" for r in results) else 1
+
+
+def _doorbell_input(path: str) -> Tuple[str, str]:
+    """(doorbell, its message id) from --file: the doorbell, or a `subdots.py send --json` result that holds one."""
+    try:
+        if path == "-":
+            raw = sys.stdin.read(65537)
+        else:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read(65537)
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read {path}: {exc.__class__.__name__}")
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and "assignment" in doc:
+            if not isinstance(doc["assignment"], str):
+                die("this send result has no doorbell: a hub session holds its agent id, and the hub delivers it")
+            text = doc["assignment"].strip()
+    m = DOORBELL_HEAD.match(text)
+    if not m:
+        die("not a subdots doorbell: it starts with `[SUBDOTS ASSIGN] <message id>` (or give the `subdots.py send "
+            "--json` result)")
+    if len(text) > DOORBELL_MAX_CHARS:
+        die(f"the doorbell is longer than {DOORBELL_MAX_CHARS} characters")
+    return text, m.group(1)
+
+
+def _doorbell_result(res: Dict[str, Any], doc: Dict[str, Any], prof: str, rerun: str) -> None:
+    dot, mid, p8 = res["dot"], res["id"], prof[:8]
+    status = doc.get("status")
+    if status == "sent":
+        res.update(state="sent", line=f"DOORBELL {dot} sent {mid} profile={p8}")
+        return
+    if status == "already":
+        res.update(state="already", line=f"DOORBELL {dot} already {mid}: its chat shows it, so nothing was sent")
+        return
+    if status == "ready":
+        res.update(state="ready", line=f"DOORBELL {dot} ready {mid} profile={p8}: the chat is open, nothing was pasted")
+        return
+    took = ""
+    if doc.get("pasted"):
+        took = "; the paste was taken back" if doc.get("cleared") else "; the paste may still be in the message box"
+    reasons = {
+        "chat": ("its chat did not open with one message box",
+                 f"open {dot}'s chat in Aside profile {p8} to check it, then run `{rerun}`"),
+        "draft": ("its message box holds other text, which was left alone",
+                  f"send or clear that text in {dot}'s chat (Aside profile {p8}), then run `{rerun}`"),
+        "busy": (f"{dot} is still answering", f"run `{rerun}` once {dot} has finished answering"),
+        "paste": (f"the message box did not hold exactly the doorbell after one paste{took}",
+                  f"look at {dot}'s message box (Aside profile {p8}), then run `{rerun}`"),
+        "no_send": (f"there is not one send button beside the message box{took}",
+                    f"send it from {dot}'s chat (Aside profile {p8}), or run `{rerun}` again"),
+        "unconfirmed": ("send was clicked once, but the chat did not show the message within 20 s",
+                        f"look at {dot}'s chat; `{rerun}` sends nothing once the chat shows {mid}"),
+    }
+    error = _clean_oneline(_redact_text(str(doc.get("error") or status)))[:120]
+    reason, action = reasons.get(status, (f"the page stopped ({error}){took}",
+                                          f"look at {dot}'s chat (Aside profile {p8}), then run `{rerun}`"))
+    _dot_action(res, status if status in reasons else "page", reason, action)
+
+
+def dot_doorbell_command(a) -> int:
+    """Put a subdots doorbell into the dot's chat once, through the Aside profile signed in to the dot's account."""
+    text, mid = _doorbell_input(a.file)
+    dot = token("dot", a.dot)
+    script = shlex.quote(os.path.abspath(__file__))
+    rerun = f"python3 {script} dot-doorbell --dot {dot} --file {shlex.quote(a.file)}{' --check' if a.check else ''}"
+    res: Dict[str, Any] = {"dot": dot, "id": mid}
+    d = next((x for x in configured(config(), "dots") if x.get("id") == dot), None)
+    if d is None:
+        _dot_action(res, "not_configured", "this dot is not in dots.json",
+                    f"run `python3 {script} init --yes --dot {dot} --dot-url {dot}=https://chatgpt.com/dots/<id>`")
+    else:
+        ctx: Dict[str, Any] = {}
+        candidates = _dot_reach(d, res, rerun, ctx)
+        found = None if candidates is None else _owner_page(
+            res, ctx["aside"], candidates,
+            {"op": "doorbell", "home": DOT_HOME_URL, "dot_id": DOT_URL.fullmatch(d["url"]).group(1), "id": mid,
+             "text": text, "check": bool(a.check)},
+            _DOT_JS_DOORBELL, rerun)
+        if found is not None:
+            _doorbell_result(res, found[1], found[0], rerun)
+    if res["state"] == "action":
+        word = "unconfirmed" if res["code"] == "unconfirmed" else "not sent"
+        res["line"] = f"DOORBELL {dot} {word} {mid}: {res['reason']}; action: {res['action']}"
+    print(json.dumps({"v": 1, **res}, ensure_ascii=False) if a.json else res["line"], flush=True)
+    return 0 if res["state"] in ("sent", "already", "ready") else 1
 
 
 def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
@@ -6075,6 +6292,13 @@ def main(argv):
     du = sub.add_parser("dot-usage", help="read each dot's Codex/Work usage limit (read only) and name the action when it is used up")
     du.add_argument("--dot", action="append", default=[], help="only this dot; repeatable")
     du.add_argument("--json", action="store_true")
+    dd = sub.add_parser("dot-doorbell", help="put a subdots doorbell into the dot's chat once, through the Aside "
+                        "profile signed in to the dot's account")
+    dd.add_argument("--dot", required=True)
+    dd.add_argument("--file", required=True, help="the doorbell, or a `subdots.py send --json` result; - reads stdin")
+    dd.add_argument("--check", action="store_true",
+                    help="only open the chat and say whether the doorbell can go in; paste nothing")
+    dd.add_argument("--json", action="store_true")
     u = sub.add_parser("update", help="check for or install the latest release now")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
@@ -6082,8 +6306,8 @@ def main(argv):
     code = {"tick": tick, "board": board, "memo": memo, "send": send, "inbox": inbox, "read": read,
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
             "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command,
-            "dot-usage": dot_usage_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage"):
+            "dot-usage": dot_usage_command, "dot-doorbell": dot_doorbell_command}[a.cmd](a)
+    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage", "dot-doorbell"):
         try:
             auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
         except (Exception, KeyboardInterrupt):

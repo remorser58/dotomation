@@ -5765,6 +5765,36 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         self.assertEqual(self.core.local_brief()["unassigned"], [])
 
+    def test_the_doorbell_routes_the_steps_through_the_dot_connector_on_the_hub_host(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        core = sd.HubCore(state_dir=os.path.join(tmp.name, "st"),
+                          settings={"assign_after_s": 60.0, "lease_ttl_s": 3600.0},
+                          connectors={"DOT-A": "Web GPT Agent osaka 17"})
+        self.addCleanup(core.close)
+        host = socket.gethostname()
+
+        def send(agent, dot):
+            return core.local_send({"agent_id": agent, "kind": "task", "task": "M2-PROBE", "text": "read-only probe",
+                                    "dot": dot})
+
+        named, unnamed = send("probe-r", "DOT-A"), send("probe-s", "DOT-B")
+        self.assertEqual(named["route"], {"host": host, "connector": "Web GPT Agent osaka 17"})
+        self.assertEqual(unnamed["route"], {"host": host, "connector": None})
+        for res in (named, unnamed):
+            mid = res["message"]["id"]
+            head = res["assignment"].splitlines()[0]
+            self.assertTrue(head.startswith(f"[SUBDOTS ASSIGN] {mid} ") and head.endswith(f" host={host}"), head)
+            # Without that connector the steps stop on this sentinel instead of going through another computer.
+            self.assertIn(f"HUB_CONNECTOR_UNAVAILABLE {mid}", res["assignment"])
+        self.assertIn("Web GPT Agent osaka 17", named["assignment"])
+        self.assertEqual({u["agent_id"]: u["route"] for u in core.local_brief()["unassigned"]},
+                         {"probe-r": named["route"], "probe-s": unnamed["route"]})
+        # Work a hub session holds needs no doorbell, so it names no route.
+        core.agent_register({"agent_id": "probe-r", "dot": "DOT-A", "project": named["message"]["project"]})
+        held = send("probe-r", "DOT-A")
+        self.assertEqual((held["assignment"], held["route"]), (None, None))
+
     def test_a_claimed_item_goes_to_one_session_and_is_never_handed_out_again(self):
         sent = self.send("probe-c", "M2-PROBE", request_id="req-probe-c")
         mid = sent["message"]["id"]
@@ -6330,6 +6360,34 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         self.assertEqual([(m["kind"], m["text"]) for m in replies], [("result", "probe done")])
         brief = cli_run(["brief", "--state-dir", self.state_dir, "--json"], self.state_dir)
         self.assertEqual(json.loads(brief.stdout)["unassigned"], [])
+
+    def test_hub_start_connector_names_the_dot_connector_and_a_recorded_start_keeps_it(self):
+        self.start_hub(["--connector", "DOT-A=Web GPT Agent osaka 17", "--connector", "DOT-B=Mac mini 17"])
+
+        def connector(agent, dot):
+            sent = cli_run(["send", agent, "task", "M2 PROBE", "--dot", dot, "--text", "read-only probe",
+                            "--state-dir", self.state_dir, "--json"], self.state_dir)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            return json.loads(sent.stdout)["route"]["connector"]
+
+        self.assertEqual(connector("probe-a", "DOT-A"), "Web GPT Agent osaka 17")
+        for step in (["hub", "stop"], ["hub", "start", "--json", "--recorded"]):
+            res = cli_run(step + ["--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(connector("probe-b", "DOT-B"), "Mac mini 17")
+        res = cli_run(["hub", "stop", "--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        # A connector that is not one DOT=LABEL per dot (one line of at most 80 characters, no backtick or double
+        # quote) stops the start before any hub runs.
+        for bad in (["DOT-A"], ["DOT-A="], ["=Label"], ["bad dot=Label"], ["DOT-A=a`b"], ['DOT-A=a"b'],
+                    ["DOT-A=" + "x" * 81], ["DOT-A=one", "DOT-A=two"]):
+            with self.subTest(bad=bad):
+                args = [arg for spec in bad for arg in ("--connector", spec)]
+                res = cli_run(["hub", "start", "--state-dir", self.state_dir, "--json", *args], self.state_dir,
+                              timeout=15.0)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                status = cli_run(["hub", "status", "--state-dir", self.state_dir], self.state_dir, timeout=15.0)
+                self.assertNotEqual(status.returncode, 0, status.stdout)
 
     def test_the_numbered_commands_pass_the_astra_ack_and_readback_gates(self):
         self.start_hub(["--require-astra-ack"])
