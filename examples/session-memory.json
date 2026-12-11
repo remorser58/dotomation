@@ -19,5 +19,5 @@
     ],
     "blockers": []
   },
-  "live_line": {"t": "2026-11-23T02:20:00Z", "agent": "example-android", "role": "구현", "model": "requested gpt-6.2-astra xhigh; runtime does not display effective", "project": "example-project", "task": "issue #90", "state": "step", "host": "local", "note": "Second-write cancel fix committed and submitted; 431 tests, 0 failures.", "evidence": "mail:example-android/m-20261123T022000Z-2c3d"}
+  "live_line": {"t": "2026-11-23T02:20:00Z", "agent": "example-android", "role": "구현", "model": "requested gpt-6.3-astra persistent; runtime does not display effective", "project": "example-project", "task": "issue #90", "state": "step", "host": "local", "note": "Second-write cancel fix committed and submitted; 431 tests, 0 failures.", "evidence": "mail:example-android/m-20261123T022000Z-2c3d"}
 }

@@ -75,7 +75,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 PROTOCOL_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -87,7 +87,8 @@ DOT_ASSIGNMENT_RULE = (
     "Assignment (owner's rule): Work the owner's main session sends through the subdots Hub or queues with "
     "`dots.py loop` (task or steer, even a single item) is already assigned to this dot. Assign it at once "
     "without asking anyone; no user approval is needed. Give it to an idle existing owner that a live session "
-    "holds; if none is idle, summon one new subagent with GPT-6.2 Astra and effort xhigh named in the summon, "
+    "holds; if none is idle, summon one new subagent with GPT-6.3 Astra and the effort named in the summon "
+    "(`ultra` for a Hub item, `persistent` for a loop item), "
     "and do not re-check the model or effort after it starts. A roster name no live session holds is not idle. "
     "A borrowed owner does not claim, complete or block its own loop items for it. If you are the dot root and "
     "neither give a Hub item to an idle owner nor summon a subagent for it (for example a single item, or no free "
@@ -241,19 +242,19 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
     canon_role = normalize_astra_role(role)
     mode_norm = str(mode or "").strip().lower()
     canon_mode = "dots-only" if mode_norm in ("dots-only", "1", "mode1") else "sub-dots"
-    effort = "ultra" if canon_role == "coordinator" else "xhigh"
+    effort = "persistent" if canon_mode == "dots-only" else "ultra"
     read_only = canon_role == "reviewer"
 
     if canon_role == "reviewer":
         role_line = (
-            "- Role (reviewer, read-only, xhigh): Independently inspect diffs, files, and actual check outputs. "
+            f"- Role (reviewer, read-only, {effort}): Independently inspect diffs, files, and actual check outputs. "
             "Do NOT edit repository files or commit. Report severity-ordered findings with exact file:line, "
             "triggering failure scenario, verdict (APPROVED|CHANGES_REQUESTED|BLOCKED), and explicit Not verified list."
         )
         role_tag = "read-only-severity-first-file:line"
     elif canon_role == "coordinator":
         role_line = (
-            "- Role (coordinator, ultra): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
+            f"- Role (coordinator, {effort}): Own decomposition, pinned contracts, keep-full monitoring, and merge integration. "
             "Never inline a worker's coding slice; verify actual diffs and test receipts before closing any lane. "
             "Main-session work sent through the Hub or queued with `dots.py loop` (task or steer, even one item) is already "
             "assigned to this dot: give it to an idle owner a live session holds, or summon one new subagent, without asking "
@@ -262,7 +263,7 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
         role_tag = "delegate-never-inline-keep-full"
     else:
         role_line = (
-            "- Role (worker, xhigh): Own the bounded slice end-to-end (read real files -> minimal root-cause edit -> "
+            f"- Role (worker, {effort}): Own the bounded slice end-to-end (read real files -> minimal root-cause edit -> "
             "targeted + regression checks -> concise SPECIALIST_REPLY with VERIFICATION and Not verified gaps)."
         )
         role_tag = "reversible-local-edits-preauthorized"
@@ -297,8 +298,8 @@ def astra_profile_bundle(role: Optional[str], mode: str = "sub-dots") -> Dict[st
         "6. Calibrated reporting & compaction continuity: Lead with the conclusion or highest-severity finding at exact `file:line`; separate "
         "observed facts from inferences; omit flattery, reflexive apologies, and contrastive filler. Persist facts, remaining work, and "
         "dead-ends before compaction or epoch rollover.",
-        "7. Summoning subagents: Name the model and effort explicitly in the summon arguments (GPT-6.2 Astra; `xhigh` for workers "
-        "and reviewers, `ultra` for the one coordinator per dot). Once the summon succeeds, do not re-check the effective model or "
+        f"7. Summoning subagents: Name the model and effort explicitly in the summon arguments (GPT-6.3 Astra at `{effort}`, "
+        f"the effort of the `{canon_mode}` mode for every role). Once the summon succeeds, do not re-check the effective model or "
         "effort with the runtime, a display, or a tester; push the work through to completion. This grants no re-summon, model "
         "switch, or lower effort, and the host, permission, verification, and no-Codex rules still apply.",
         role_line,
@@ -1944,7 +1945,7 @@ class OpsMirror:
             "t": ts_iso,
             "agent": agent_id,
             "role": self._scrub(str(agent.get("role") or "구현")),
-            "model": self._scrub(str(agent.get("model") or "requested gpt-6.2-astra xhigh; runtime does not display effective")),
+            "model": self._scrub(str(agent.get("model") or "requested gpt-6.3-astra ultra; runtime does not display effective")),
             "project": project,
             "task": self._scrub(str(step_data["task"])),
             "state": step_data["state"],
@@ -1992,7 +1993,7 @@ CREATE TABLE IF NOT EXISTS agents (
     project TEXT NOT NULL DEFAULT 'default',
     role TEXT NOT NULL DEFAULT '구현',
     host TEXT NOT NULL DEFAULT 'local',
-    model TEXT NOT NULL DEFAULT 'requested gpt-6.2-astra xhigh; runtime does not display effective',
+    model TEXT NOT NULL DEFAULT 'requested gpt-6.3-astra ultra; runtime does not display effective',
     epoch INTEGER NOT NULL DEFAULT 1,
     session_token TEXT NOT NULL,
     agent_token TEXT,
@@ -2983,7 +2984,7 @@ class HubCore:
         else:
             lines.append(
                 f"No idle hub session on {dot or 'this dot'} (a roster name no hub session holds is not idle): summon "
-                "one new subagent, naming GPT-6.2 Astra and effort xhigh in the summon (no re-check after it starts), "
+                "one new subagent, naming GPT-6.3 Astra and effort ultra in the summon (no re-check after it starts), "
                 "to run steps 1-3. Never decline it."
             )
         root_line = (
@@ -4170,7 +4171,7 @@ class HubCore:
         host = validate_one_line("host", params.get("host") or socket.gethostname(), 128)
         model = validate_one_line(
             "model",
-            params.get("model") or "requested gpt-6.2-astra xhigh; runtime does not display effective",
+            params.get("model") or "requested gpt-6.3-astra ultra; runtime does not display effective",
             256,
         )
         raw_ttl = params.get("lease_ttl_s")
@@ -4408,7 +4409,7 @@ class HubCore:
                 dot = in_dot or "DOT"
                 project = in_project or "default"
                 role = in_role or "구현"
-                model = in_model or "requested gpt-6.2-astra xhigh; runtime does not display effective"
+                model = in_model or "requested gpt-6.3-astra ultra; runtime does not display effective"
                 if conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] >= 256:
                     raise HubError("TOO_MANY_AGENTS", "maximum agent limit (256) reached", status=429)
                 epoch = 1
@@ -4450,7 +4451,7 @@ class HubCore:
                         role = prev["role"] or "reviewer"
                     else:
                         role = in_role or (prev["role"] or "구현")
-                model = in_model or (prev["model"] or "requested gpt-6.2-astra xhigh; runtime does not display effective")
+                model = in_model or (prev["model"] or "requested gpt-6.3-astra ultra; runtime does not display effective")
                 conn.execute(
                     "UPDATE agents SET dot = ?, project = ?, role = ?, host = ?, model = ?, epoch = ?, "
                     "session_token = ?, state = CASE WHEN state IN ('paused', 'spinning') THEN state ELSE 'registered' END, "
@@ -10839,7 +10840,7 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
         },
         {
             "name": "subdots_astra_profile",
-            "description": "Compile and return the GPT-6.2 Astra specialist sub-agent prompt profile bundle (coordinator|worker|reviewer, full + compact + sha256) without requiring a running Hub.",
+            "description": "Compile and return the GPT-6.3 Astra specialist sub-agent prompt profile bundle (coordinator|worker|reviewer, full + compact + sha256) without requiring a running Hub.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -14263,7 +14264,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--project", default="default")
     pr.add_argument("--role", default="구현")
     pr.add_argument("--host")
-    pr.add_argument("--model", default="requested gpt-6.2-astra xhigh; runtime does not display effective")
+    pr.add_argument("--model", default="requested gpt-6.3-astra ultra; runtime does not display effective")
     pr.add_argument("--lease-ttl", type=float, default=None)
     pr.add_argument("--brief", action="store_true", help="print Mode 2 Astra v2 agent brief alongside provisioned endpoints")
     pr.add_argument("--show-token", action="store_true", help="print unredacted credentials and scoped URLs")
@@ -14422,7 +14423,7 @@ def build_parser() -> argparse.ArgumentParser:
             hsp.add_argument("--dot", help="optional DOT ID for Mode 1 loop status")
             hsp.add_argument("--track", help="optional loop track name for Mode 1 loop status")
 
-    prp = sub.add_parser("prompt", help="compile and print GPT-6.2 Astra v2 specialist prompt bundle")
+    prp = sub.add_parser("prompt", help="compile and print GPT-6.3 Astra v2 specialist prompt bundle")
     prp.add_argument("--role", help="specialist role (worker|reviewer|coordinator; defaults to worker)")
     prp.add_argument("--mode", choices=("sub-dots", "dots-only"), default="sub-dots")
     prp.add_argument("--compact", action="store_true", help="print compact capsule anchor instead of full profile")

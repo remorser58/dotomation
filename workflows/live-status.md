@@ -17,7 +17,7 @@ Creating the folder and appending a line are ordinary filesystem operations on t
 ## One line, ten fields
 
 ```json
-{"t":"2026-11-22T20:37:55Z","agent":"example-lead","role":"총괄","model":"requested gpt-6.2-astra ultra; runtime does not display effective","project":"example-project","task":"task intake","state":"step","host":"local","note":"Open task issues: 0. No assignment made.","evidence":"https://github.com/example/app/issues"}
+{"t":"2026-11-22T20:37:55Z","agent":"example-lead","role":"총괄","model":"requested gpt-6.3-astra persistent; runtime does not display effective","project":"example-project","task":"task intake","state":"step","host":"local","note":"Open task issues: 0. No assignment made.","evidence":"https://github.com/example/app/issues"}
 ```
 
 [Schema](../protocol/live-record-v1.schema.json). Exactly these ten field names, all present, nothing extra; `t` is required. `state` is the only enumerated field. `role`, `model`, `project` and `host` accept any non-empty single line so that records already in the folder stay readable, and the table below gives the wording to use from now on. A synthetic start-to-done sequence is in [examples/live-records.json](../examples/live-records.json).
@@ -27,7 +27,7 @@ Creating the folder and appending a line are ordinary filesystem operations on t
 | `t` | RFC 3339 date-time, e.g. `2026-11-22T20:37:55Z`. Fractional seconds and `+00:00` are accepted. | UTC. A line that uses `timestamp`, `time` or `at` instead of `t` is not a live record. |
 | `agent` | Stable id token. | The same id used in messages and in the roster. |
 | `role` | One non-empty line. | One of 총괄 (lead/coordinator), 구현 (implementation), 연구 (research), 디자인 (design), 디버깅 (debugging), 검토 (review). One record names one role. |
-| `model` | One non-empty line. | `confirmed gpt-6.2-astra xhigh` only when the runtime displays the model and effort; otherwise `requested gpt-6.2-astra ultra; runtime does not display effective`, naming what the summon asked for. A role name, a prior run or a coordinator's statement is never the value. |
+| `model` | One non-empty line. | `confirmed gpt-6.3-astra persistent` only when the runtime displays the model and effort; otherwise `requested gpt-6.3-astra persistent; runtime does not display effective`, naming what the summon asked for (`persistent` in Mode 1, `ultra` in Mode 2). A role name, a prior run or a coordinator's statement is never the value. |
 | `project` | One non-empty line. | The project the lane belongs to, one id per project. A lane that spans two projects appends one record per project rather than a combined value. |
 | `task` | One non-empty line. | The approved task or its `work_id/revision`. Keep it stable for the whole task so the lines group. |
 | `state` | `start`, `step`, `blocked` or `done`. | — |
@@ -63,7 +63,7 @@ A working agent with no new line for 30 minutes is **stalled** (extended to **65
     {
       "agent": "example-root",
       "role": "총괄",
-      "model": "requested gpt-6.2-astra xhigh; runtime does not display effective",
+      "model": "requested gpt-6.3-astra persistent; runtime does not display effective",
       "task": "root approvals and verified handoffs",
       "state": "running",
       "last_record_at": "2026-11-22T20:34:39Z"

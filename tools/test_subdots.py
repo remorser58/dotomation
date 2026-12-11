@@ -1178,6 +1178,8 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
         self.assertEqual(mem_doc["decisions"][0]["text"], "use WAL")
         live_txt = pathlib.Path(os.path.join(self.ops_base, "live", "DOT-A", "w1.jsonl")).read_text(encoding="utf-8")
         live_obj = json.loads(live_txt.strip().splitlines()[-1])
+        # w1 registered without --model: its record names the summon setting the kit asks for.
+        self.assertEqual(live_obj["model"], "requested gpt-6.3-astra ultra; runtime does not display effective")
         self.assertIsInstance(live_obj["evidence"], str)
         self.assertNotIn("ghp_MirSecret1234567", live_obj["evidence"])
         self.assertIn("[REDACTED]", live_obj["evidence"])
@@ -4401,8 +4403,8 @@ class TestMode2AutonomyAndWatchdogV12(HubTestBase):
 
 class TestAstraSubagentHarnessV13(HubTestBase):
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.7.0")
-        self.assertEqual(sd.VERSION, "1.7.0")
+        self.assertEqual(d.VERSION, "1.7.1")
+        self.assertEqual(sd.VERSION, "1.7.1")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
         self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)

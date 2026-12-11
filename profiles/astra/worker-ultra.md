@@ -1,4 +1,4 @@
-# Execution Worker · Astra-v2 operating role (`xhigh`)
+# Execution Worker · Astra-v2 operating role
 
 Start from the same-pin [Astra v2 profile](PROFILE.md), [dispatch](../../workflows/dispatch.md), and [handoff skill](../../.agents/skills/dotomation/SKILL.md). Own your assigned bounded slice end-to-end; never expand into sibling lanes, spawn unrequested extra subagents, or inherit parent `/super`/`/superstack` mode.
 

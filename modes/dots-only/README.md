@@ -36,7 +36,7 @@
 
 ## 멀티트랙 자율 루프 + Astra v2 하네스 (Dots 본체 개입 최소화)
 
-외부 AI 세션(`subdots.py`) 없이 **1번 모드(`dots-only`)만으로** 연구 → 온톨로지/명세 → 구현·문항 제작 같은 2~3트랙 파이프라인을 멈춤 없이 돌리면서 **역할별 GPT-6.2 Astra v2 프롬프트**를 자동 주입·강제하려면 [`tools/dots.py`](../../tools/dots.py)의 `prompt` + `loop` 하네스를 사용합니다.
+외부 AI 세션(`subdots.py`) 없이 **1번 모드(`dots-only`)만으로** 연구 → 온톨로지/명세 → 구현·문항 제작 같은 2~3트랙 파이프라인을 멈춤 없이 돌리면서 **역할별 GPT-6.3 Astra v2 프롬프트**를 자동 주입·강제하려면 [`tools/dots.py`](../../tools/dots.py)의 `prompt` + `loop` 하네스를 사용합니다.
 
 ```bash
 # 0) 역할별 Astra v2 전문가 프롬프트 확인

@@ -9,7 +9,7 @@
 - 작업 공간이 dots의 VM 컴퓨터인지, 연결된 로컬의 맥인지 먼저 확인해라.
 - 연결된 로컬 맥에서 작업 시 Web GPT Agents MCP를 절대 사용하지 말고 네이티브 CLI 도구를 사용해라.
 - 서브 에이전트 모델 소환 시에 명시적으로 모델과 effort를 설정하되 재확인할 필요 없다. 작업을 끝까지 밀고 나가라.
-  - 소환 인수에 GPT-6.2 Astra와 effort(워커·검토자 `xhigh`, 닷마다 하나인 코디네이터 `ultra`)를 적는다. 소환이 성공하면 런타임·화면 표시·테스터에게 모델이나 effort를 다시 확인하지 않고 바로 작업을 끝까지 진행한다.
+  - 소환 인수에 GPT-6.3 Astra와 effort `persistent`(이 모드의 모든 역할)를 적는다. 소환이 성공하면 런타임·화면 표시·테스터에게 모델이나 effort를 다시 확인하지 않고 바로 작업을 끝까지 진행한다.
   - 이 규칙은 재소환, 모델 변경, effort 하향을 허용하지 않는다. 권한·호스트·결과 검증 규칙과 Codex 금지는 그대로다.
 
 # Coding Philosophy
@@ -45,7 +45,7 @@
 ## Delegation (dot root and coordinator)
 
 - The dot root relays the user's request, context and constraints, and leaves the substantive judgment — diagnosis, design, implementation and how to verify — to the workers it summons. The root routes, tracks progress and communicates, and does only mechanical work whose steps are already settled.
-- Give one worker a tightly coupled task end to end, and dispatch independent assignments together. Each assignment names the expected output, the allowed edit paths (or the read-only scope), the stop condition and the evidence to return, without prescribing the technical conclusion. Summon through a route that can set GPT-6.2 Astra at the required effort, as the Critical Rules above describe.
+- Give one worker a tightly coupled task end to end, and dispatch independent assignments together. Each assignment names the expected output, the allowed edit paths (or the read-only scope), the stop condition and the evidence to return, without prescribing the technical conclusion. Summon through a route that can set GPT-6.3 Astra at the required effort, as the Critical Rules above describe.
 - A worker owns the investigation, technical decisions, implementation and verification inside its scope, and returns the result, evidence, blockers and any choice that needs the user. When evidence is missing or two workers disagree, send the gap back to a worker instead of substituting the root's own judgment.
 - Work the owner's main session sends (a `subdots.py` Hub task or steer, or a `dots.py loop` item) is already assigned to the dot, even a single item. The root or coordinator gives it to an idle owner that a live session holds (in `wait`, nothing pending) or summons one new subagent, without asking anyone. A roster name with no live session is not idle. A borrowed owner leaves its own loop items alone: it does not claim, complete or block them for this work. With no free slot the item stays queued and is assigned when a slot frees; it is never declined or reported as a limitation. Only the hard stops need a person.
 - Run independent reads and lookups in parallel; sequence edits, side effects and calls that depend on an earlier result. Parallel edits need separately owned, non-overlapping files.
@@ -76,7 +76,7 @@
 # Dots-Only Execution Context
 
 - **Quota boundary:** Runs 100% on Dots' own quota with zero local AI session quota. Do not install or invoke `subdots.py` reverse steering, `direct-mail` polling loops, or local-session bridge daemons unless the owner switches to Mode 2 (`sub-dots`).
-- **Model & Effort:** Every Dots run uses approved GPT-6.2 Astra (`ultra` for the one coordinator per dot, `xhigh` for workers and reviewers), set explicitly in each summon. After a successful summon, nobody re-checks the effective model or effort; record `requested <model> <effort>; runtime does not display effective`. Never use Codex (`Codex Native2`, `Codex cloud`, or any Codex-linked tool) on any host.
+- **Model & Effort:** Every Dots run in this mode uses approved GPT-6.3 Astra at `persistent` for every role (Mode 2 `sub-dots` names `ultra`), set explicitly in each summon. After a successful summon, nobody re-checks the effective model or effort; record `requested <model> <effort>; runtime does not display effective`. Never use Codex (`Codex Native2`, `Codex cloud`, or any Codex-linked tool) on any host.
 - **Compiled Astra v2 Subagent Harness (`tools/dots.py prompt` & `tools/dots.py loop`):**
   - Inspect/print role-specific Astra v2 specialist instructions anytime via `python3 tools/dots.py prompt --role <worker|reviewer|coordinator> --mode dots-only`, or generate `< 3800`-char Web GPT Agent connector standing instructions via `python3 tools/dots.py prompt --wgpt-connector` / `dots_pilot.py wgpt-instructions apply --config <path>`.
   - Inspect active workers without closed/retired legacy clutter via `python3 tools/dots.py board --active`.

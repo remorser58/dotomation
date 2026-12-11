@@ -39,7 +39,7 @@ LIVE_KEYS = {"t", "agent", "role", "model", "project", "task", "state", "host", 
 MEMORY_KEYS = {"v", "t", "dot", "agent", "project", "task", "state", "host", "goal", "doing", "next",
                "decisions", "blockers"}
 TICK = ("--task", "issue 1", "--host", "local", "--note", "note", "--evidence", "rev/x-20261123")
-FIRST = ("--role", "구현", "--model", "requested gpt-6.2-astra xhigh; runtime does not display effective",
+FIRST = ("--role", "구현", "--model", "requested gpt-6.3-astra persistent; runtime does not display effective",
          "--project", "proj", "--goal", "goal", "--doing", "doing", "--next", "next")
 
 
@@ -2376,7 +2376,7 @@ class InitTests(Base):
             self.assertIn("# Safety", res.stdout)
             self.assertIn("# Core Operating Instructions", res.stdout)
             self.assertIn("Scope and Autonomy", res.stdout)
-            self.assertIn("GPT-6.2 Astra", res.stdout)
+            self.assertIn("GPT-6.3 Astra", res.stdout)
             self.assertIn("Never use Codex", res.stdout)
             self.assertNotIn("hub start", res.stdout)
             self.assertNotIn("AGENT_RULES", res.stdout)
@@ -2389,14 +2389,14 @@ class InitTests(Base):
         )
         # Root-writable dots.json alone cannot silence AGENT_RULES; owner-controlled DOTS_MODE=dots-only does.
         t_root = run(["tick", "DOT-A", "a1", "start", "--task", "T1", "--project", "proj", "--host", "local", "--role", "구현",
-                      "--model", "requested gpt-6.2-astra xhigh; runtime does not display effective",
+                      "--model", "requested gpt-6.3-astra persistent; runtime does not display effective",
                       "--note", "n", "--evidence", "e", "--goal", "g", "--doing", "d", "--next", "n"], sub_base)
         self.assertEqual(t_root.returncode, 0, t_root.stderr)
         self.assertIn("AGENT_RULES", t_root.stdout)
 
         t_owner = subprocess.run(
             [sys.executable, d.__file__, "tick", "DOT-A", "a2", "start", "--task", "T1", "--project", "proj", "--host", "local",
-             "--role", "구현", "--model", "requested gpt-6.2-astra xhigh; runtime does not display effective",
+             "--role", "구현", "--model", "requested gpt-6.3-astra persistent; runtime does not display effective",
              "--note", "n", "--evidence", "e", "--goal", "g", "--doing", "d", "--next", "n"],
             env=dict(os.environ, DOTS_OPS_BASE=sub_base, DOTS_MODE="dots-only", DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1"),
             capture_output=True, text=True, timeout=15,
@@ -3008,6 +3008,9 @@ class LoopTests(Base):
         self.assertIn(f"sha256={orig_sha}", init2.stdout)
         cpath = os.path.join(self.base, "loops", "DOT-A", "ux.contract.json")
         self.assertEqual(d.load_json(cpath)["objective"], "Continuous UX research loop")
+        # init named no --model: the contract records the summon setting the kit asks for.
+        self.assertEqual(d.load_json(cpath)["model"],
+                         "requested gpt-6.3-astra persistent; runtime does not display effective")
 
         sec = run(["loop", "enqueue", "DOT-A", "ux", "--title", "t1", "--brief", "token ghp_ABCDEFGHIJKLMNOPQRST"], self.base)
         self.assertEqual(sec.returncode, 2)
@@ -3435,13 +3438,11 @@ class LoopTests(Base):
             self.assertEqual(tick_ok.returncode, 0, tick_ok.stderr)
 
     def test_prompt_command_roles_modes_and_no_agent_rules(self):
-        expected = {
-            "worker": ("xhigh", False),
-            "reviewer": ("xhigh", True),
-            "coordinator": ("ultra", False),
-        }
-        for role, (effort, ro) in expected.items():
-            for mode in ("dots-only", "sub-dots"):
+        read_only = {"worker": False, "reviewer": True, "coordinator": False}
+        # The mode sets the effort a summon names, for every role.
+        efforts = {"dots-only": "persistent", "sub-dots": "ultra"}
+        for role, ro in read_only.items():
+            for mode, effort in efforts.items():
                 with self.subTest(role=role, mode=mode):
                     rj = run(["prompt", "--role", role, "--mode", mode, "--json"], self.base)
                     self.assertEqual(rj.returncode, 0, rj.stderr)
@@ -3554,7 +3555,7 @@ class LoopTests(Base):
         tracks = json.loads(st_json.stdout)["tracks"]
         t_rev = next(t for t in tracks if t["track"] == "rev-track")
         self.assertEqual(t_rev["astra_role"], "reviewer")
-        self.assertEqual(t_rev["astra_effort"], "xhigh")
+        self.assertEqual(t_rev["astra_effort"], "persistent")
         self.assertEqual(t_rev["astra_profile_sha"], bundle["sha256"])
         self.assertTrue(t_rev["require_astra_ack"])
 

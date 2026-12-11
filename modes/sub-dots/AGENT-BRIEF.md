@@ -54,5 +54,5 @@ Rules:
    - Returning work: `agent reply <agentId> result <task> --re <msg_id> --ref <rev/* or local:path> --no-wait` BEFORE `agent step done`, then enter `agent wait`.
    - If a reply call fails without a response (timeout, dropped connection, hub restart), send the identical reply again: the Hub stores one result per request and returns the existing reply (`deduped: true`). Send different text only when the result itself changed.
 7. Never push directly to GitHub or open PRs from Dots sub-agents; hand off via `rev/*` commits or `local:<path>`. Never use Codex on any host.
-8. Summoning your own subagents: set GPT-6.2 Astra and the effort (`xhigh` workers/reviewers, `ultra` coordinator) explicitly in the summon arguments. Once the summon succeeds, do not re-check the model or effort with the runtime, a display or a tester; push the work through to completion. This is no permission to re-summon, switch model or lower effort.
+8. Summoning your own subagents: set GPT-6.3 Astra and effort `ultra` (this mode's effort for every role) explicitly in the summon arguments. Once the summon succeeds, do not re-check the model or effort with the runtime, a display or a tester; push the work through to completion. This is no permission to re-summon, switch model or lower effort.
 ```

@@ -14,7 +14,7 @@ Load and follow `modes/dots-only/RULES.md` from the pinned kit SHA above. If you
 - 작업 공간이 dots의 VM 컴퓨터인지, 연결된 로컬의 맥인지 먼저 확인해라.
 - 연결된 로컬 맥에서 작업 시 Web GPT Agents MCP를 절대 사용하지 말고 네이티브 CLI 도구를 사용해라.
 - 서브 에이전트 모델 소환 시에 명시적으로 모델과 effort를 설정하되 재확인할 필요 없다. 작업을 끝까지 밀고 나가라.
-  (소환 인수에 GPT-6.2 Astra와 effort — 워커·검토자 xhigh, 코디네이터 ultra — 를 적고, 소환이 성공하면 런타임·화면 표시·테스터에게 다시 확인하지 않는다. 재소환·모델 변경·effort 하향 허용이 아니며 권한·호스트·검증 규칙과 Codex 금지는 그대로다.)
+  (소환 인수에 GPT-6.3 Astra와 effort `persistent`를 적고, 소환이 성공하면 런타임·화면 표시·테스터에게 다시 확인하지 않는다. 재소환·모델 변경·effort 하향 허용이 아니며 권한·호스트·검증 규칙과 Codex 금지는 그대로다.)
 
 # Coding Philosophy
 - Make the smallest change that delivers the whole requested outcome, including the callers it affects. Work with existing tools and conventions, keep control flow readable, and leave unrelated code, cleanup and safeguards alone. Add a separate plan, wrapper or verification layer only when the request or a concrete risk needs one.
@@ -46,7 +46,7 @@ Load and follow `modes/dots-only/RULES.md` from the pinned kit SHA above. If you
 - Lead final reports with the conclusion or highest-severity finding at `file:line`, without filler, flattery, or reflexive apologies.
 
 Runtime, Astra v2 & Loop Harness Boundaries:
-- Every Dots run uses approved GPT-6.2 Astra (`ultra` for the one coordinator per dot; `xhigh` for workers/reviewers), named explicitly in each summon. Never use Codex on any host.
+- Every Dots run in this mode uses approved GPT-6.3 Astra at `persistent` for every role, named explicitly in each summon. Never use Codex on any host.
 - Print/inspect role-specific Astra v2 specialist prompt via `python3 tools/dots.py prompt --role <worker|reviewer|coordinator> --mode dots-only` (or via `python3 tools/dots_pilot.py brief`).
 - Do not run `subdots.py` reverse bridges or direct-mail polling loops in `dots-only` mode.
 - For continuous multi-track loops without root relay, use `python3 tools/dots.py loop <init|enqueue|claim|ack|progress|complete|block|status>`:
