@@ -2,7 +2,7 @@
 
 [English](docs/i18n/README.en.md) | [日本語](docs/i18n/README.ja.md) | [한국어](docs/i18n/README.ko.md) | [简体中文](docs/i18n/README.zh-CN.md)
 
-Dotomation is a Python toolkit for coordinating Dots agents through direct mail, progress records, role prompts, checkpointed work loops, and an optional reverse MCP bridge. Choose `dots-only` or `sub-dots` using the mode guides below.
+Dotomation (닷동화, also called 닷쫀쿠) is a Python toolkit for coordinating Dots agents through direct mail, progress records, role prompts, checkpointed work loops, and an optional reverse MCP bridge. Choose `dots-only` or `sub-dots` using the mode guides below.
 
 Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하나를 선택해 세팅하고, `dbc-hbin/omp-superkit@93982d9f`의 **SUPER/Superstack 워크플로우**와 **역할별 GPT-6.3 Astra v2 서브에이전트 프롬프트**를 **코드·훅·커넥터 지침·VM 워치독 수준으로 강제**하는 키트다. `python3 tools/dots.py init`을 실행하거나 아래 모드 문서를 보고 **1번(`dots-only`)** 과 **2번(`sub-dots`)** 중 하나를 고른다.
 
@@ -92,3 +92,11 @@ python3 tools/subdots.py install-host-hooks --target antigravity --mode dots-onl
 `dots.py`는 스스로 업데이트하지 않습니다. 릴리스는 GitHub에 게시될 뿐이고, 어느 컴퓨터에도 저절로 설치되지 않습니다. 따로 복사해 둔 `dots.py`를 새 릴리스로 바꾸려면 그 컴퓨터에서 `dots.py update`를 실행하세요(`--check`는 확인만 합니다). 릴리스의 `SHA256SUMS`로 SHA-256을 확인한 뒤 적용하고 `dots.py.bak-<이전 버전>`을 남깁니다. 저장소를 복제해 쓰는 경우에는 `git pull`을 사용합니다.
 
 1.7.0까지의 `dots.py`는 명령이 끝난 뒤 새 릴리스를 스스로 확인해 설치했습니다. 1.7.1부터의 릴리스에는 그 버전들이 찾는 `dots.py.sha256`이 없어서, 그런 사본은 새 릴리스를 스스로도 `update`로도 설치하지 못합니다. 릴리스 페이지에서 `dots.py`를 받아 한 번 직접 바꿔 주세요.
+
+## 프로젝트 이름과 관련 저장소
+
+**닷동화**와 **닷쫀쿠**는 Dotomation의 한국어 이름입니다. 저장소와 명령·설정에서 사용하는 프로젝트 이름은 `dotomation`입니다.
+
+- [Duetomation · Duet2api(듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 연결 프로젝트입니다.
+- [Musemation · Muse2api(뮺동화)](https://github.com/remorser58/Musemation): Meta Muse 연결 프로젝트입니다.
+- [Gemination(제미네이션)](https://github.com/remorser58/gemination): Gemini Web과 로컬 MCP 클라이언트를 작업 폴더에 연결합니다.
