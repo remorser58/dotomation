@@ -126,7 +126,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 VERSION = "1.7.1"
 ASTRA_PROFILE_VERSION = "astra-v2"
@@ -1006,20 +1006,19 @@ def dot_rules_lines(results: List[Dict[str, Any]]) -> List[str]:
     return lines
 
 
-def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None,
-                            linked_only: bool = False) -> None:
-    """After init or an update: sync the configured dots (only those with a chat link when `linked_only`). A
-    freshly installed dots.py syncs in a child process, because this process still holds the old rule text. This
-    process holds the dots.json lock for the child's whole run, hands it down, and decides under it which dots the
-    owner keeps out: the child, even an older dots.py that knows neither, is never asked about them, and no
-    `init --dot-rules` changes the setting until the child is done."""
+def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.Path] = None) -> None:
+    """After init or an update: sync the configured dots. A freshly installed dots.py syncs in a child process,
+    because this process still holds the old rule text. This process holds the dots.json lock for the child's
+    whole run, hands it down, and decides under it which dots the owner keeps out: the child, even an older
+    dots.py that knows neither, is never asked about them, and no `init --dot-rules` changes the setting until
+    the child is done."""
     path = os.path.join(base, "dots.json")
 
-    def linked(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def known(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         return [x for x in configured(cfg, "dots")
-                if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"]) and (x.get("url") or not linked_only)]
+                if isinstance(x.get("id"), str) and TOKEN.fullmatch(x["id"])]
 
-    dots = linked(load_json(path) or {})
+    dots = known(load_json(path) or {})
     if not dots:
         return
     if updated_script is None:
@@ -1034,7 +1033,7 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
             print(f"DOT_RULES sync after update failed ({_clean_oneline(str(exc))[:160]}); {rerun}", file=stream, flush=True)
             return
         cfg = load_json(path) or {}
-        dots = linked(cfg)
+        dots = known(cfg)
         off = [x for x in dots if dot_rules_off(cfg, x)]
         block = dot_rules_block()
         for line in dot_rules_lines([{"dot": x["id"], "pin": block["pin"], "sha": block["sha256"], "state": "off"}
@@ -1049,8 +1048,7 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
         try:
             p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                stdin=subprocess.DEVNULL, timeout=1800, pass_fds=(lock_fd,),
-                               env=dict(os.environ, DOTS_OPS_BASE=base, DOTS_AUTO_UPDATE="0",
-                                        **{DOTS_RULES_LOCK_FD: str(lock_fd)}))
+                               env=dict(os.environ, DOTS_OPS_BASE=base, **{DOTS_RULES_LOCK_FD: str(lock_fd)}))
             lines = p.stdout.splitlines()
             if p.returncode not in (0, 1) or not lines:
                 # A traceback also exits 1 but prints no DOT_RULES line; its last line names the error.
@@ -1219,6 +1217,10 @@ def compile_wgpt_connector_instructions(role: Optional[str] = None, mode: str = 
     }
 VERSION_LINE = re.compile(rb'^VERSION = "([0-9]+(?:\.[0-9]+)+)"\r?$', re.MULTILINE)
 UPDATE_API = "https://api.github.com/repos/remorser58/dotomation/releases/latest"
+# One checksum file covers every tool of a release. Releases up to 1.7.0 carried dots.py.sha256 instead: a dots.py
+# of those releases looked for a newer release after its commands and installed it by that file. It finds no such
+# file in a release made since, so a release reaches a computer only when someone runs `update` there.
+UPDATE_SUMS = "SHA256SUMS"
 UPDATE_LIMIT = 2 * 1024 * 1024
 MAX_JSONL_BYTES = 16 * 1024 * 1024
 MAX_JSON_BYTES = 1024 * 1024
@@ -5861,9 +5863,9 @@ class UpdateSource(urllib.request.HTTPRedirectHandler):
             for asset in assets:
                 if isinstance(asset, dict):
                     name, url = asset.get("name"), asset.get("browser_download_url")
-                    if name in ("dots.py", "dots.py.sha256") and isinstance(url, str):
+                    if name in ("dots.py", UPDATE_SUMS) and isinstance(url, str):
                         urls[name] = url
-        return UpdateRelease(version, newer, urls.get("dots.py"), urls.get("dots.py.sha256"))
+        return UpdateRelease(version, newer, urls.get("dots.py"), urls.get(UPDATE_SUMS))
 
 
 def update_writable(path: pathlib.Path) -> bool:
@@ -5917,28 +5919,18 @@ def update_read(path: pathlib.Path) -> bytes:
     return data
 
 
-def update_json_field(path: pathlib.Path, key: str) -> Union[bool, int, float, None]:
-    """Read an optional update flag or timestamp without printing config warnings."""
-    try:
-        doc = json.loads(update_read(path))
-    except (FileNotFoundError, ValueError, RecursionError, UpdateError, OSError):
-        return None
-    value = doc.get(key) if isinstance(doc, dict) else None
-    return value if isinstance(value, (bool, int, float)) else None
-
-
 def apply_update(source: UpdateSource, release: UpdateRelease, script: pathlib.Path) -> bool:
     """Validate before making any changes; return False if another process replaced us first."""
     if not update_writable(script):
         raise UpdateError("not-writable")
     if not release.script_url or not release.checksum_url:
         raise UpdateError("missing-assets")
-    checksum = source.fetch(release.checksum_url).rstrip(b"\r\n")
-    match = re.fullmatch(rb"([0-9a-fA-F]{64}) [ *]dots\.py", checksum)
-    if not match:
+    # sha256sum output, one line per tool. Exactly one of them names dots.py.
+    listed = re.findall(rb"^([0-9a-fA-F]{64}) [ *]dots\.py\r?$", source.fetch(release.checksum_url), re.MULTILINE)
+    if len(listed) != 1:
         raise UpdateError("invalid-checksum")
     data = source.fetch(release.script_url)
-    if hashlib.sha256(data).hexdigest().encode("ascii") != match[1].lower():
+    if hashlib.sha256(data).hexdigest().encode("ascii") != listed[0].lower():
         raise UpdateError("checksum-mismatch")
     if VERSION_LINE.findall(data) != [release.version.encode("ascii")]:
         raise UpdateError("version-mismatch")
@@ -5967,35 +5959,8 @@ def apply_update(source: UpdateSource, release: UpdateRelease, script: pathlib.P
     return True
 
 
-def auto_update(base: pathlib.Path) -> None:
-    if os.environ.get("DOTS_AUTO_UPDATE") == "0" or not base.is_dir():
-        return
-    script = pathlib.Path(os.path.realpath(__file__))
-    if not update_writable(script) or update_json_field(base / "dots.json", "auto_update") is False:
-        return
-    stamp = base / ".update-check.json"
-    with update_lock(base):
-        t = time.time()
-        previous = update_json_field(stamp, "t")
-        if isinstance(previous, (int, float)) and not isinstance(previous, bool) and 0 <= t - previous < 86400:
-            return
-        # Reserve the day's check before dialing, including failures and interrupted checks.
-        update_write(stamp, json.dumps({"t": t, "latest": "unknown"}).encode("ascii"), 0o644)
-        source = UpdateSource()
-        release = source.latest()
-        if release is None:
-            return
-        update_write(stamp, json.dumps({"t": t, "latest": release.version}).encode("ascii"), 0o644)
-    if release.newer:
-        if update_in_checkout(script):
-            print(f"dots: {release.version} is available; run git pull", file=sys.stderr)
-        else:
-            if apply_update(source, release, script):
-                dot_rules_after_install(str(base), sys.stderr, script, linked_only=True)
-
-
 def update_command(a) -> int:
-    """Run the explicit update and report its outcome without the automatic check's gates."""
+    """Look for the latest release and, unless --check, install it. Nothing else in this file asks for one."""
     latest, action, code = "unknown", "none", 0
     try:
         source = UpdateSource()
@@ -6300,7 +6265,7 @@ def main(argv):
     dd.add_argument("--check", action="store_true",
                     help="only open the chat and say whether the doorbell can go in; paste nothing")
     dd.add_argument("--json", action="store_true")
-    u = sub.add_parser("update", help="check for or install the latest release now")
+    u = sub.add_parser("update", help="check for or install the latest release; no other command does")
     u.add_argument("--check", action="store_true", help="report availability without installing")
     a = p.parse_args(argv)
     announce_rules(a)
@@ -6308,12 +6273,6 @@ def main(argv):
             "reply": reply, "wait": wait, "init": init, "watch": watch, "loop": loop_command,
             "prompt": prompt_command, "update": update_command, "dot-rules": dot_rules_command,
             "dot-usage": dot_usage_command, "dot-doorbell": dot_doorbell_command}[a.cmd](a)
-    if a.cmd not in ("watch", "update", "prompt", "dot-rules", "dot-usage", "dot-doorbell"):
-        try:
-            auto_update(pathlib.Path(a.base if a.cmd == "init" else BASE))
-        except (Exception, KeyboardInterrupt):
-            # A post-command check must never change that command's status or diagnostics.
-            pass
     sys.exit(code or 0)
 
 if __name__ == "__main__":

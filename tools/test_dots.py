@@ -44,7 +44,7 @@ FIRST = ("--role", "구현", "--model", "requested gpt-6.3-astra persistent; run
 
 
 def run(args, base, stdin=None, timeout=20, env=None):
-    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
     if env:
         merged.update(env)
     return subprocess.run([sys.executable, SCRIPT] + list(args), input=stdin, env=merged,
@@ -56,7 +56,7 @@ def spawn(args, base, body=None, env=None):
     then forgotten: since Python 3.12 `communicate` flushes stdin, so a closed pipe left on the object
     makes it raise ValueError instead of returning the output. Every stdin-writing case goes through
     here so there is one place that knows this."""
-    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
     if env:
         merged.update(env)
     p = subprocess.Popen([sys.executable, SCRIPT] + list(args), env=merged, stdin=subprocess.PIPE,
@@ -2329,7 +2329,7 @@ class InitTests(Base):
     def test_init_prints_the_export_line_for_a_base_that_is_not_the_default(self):
         home = tempfile.mkdtemp(dir=self._tmp.name)
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
-        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1")
         elsewhere = os.path.join(home, "shared")
         res = subprocess.run([sys.executable, SCRIPT, "init", "--yes", "--base", elsewhere, "--dot", "DOT-A"],
                              env=env, capture_output=True, text=True, timeout=20)
@@ -2343,7 +2343,7 @@ class InitTests(Base):
     def test_init_and_board_resolve_the_same_base(self):
         home = tempfile.mkdtemp(dir=self._tmp.name)
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
-        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1")
         res = subprocess.run([sys.executable, SCRIPT, "init", "--yes", "--dot", "DOT-A"], env=env,
                              capture_output=True, text=True, timeout=20)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -2398,7 +2398,7 @@ class InitTests(Base):
             [sys.executable, d.__file__, "tick", "DOT-A", "a2", "start", "--task", "T1", "--project", "proj", "--host", "local",
              "--role", "구현", "--model", "requested gpt-6.3-astra persistent; runtime does not display effective",
              "--note", "n", "--evidence", "e", "--goal", "g", "--doing", "d", "--next", "n"],
-            env=dict(os.environ, DOTS_OPS_BASE=sub_base, DOTS_MODE="dots-only", DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1"),
+            env=dict(os.environ, DOTS_OPS_BASE=sub_base, DOTS_MODE="dots-only", PYTHONDONTWRITEBYTECODE="1"),
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(t_owner.returncode, 0, t_owner.stderr)
@@ -2441,8 +2441,7 @@ class InitTests(Base):
         base1 = os.path.join(self.base, "tty1")
         answers1 = iter([base1, "1", "DOT-1", ""])
         buf1 = io.StringIO()
-        with mock.patch.dict(os.environ, {"DOTS_AUTO_UPDATE": "0"}), \
-             mock.patch("sys.stdin.isatty", return_value=True), \
+        with mock.patch("sys.stdin.isatty", return_value=True), \
              mock.patch("builtins.input", side_effect=lambda _p="": next(answers1)), \
              contextlib.redirect_stdout(buf1):
             with self.assertRaises(SystemExit) as cm1:
@@ -2454,8 +2453,7 @@ class InitTests(Base):
         base2 = os.path.join(self.base, "tty2")
         answers2 = iter([base2, "2", "DOT-2", "proj=proj-main", "", "", "", ""])
         buf2 = io.StringIO()
-        with mock.patch.dict(os.environ, {"DOTS_AUTO_UPDATE": "0"}), \
-             mock.patch("sys.stdin.isatty", return_value=True), \
+        with mock.patch("sys.stdin.isatty", return_value=True), \
              mock.patch("builtins.input", side_effect=lambda _p="": next(answers2)), \
              contextlib.redirect_stdout(buf2):
             with self.assertRaises(SystemExit) as cm2:
@@ -2510,17 +2508,18 @@ class ScriptHijackTests(unittest.TestCase):
                 fh.write("print('HIJACKED')\nraise SystemExit(9)\n")
             base = os.path.join(tmp, "shared")
             os.makedirs(os.path.join(base, "live", "DOT-A"))
-            env = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+            env = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
             res = subprocess.run([sys.executable, tool, "board"], env=env, capture_output=True,
                                  text=True, timeout=20)
             self.assertNotEqual(res.returncode, 9, res.stdout + res.stderr)
             self.assertNotIn("HIJACKED", res.stdout + res.stderr)
 
 
-class AutoUpdateTests(unittest.TestCase):
+class UpdateTests(unittest.TestCase):
+    """`dots.py update` against a loopback stand-in for the release API. No other command asks for a release."""
     NEW = "99.10.0"
     API = "/latest"
-    ASSETS = ["/dots.py.sha256", "/dots.py"]
+    ASSETS = ["/SHA256SUMS", "/dots.py"]
 
     def setUp(self):
         tmp_dir = tempfile.TemporaryDirectory(dir="/tmp")
@@ -2536,21 +2535,15 @@ class AutoUpdateTests(unittest.TestCase):
         self.script.write_bytes(self.original)
         self.script.chmod(0o751)
         self.backup = self.script.with_name(f"dots.py.bak-{d.VERSION}")
-        self.stamp = self.base / ".update-check.json"
         self.replacement = self.original.replace(f'VERSION = "{d.VERSION}"'.encode(),
                                                 f'VERSION = "{self.NEW}"'.encode(), 1)
         self.requests = []
         self.responses = {}
-        self.delivered = []
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 fixture.requests.append((self.path, self.headers.get("User-Agent")))
-                if self.path == fixture.API:
-                    box = fixture.base / "proj" / "mail" / "agent-1"
-                    marker = box / ".agent-read"
-                    fixture.delivered.append(marker.read_text().strip() if marker.exists() else None)
                 response = fixture.responses.get(self.path)
                 if response is None:
                     return  # Abrupt close, no HTTP response.
@@ -2574,20 +2567,26 @@ class AutoUpdateTests(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
 
-    def publish(self, tag, *, data=None, checksum=None, prerelease=False, script_url=None):
+    def publish(self, tag, *, data=None, checksum=None, prerelease=False, script_url=None, sums=None,
+                sums_name="SHA256SUMS"):
         body = self.replacement if data is None else data
         digest = hashlib.sha256(body).hexdigest() if checksum is None else checksum
+        # sha256sum prints one line per tool. The line of dots.py is not the first.
+        listing = f"{'1' * 64}  subdots.py\n{digest}  dots.py\n" if sums is None else sums
         self.responses[self.API] = (200, json.dumps({
             "tag_name": tag, "prerelease": prerelease,
             "assets": [{"name": "dots.py", "browser_download_url": script_url or self.url + "/dots.py"},
-                       {"name": "dots.py.sha256", "browser_download_url": self.url + "/dots.py.sha256"}],
+                       {"name": sums_name, "browser_download_url": f"{self.url}/{sums_name}"}],
         }).encode(), {})
         self.responses["/dots.py"] = (200, body, {})
-        self.responses["/dots.py.sha256"] = (200, f"{digest}  dots.py\n".encode(), {})
+        self.responses["/" + sums_name] = (200, listing.encode(), {})
 
-    def cli(self, *args, auto="1", stdin="", base=None, script=None):
+    def cli(self, *args, stdin="", base=None, script=None):
         env = dict(os.environ, DOTS_OPS_BASE=str(base or self.base), DOTS_UPDATE_URL=self.url + self.API,
-                   DOTS_AUTO_UPDATE=auto, no_proxy="127.0.0.1,localhost", PYTHONDONTWRITEBYTECODE="1")
+                   no_proxy="127.0.0.1,localhost", PYTHONDONTWRITEBYTECODE="1")
+        # Releases up to 1.7.0 checked after each command unless this said no. Whoever runs the tests may still
+        # set it for such a copy; it must not be what keeps these commands from asking.
+        env.pop("DOTS_AUTO_UPDATE", None)
         return subprocess.run([sys.executable, str(script or self.script), *(args or ("inbox",))],
                               input=stdin, capture_output=True, text=True, env=env, timeout=12)
 
@@ -2598,12 +2597,27 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.script.read_bytes(), self.original)
         self.assertFalse(self.backup.exists())
 
-    def test_automatic_update_replaces_real_file_with_same_mode_and_preserves_output(self):
+    def test_only_update_asks_for_a_release(self):
+        self.assertEqual(self.cli().stdout, "MAIL none (no unread replies)\n")
+        watched = self.cli("watch", "--expect-sha256", hashlib.sha256(self.original).hexdigest())
+        self.assertEqual(watched.returncode, 0, watched.stderr)
+        self.assertNotIn("WATCH_TOOL_CHANGED", watched.stdout)
+        sent = self.cli("send", "proj", "agent-1", "task", "test", stdin="do this")
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        waited = self.cli("wait", "DOT-A", "agent-1", "--timeout", "1")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual(self.cli("wait", "DOT-A", "agent-1", "--timeout", "1").returncode, 3)
+        # A newer release is out the whole time. Nothing asked for it, and no file keeps the day of a check.
+        self.assert_requests()
+        self.assert_original()
+        self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith(".update")), [])
+
+    def test_update_replaces_the_real_file_with_the_same_mode(self):
         link = self.script.parent / "dots-link"
         link.symlink_to(self.script)
-        baseline = self.cli(auto="0", script=link)
-        updated = self.cli(script=link)
-        self.assertEqual((updated.returncode, updated.stdout), (0, baseline.stdout))
+        updated = self.cli("update", script=link)
+        self.assertEqual((updated.returncode, updated.stdout),
+                         (0, f"UPDATE current={d.VERSION} latest={self.NEW} action=updated\n"))
         self.assertEqual(updated.stderr, f"dots: updated {d.VERSION} -> {self.NEW} (backup {self.backup.name})\n")
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assertTrue(link.is_symlink())
@@ -2611,108 +2625,50 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.backup.read_bytes(), self.original)
         self.assert_requests(self.API, *self.ASSETS)
 
-    def test_automatic_checksum_mismatch_is_silent_and_leaves_original(self):
-        self.publish(f"v{self.NEW}", checksum="0" * 64)
-        result = self.cli()
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "MAIL none (no unread replies)\n", ""))
-        self.assert_original()
-        self.assert_requests(self.API, *self.ASSETS)
-
     def test_older_equal_and_unstable_releases_never_download_assets(self):
-        for tag, prerelease in [("v0.99.99", False), (f"v{d.VERSION}", False),
-                                (f"v{d.VERSION}.0", False), (f"v{self.NEW}", True),
-                                (f"v{self.NEW}-rc.1", False), ("vnot-a-version", False)]:
+        for tag, prerelease, latest in [("v0.99.99", False, "0.99.99"), (f"v{d.VERSION}", False, d.VERSION),
+                                        (f"v{d.VERSION}.0", False, d.VERSION + ".0"), (f"v{self.NEW}", True, "unknown"),
+                                        (f"v{self.NEW}-rc.1", False, "unknown"), ("vnot-a-version", False, "unknown")]:
             with self.subTest(tag=tag, prerelease=prerelease):
-                self.stamp.unlink(missing_ok=True)
                 self.requests.clear()
                 self.publish(tag, prerelease=prerelease)
-                result = self.cli()
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                result = self.cli("update")
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (0, f"UPDATE current={d.VERSION} latest={latest} action=none\n", ""))
                 self.assert_original()
                 self.assert_requests(self.API)
 
-    def test_automatic_opt_outs_never_contact_server(self):
-        self.assertEqual(self.cli(auto="0").returncode, 0)
-        self.assert_requests()
-        (self.base / "dots.json").write_text('{"auto_update": false}', encoding="utf-8")
-        self.assertEqual(self.cli().returncode, 0)
-        self.assert_requests()
-        self.assert_original()
-        self.assertFalse(self.stamp.exists())
-
-    def test_missing_base_and_read_only_tool_skip_automatic_requests(self):
-        self.assertEqual(self.cli(base=self.base / "missing").returncode, 0)
+    def test_update_leaves_a_read_only_tool_alone(self):
         self.script.chmod(0o551)
-        self.assertEqual(self.cli().returncode, 0)
-        self.script.chmod(0o751)
-        self.script.parent.chmod(0o555)
-        self.addCleanup(self.script.parent.chmod, 0o755)
-        self.assertEqual(self.cli().returncode, 0)
-        self.assert_requests()
-
-    def test_daily_stamp_throttles_success_and_allows_stale_stamp(self):
-        self.publish(f"v{d.VERSION}")
-        self.assertEqual(self.cli().returncode, 0)
-        self.assertEqual(json.loads(self.stamp.read_bytes())["latest"], d.VERSION)
-        self.assertEqual(self.cli().returncode, 0)
-        self.assert_requests(self.API)
-        self.stamp.write_text('{"t": 0, "latest": "unknown"}', encoding="utf-8")
-        self.assertEqual(self.cli().returncode, 0)
-        self.assert_requests(self.API, self.API)
-
-    def test_network_failure_keeps_wait_timeout_and_throttles_next_command(self):
-        self.responses.pop(self.API)
-        result = self.cli("wait", "DOT-A", "agent-1", "--timeout", "1")
-        self.assertEqual((result.returncode, result.stderr), (3, ""))
-        self.assertTrue(result.stdout.endswith("WAIT timeout dot=DOT-A agent=agent-1 after=1s unread=0\n"))
-        self.assertEqual(json.loads(self.stamp.read_bytes())["latest"], "unknown")
-        self.assertEqual(self.cli().stdout, "MAIL none (no unread replies)\n")
+        result = self.cli("update")
+        self.assertEqual((result.returncode, result.stdout),
+                         (1, f"UPDATE current={d.VERSION} latest={self.NEW} action=failed reason=not-writable\n"))
         self.assert_original()
         self.assert_requests(self.API)
 
-    def test_wait_records_delivery_before_checking_release(self):
-        sent = self.cli("send", "proj", "agent-1", "task", "test", auto="0", stdin="do this")
-        self.assertEqual(sent.returncode, 0, sent.stderr)
-        mid = sent.stdout.splitlines()[0]
-        waited = self.cli("wait", "DOT-A", "agent-1", "--timeout", "1")
-        self.assertEqual(waited.returncode, 0, waited.stderr)
-        self.assertIn(mid, waited.stdout)
-        self.assertEqual(self.delivered, [mid])
-
-    def test_watch_never_checks_even_for_pinned_writable_copy(self):
-        result = self.cli("watch", "--expect-sha256", hashlib.sha256(self.original).hexdigest())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("WATCH_TOOL_CHANGED", result.stdout)
-        self.assert_original()
-        self.assert_requests()
-
-    def test_kit_checkout_notifies_once_without_replacing_tool(self):
+    def test_a_kit_checkout_is_told_to_pull_and_is_not_replaced(self):
         repo = self.script.parent.parent.parent / "kit"
         (repo / "tools").mkdir(parents=True)
         (repo / ".git").write_text("gitdir: ../git/worktrees/test\n", encoding="utf-8")
         script = repo / "tools" / "dots.py"
         script.write_bytes(self.original)
-        result = self.cli(script=script)
-        self.assertEqual((result.returncode, result.stderr), (0, f"dots: {self.NEW} is available; run git pull\n"))
-        self.assertEqual(self.cli(script=script).stderr, "")
+        for args in (("update", "--check"), ("update",)):
+            result = self.cli(*args, script=script)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, f"UPDATE current={d.VERSION} latest={self.NEW} action=git-pull\n", ""))
         self.assertEqual(script.read_bytes(), self.original)
         self.assertEqual(list((repo / "tools").iterdir()), [script])
-        self.assert_requests(self.API)
-        checked = self.cli("update", "--check", script=script)
-        self.assertEqual(checked.stdout, f"UPDATE current={d.VERSION} latest={self.NEW} action=git-pull\n")
         self.assert_requests(self.API, self.API)
 
     def test_copy_inside_unrelated_git_tree_still_updates(self):
         (self.script.parent.parent / ".git").mkdir()
-        result = self.cli()
+        result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assertEqual(self.backup.read_bytes(), self.original)
 
-    def test_check_ignores_opt_outs_and_daily_stamp_but_never_downloads_assets(self):
-        self.stamp.write_text(json.dumps({"t": time.time(), "latest": "unknown"}), encoding="utf-8")
-        (self.base / "dots.json").write_text('{"auto_update": false}', encoding="utf-8")
-        checked = self.cli("update", "--check", auto="0")
+    def test_check_reports_a_newer_release_without_downloading_it(self):
+        checked = self.cli("update", "--check")
         self.assertEqual((checked.returncode, checked.stderr), (0, ""))
         self.assertEqual(checked.stdout, f"UPDATE current={d.VERSION} latest={self.NEW} action=available\n")
         self.assert_original()
@@ -2731,7 +2687,7 @@ class AutoUpdateTests(unittest.TestCase):
 
     def test_explicit_install_keeps_existing_backup(self):
         self.backup.write_bytes(b"the earlier backup")
-        result = self.cli("update", auto="0", base=self.base / "missing")
+        result = self.cli("update", base=self.base / "missing")
         self.assertEqual((result.returncode, result.stdout),
                          (0, f"UPDATE current={d.VERSION} latest={self.NEW} action=updated\n"))
         self.assertEqual(self.backup.read_bytes(), b"the earlier backup")
@@ -2742,32 +2698,30 @@ class AutoUpdateTests(unittest.TestCase):
         env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": ""}})
         (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
         with mock.patch.dict(os.environ, env):
-            result = self.cli("update", auto="0")
+            result = self.cli("update")
         out = result.stdout.splitlines()
         self.assertEqual(out[0], f"UPDATE current={d.VERSION} latest={self.NEW} action=updated", result.stdout)
         self.assertTrue(out[1].startswith("DOT_RULES DOT-A added "), result.stdout + result.stderr)
         self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], d.dot_rules_block()["text"] + "\n")
 
-    def test_an_automatic_update_syncs_linked_dots_on_stderr_and_keeps_stdout(self):
-        env = fake_aside(str(self.base.parent), {PROFILE_A: {"connected": True, "dot": DOT_UUID, "text": "mine\n"}})
-        (self.base / "dots.json").write_text(json.dumps({"v": 1, "dots": [{"id": "DOT-A", "url": DOT_LINK}]}))
-        with mock.patch.dict(os.environ, env):
-            baseline = self.cli(auto="0")
-            updated = self.cli()
-        self.assertEqual((updated.returncode, updated.stdout), (0, baseline.stdout))
-        err = updated.stderr.splitlines()
-        self.assertEqual(err[0], f"dots: updated {d.VERSION} -> {self.NEW} (backup {self.backup.name})")
-        self.assertTrue(err[1].startswith("DOT_RULES DOT-A added "), updated.stderr)
-        self.assertEqual(aside_state(env)["profiles"][PROFILE_A]["text"], "mine\n\n" + d.dot_rules_block()["text"] + "\n")
-
     def test_explicit_update_reports_asset_rejections_and_does_not_replace(self):
         fake_version = f'"""\nVERSION = "{self.NEW}"\n"""\n'.encode()
-        for data, reason in [(self.original, "version-mismatch"),
-                             (fake_version, "version-mismatch"),
-                             (self.replacement + b"\nif\n", "SyntaxError"),
-                             (b" " * (2 * 1024 * 1024 + 1), "download-too-large")]:
-            with self.subTest(reason=reason):
-                self.publish(f"v{self.NEW}", data=data)
+        good = hashlib.sha256(self.replacement).hexdigest()
+        for published, reason in [
+                (dict(data=self.original), "version-mismatch"),
+                (dict(data=fake_version), "version-mismatch"),
+                (dict(data=self.replacement + b"\nif\n"), "SyntaxError"),
+                (dict(data=b" " * (2 * 1024 * 1024 + 1)), "download-too-large"),
+                (dict(checksum="0" * 64), "checksum-mismatch"),
+                # The checksum file names other tools only, names dots.py twice, or holds a path or no name.
+                (dict(sums=f"{good}  subdots.py\n"), "invalid-checksum"),
+                (dict(sums=f"{good}  dots.py\n{good}  dots.py\n"), "invalid-checksum"),
+                (dict(sums=f"{good}  tools/dots.py\n"), "invalid-checksum"),
+                (dict(sums=f"{good}\n"), "invalid-checksum"),
+                # A release laid out as 1.7.0 and earlier were: the checksum of dots.py in a file of its own.
+                (dict(sums=f"{good}  dots.py\n", sums_name="dots.py.sha256"), "missing-assets")]:
+            with self.subTest(reason=reason, published=sorted(published)):
+                self.publish(f"v{self.NEW}", **published)
                 result = self.cli("update")
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (1, f"UPDATE current={d.VERSION} latest={self.NEW} action=failed reason={reason}\n", ""))
@@ -2795,6 +2749,17 @@ class AutoUpdateTests(unittest.TestCase):
                          (0, f"UPDATE current={d.VERSION} latest={self.NEW} action=updated\n"))
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assert_requests(self.API, *self.ASSETS, "/asset")
+
+    def test_a_release_carries_the_tools_and_one_checksum_file(self):
+        workflow = pathlib.Path(SCRIPT).parent.parent / ".github" / "workflows" / "release.yml"
+        if not workflow.is_file():
+            self.skipTest("needs the repository's release workflow")
+        uploads = [line.split() for line in workflow.read_text(encoding="utf-8").splitlines()
+                   if line.strip().startswith("gh release upload ")]
+        self.assertEqual(len(uploads), 1)
+        # A dots.py from before 1.7.1 installs any release that also carries dots.py.sha256.
+        self.assertEqual(sorted(pathlib.PurePosixPath(word).name for word in uploads[0] if word.startswith("tools/")),
+                         sorted(["dots.py", "subdots.py", "dots_pilot.py", "dots_monitor.py", d.UPDATE_SUMS]))
 
 
 class HardeningRegressionTests(Base):
@@ -4316,7 +4281,7 @@ def race_init_off(launch, base, env):
                 conn.recv(16)
                 init = subprocess.Popen(
                     [sys.executable, SCRIPT, "init", "--yes", "--base", base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
-                    env=dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0", **env),
+                    env=dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", **env),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
                 def pump():
@@ -4506,7 +4471,7 @@ class DotRulesTests(unittest.TestCase):
                                         {"id": "DOT-B", "url": f"https://chatgpt.com/dots/{DOT_UUID}"},
                                         {"id": "DOT-C", "url": f"https://chatgpt.com/dots/{OTHER_UUID}"}]}, fh)
         out = io.StringIO()
-        d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True)
+        d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child))
         self.assertEqual(read(log).splitlines(), ["dot-rules --dot DOT-C"])
         states = {ln.split()[1]: ln.split()[2].rstrip(":") for ln in out.getvalue().splitlines()}
         self.assertEqual(states, {"DOT-A": "off", "DOT-B": "off", "DOT-C": "unchanged"})
@@ -4519,7 +4484,7 @@ class DotRulesTests(unittest.TestCase):
         self.config(url=DOT_LINK)
         out = io.StringIO()
         waited, at_write, rc, err = race_init_off(
-            lambda: d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child), linked_only=True),
+            lambda: d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(child)),
             self.base, {"DOTS_DOT_RULES_DIR": os.path.join(self.tmp, "init-backups")})
         self.assertEqual((waited, at_write, rc), (True, "on", 0), err)
         self.assertEqual(out.getvalue(), "DOT_RULES DOT-A unchanged pin=p sha=s\n")
@@ -4550,7 +4515,7 @@ class DotRulesTests(unittest.TestCase):
         self.config(url=DOT_LINK)
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.env):
-            d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(SCRIPT), linked_only=True)
+            d.dot_rules_after_install(self.base, out, updated_script=pathlib.Path(SCRIPT))
         self.assertTrue(out.getvalue().startswith("DOT_RULES DOT-A added "), out.getvalue())
         self.assertEqual(self.text(), self.block + "\n")
 
@@ -4571,7 +4536,7 @@ class DotRulesTests(unittest.TestCase):
             return answers[len(asked) - 1]
 
         out = io.StringIO()
-        with mock.patch.dict(os.environ, dict(self.env, DOTS_AUTO_UPDATE="0")), \
+        with mock.patch.dict(os.environ, self.env), \
                 mock.patch("sys.stdin.isatty", return_value=True), \
                 mock.patch("builtins.input", side_effect=answer), redirect_stdout(out):
             with self.assertRaises(SystemExit) as done:

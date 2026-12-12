@@ -42,7 +42,6 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
     env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
     env["SUBDOTS_STATE_DIR"] = state_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["DOTS_AUTO_UPDATE"] = "0"
     # A hub's usage check runs `dots.py dot-usage` by default; no test may reach a real Aside browser.
     env["DOTS_ASIDE"] = ""
     if env_extra:
@@ -728,7 +727,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
             os.chmod(wrapper, 0o755)
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
         env.update({"PATH": shim + os.pathsep + env.get("PATH", ""), "SUBDOTS_STATE_DIR": self.state_dir,
-                    "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0"})
+                    "PYTHONDONTWRITEBYTECODE": "1"})
         return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=HUB_START_CLI_TIMEOUT, env=env)
 
     def test_held_hub_line_names_a_start_command_that_restores_its_gates(self):
@@ -799,7 +798,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0"},
+            env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
         ) as ask_proc:
             try:
                 qid = wait_until(lambda: next(
@@ -900,7 +899,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
             f"    while not os.path.exists({os.path.join(gate, 'open')!r}) and time.monotonic() < end:\n"
             "        time.sleep(0.01)\n"
         )
-        env = {**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1", "DOTS_AUTO_UPDATE": "0",
+        env = {**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1",
                "PYTHONPATH": site_dir}
         env.pop("DOTS_OPS_BASE", None)
         proc = subprocess.Popen(
@@ -1166,7 +1165,7 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
             0,
         )
         # dots.py board reads mirrored live/memory/mail cleanly without NO-LIVE / STALLED
-        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, PYTHONDONTWRITEBYTECODE="1")
         board = subprocess.run([sys.executable, os.path.join(TOOLS_DIR, "dots.py"), "board"], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(board.returncode, 0, board.stderr)
         self.assertIn("DOT-A w1", board.stdout)
@@ -4705,7 +4704,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
 
         # 2) Mode 1 loop track + missing state_dir creation + pre-invocation dedup/reminder + stop continuation
         m1_ops = os.path.join(self._tmp.name, "m1-ops")
-        m1_env = {"DOTS_OPS_BASE": m1_ops, "DOTS_AUTO_UPDATE": "0", "PYTHONDONTWRITEBYTECODE": "1"}
+        m1_env = {"DOTS_OPS_BASE": m1_ops, "PYTHONDONTWRITEBYTECODE": "1"}
         self.assertEqual(subprocess.run(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), "loop", "init", "DOT-M1", "rev-t",
              "--project", "kice", "--objective", "Analyze items", "--astra-role", "reviewer",
@@ -6339,7 +6338,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
         self.assertEqual(sorted(commands), [1, 3])
         env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
-        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        env.update(PYTHONDONTWRITEBYTECODE="1")
 
         def run_step(cmd):
             argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
@@ -6400,7 +6399,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         mid = res["message"]["id"]
         commands = {int(n): cmd for n, cmd in re.findall(r"^(\d)\. `(.+)`", res["assignment"], re.MULTILINE)}
         env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
-        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        env.update(PYTHONDONTWRITEBYTECODE="1")
         fill = {"<the result>": "probe done", "<one line: what you did>": "read the probe, changed nothing"}
 
         def run_step(cmd):
@@ -6431,7 +6430,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
                          self.state_dir)
         self.assertEqual(pinned.returncode, 0, pinned.stderr)
         env = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE")}
-        env.update(PYTHONDONTWRITEBYTECODE="1", DOTS_AUTO_UPDATE="0")
+        env.update(PYTHONDONTWRITEBYTECODE="1")
 
         def run_step(cmd):
             argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
