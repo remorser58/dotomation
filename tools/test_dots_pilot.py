@@ -951,7 +951,7 @@ class DotsPilotTests(unittest.TestCase):
                 sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"),
                 "loop", "ack", cfg["dot"], "review", "--agent", "r-cust", "--profile-sha", br_cust["profile"]["sha256"],
             ],
-            env=dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0"),
+            env=dict(os.environ, DOTS_OPS_BASE=self.ops_base),
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(ack_res.returncode, 0, ack_res.stderr)
@@ -1663,7 +1663,7 @@ class DotsPilotTests(unittest.TestCase):
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
                         self.pilot_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
-        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, PYTHONDONTWRITEBYTECODE="1")
 
         def dots(*args, code=0):
             proc = subprocess.run([sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), *args], env=env,
@@ -1687,7 +1687,7 @@ class DotsPilotTests(unittest.TestCase):
         notes = os.path.join(self.tmp, "notes.log")
         cfg_path = os.path.join(self.pilot_dir, "config.json")
         _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
-        out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+        out = run_pilot(["once"], self.pilot_dir)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         told = sorted(_lines(notes))
         self.assertEqual(len(told), 2, told)
@@ -1706,9 +1706,9 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(source.count(filled), 1)
         pathlib.Path(old).write_text(source.replace(filled, "}"), encoding="utf-8")
         res = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic",
-                         "--dots-py", old], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+                         "--dots-py", old], self.pilot_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
-        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, DOTS_AUTO_UPDATE="0", PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, PYTHONDONTWRITEBYTECODE="1")
         dots_json = os.path.join(self.ops_base, "dots.json")
         _write_json(dots_json, dict(_read_json(dots_json), watch={"after_min": 0, "notify_after_min": 0}))
         os.makedirs(os.path.join(self.ops_base, "p", "mail"), exist_ok=True)
@@ -1720,7 +1720,7 @@ class DotsPilotTests(unittest.TestCase):
         _write_json(cfg_path, dict(_read_json(cfg_path), notify={"mode": "command", "command": _append_cmd(notes)}))
         outs = []
         for _ in range(2):   # the unfilled ring records nothing, so watch rings again each tick
-            out = run_pilot(["once"], self.pilot_dir, env_extra={"DOTS_AUTO_UPDATE": "0"})
+            out = run_pilot(["once"], self.pilot_dir)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             outs.append(out.stdout)
         told = _lines(notes)

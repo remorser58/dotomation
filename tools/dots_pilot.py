@@ -1273,6 +1273,7 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
     $DOTS_RULES_LOCK_FD: a current dots.py uses that lock instead of waiting for it."""
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # A pinned dots.py from before 1.7.1 asks for a newer release after its commands unless this says no.
     env["DOTS_AUTO_UPDATE"] = "0"
     env["DOTS_OPS_BASE"] = ops_base
     if env_extra:
@@ -2377,7 +2378,7 @@ def _run_once_locked(cfg, pilot_dir):
 
     ok, dots_py, actual_sha, err = _verify_dots_pin(cfg)
     if not ok:
-        # A changed dots.py (a self-update, an edit) stops every tick until the owner re-pins: the pin is the
+        # A changed dots.py (an `update`, an edit) stops every tick until the owner re-pins: the pin is the
         # check that the code this pilot runs unattended is the code the owner chose, so it is never re-pinned
         # automatically. Say so once per cooldown instead of stopping in silence.
         print(f"PILOT_ERROR {err}", flush=True)

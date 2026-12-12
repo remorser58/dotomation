@@ -67,11 +67,11 @@ jobs:
           if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)+", tag):
               raise SystemExit(f"Invalid release tag {tag!r}")
           PY
-          sha256sum tools/dots.py | sed 's#tools/##' > tools/dots.py.sha256
-          sha256sum tools/subdots.py | sed 's#tools/##' > tools/subdots.py.sha256
-          sha256sum tools/dots_pilot.py | sed 's#tools/##' > tools/dots_pilot.py.sha256
-          sha256sum tools/dots_monitor.py | sed 's#tools/##' > tools/dots_monitor.py.sha256
+          # One checksum file for the four tools, which `dots.py update` reads. A dots.py from before 1.7.1
+          # installs a newer release by itself when it finds an asset named dots.py.sha256, so a release
+          # must never carry one: it would install itself on every computer that still runs such a copy.
+          (cd tools && sha256sum dots.py subdots.py dots_pilot.py dots_monitor.py > SHA256SUMS)
           # a re-run after a failed upload finds the release already there: create it only once,
           # then upload (or replace) all assets so the set always matches this commit
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --verify-tag --generate-notes
-          gh release upload "$TAG" tools/dots.py tools/dots.py.sha256 tools/subdots.py tools/subdots.py.sha256 tools/dots_pilot.py tools/dots_pilot.py.sha256 tools/dots_monitor.py tools/dots_monitor.py.sha256 --clobber
+          gh release upload "$TAG" tools/dots.py tools/subdots.py tools/dots_pilot.py tools/dots_monitor.py tools/SHA256SUMS --clobber

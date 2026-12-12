@@ -87,6 +87,8 @@ python3 tools/subdots.py install-host-hooks --target antigravity --mode dots-onl
 - [호스트 배치와 승인 경로](workflows/hosts.md), [실시간 작업 기록](workflows/live-status.md), [서브에이전트 세션 메모리](workflows/session-memory.md), [직통 우편함](workflows/direct-mail.md), [실제 작업 여부 모니터링](workflows/monitoring.md), [VM 복구](workflows/vm-watchdog.md)
 - [교류 명세와 JSON Schema](protocol/handoff-v1.schema.json), [참조 원본과 구현 범위(93982d9f)](SOURCES.md), [기능 매트릭스](FEATURES.md), [모드/역할 예시](examples/mode-cases.md) · [역할 판정 예시](examples/astra-cases.md)
 
-### `dots.py` 자동 업데이트
+### `dots.py` 업데이트
 
-따로 복사해 둔 `dots.py`는 명령이 끝난 뒤 GitHub의 최신 릴리스를 24시간에 한 번만 확인합니다(`watch`, `update`, `prompt` 제외). 새 버전은 SHA-256을 확인한 뒤 적용하고 `dots.py.bak-<이전 버전>`을 남깁니다. 끄려면 `DOTS_AUTO_UPDATE=0` 또는 `dots.json` `"auto_update": false`를 사용하세요.
+`dots.py`는 스스로 업데이트하지 않습니다. 릴리스는 GitHub에 게시될 뿐이고, 어느 컴퓨터에도 저절로 설치되지 않습니다. 따로 복사해 둔 `dots.py`를 새 릴리스로 바꾸려면 그 컴퓨터에서 `dots.py update`를 실행하세요(`--check`는 확인만 합니다). 릴리스의 `SHA256SUMS`로 SHA-256을 확인한 뒤 적용하고 `dots.py.bak-<이전 버전>`을 남깁니다. 저장소를 복제해 쓰는 경우에는 `git pull`을 사용합니다.
+
+1.7.0까지의 `dots.py`는 명령이 끝난 뒤 새 릴리스를 스스로 확인해 설치했습니다. 1.7.1부터의 릴리스에는 그 버전들이 찾는 `dots.py.sha256`이 없어서, 그런 사본은 새 릴리스를 스스로도 `update`로도 설치하지 못합니다. 릴리스 페이지에서 `dots.py`를 받아 한 번 직접 바꿔 주세요.

@@ -3126,6 +3126,7 @@ class HubCore:
             with self._usage_lock:
                 self._usage_running.discard(dot)
             return
+        # A dots.py from before 1.7.1 asks for a newer release after its commands unless this says no.
         env = dict(os.environ, DOTS_AUTO_UPDATE="0")
         if self.mirror.ops_base:
             env["DOTS_OPS_BASE"] = self.mirror.ops_base

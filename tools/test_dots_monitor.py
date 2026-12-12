@@ -1414,15 +1414,13 @@ class TestStuckLoopItems(unittest.TestCase):
             command = item["action"].split("re-queue it: ", 1)[1]
             Path(base, "loops", "DOT-A", "yomanchi-theme.contract.json").write_text(json.dumps(
                 {"v": 1, "dot": "DOT-A", "track": "yomanchi-theme", "project": "example"}), encoding="utf-8")
-            # Run it on the interpreter under test, with the auto-update off: python3 from PATH would
-            # be another interpreter, and dots.py would otherwise ask api.github.com for a release.
+            # Run it on the interpreter under test: python3 from PATH would be another interpreter.
             argv = shlex.split(command)
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
             while "=" in argv[0]:
                 key, value = argv.pop(0).split("=", 1)
                 env[key] = value
             self.assertEqual(argv[:2], ["python3", "dots.py"])
-            env["DOTS_AUTO_UPDATE"] = "0"
             run = subprocess.run([sys.executable, "-B"] + argv[1:], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
                                  env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
